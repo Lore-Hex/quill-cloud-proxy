@@ -186,16 +186,14 @@ func TestAcceptedStreamFailuresAcrossAPIs(t *testing.T) {
 	t.Setenv("QUILL_USAGE_HEARTBEAT", "off")
 	for _, route := range []string{"chat.completions", "responses", "messages"} {
 		for _, partial := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/partial=%t", route, partial), func(t *testing.T) {
+			t.Run(fmt.Sprintf("%s/partial=%t", route, partial), onTestClock(func(t *testing.T) {
+				begun := time.Now()
 				gateway, auth, options, refunds := errorTestGateway(t, true, false)
 				out := &errorHeadWriter{head: make(chan struct{})}
 				client := &scriptedProviderStreamClient{invoke: func(_ llm.InvokeOptions, w io.Writer) error {
 					upstreamerror.Open(w)
-					select {
-					case <-out.head:
-					case <-time.After(time.Second):
-						return fmt.Errorf("head waited for first token")
-					}
+					<-out.head
+					atOnce(t, begun, "the head came, without a first token")
 					if partial {
 						if _, err := io.WriteString(w, "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\n"); err != nil {
 							return err
@@ -220,7 +218,7 @@ func TestAcceptedStreamFailuresAcrossAPIs(t *testing.T) {
 				if *refunds != 1 || !reflect.DeepEqual(client.endpoints(), []string{"first"}) {
 					t.Fatalf("refunds=%d attempts=%v", *refunds, client.endpoints())
 				}
-			})
+			}))
 		}
 	}
 }

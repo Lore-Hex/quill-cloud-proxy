@@ -18,7 +18,8 @@ func TestFusionCallJoinsProviderBeforeValidationAndReturn(t *testing.T) {
 		if reject {
 			name = "validation failure"
 		}
-		t.Run(name, func(t *testing.T) {
+		t.Run(name, onTestClock(func(t *testing.T) {
+			begun := time.Now()
 			gateway, recorder := newFusionBudgetGateway(t)
 			cleanupStarted := make(chan struct{})
 			releaseCleanup := make(chan struct{})
@@ -52,27 +53,21 @@ func TestFusionCallJoinsProviderBeforeValidationAndReturn(t *testing.T) {
 				_, err := runFusionCallValidated(ctx, provider, req, gateway, nil, "bearer", "fusion.panel", "id", "log", nil, false, validate, true)
 				done <- err
 			}()
-			select {
-			case <-cleanupStarted:
-			case <-time.After(2 * time.Second):
-				close(releaseCleanup)
-				t.Fatal("collector did not cancel the provider after message_stop")
-			}
+			<-cleanupStarted
+			atOnce(t, begun, "the call cancelled the provider after message_stop")
 			var err error
 			returnedEarly := false
 			select {
 			case err = <-done:
 				returnedEarly = true
-			case <-time.After(20 * time.Millisecond):
+			case <-time.After(900 * time.Millisecond): // the call has a second in all
 			}
 			close(releaseCleanup)
+			released := time.Now()
 			if !returnedEarly {
-				select {
-				case err = <-done:
-				case <-time.After(2 * time.Second):
-					t.Fatal("fusion call did not join the released provider")
-				}
+				err = <-done
 			}
+			atOnce(t, released, "the call returned with the provider")
 			if returnedEarly || validatedBeforeCleanup.Load() {
 				t.Error("fusion call validated/returned before provider cleanup finished")
 			}
@@ -88,6 +83,6 @@ func TestFusionCallJoinsProviderBeforeValidationAndReturn(t *testing.T) {
 			if len(recorder.settle) != wantSettled || len(recorder.refund) != wantRefunded {
 				t.Fatalf("settled=%d refunded=%d, want %d/%d", len(recorder.settle), len(recorder.refund), wantSettled, wantRefunded)
 			}
-		})
+		}))
 	}
 }

@@ -68,7 +68,7 @@ func TestDisconnectWatcherReachesTheSocketThroughProxyLineConn(t *testing.T) {
 	}
 	select {
 	case <-disconnected:
-	case <-time.After(2 * time.Second):
+	case <-time.After(hang):
 		t.Fatal("disconnect watcher did not fire after peer close")
 	}
 }

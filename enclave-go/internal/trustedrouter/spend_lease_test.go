@@ -13,6 +13,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -220,7 +221,9 @@ func TestBootRegistrationRetriesIdenticalPayloadAndRequiresVerifiedResponse(t *t
 	})})
 	client.authorizeRetry = retryPolicy{attempts: 2, sleep: func(_ context.Context, _ time.Duration) error { return nil }}
 	client.ConfigureSpendLeaseShadow(signer, verifier)
+	var loads atomic.Int32
 	client.StartSpendLeaseBootRegistration(t.Context(), signer, func() BootRegistrationEvidence {
+		loads.Add(1)
 		return BootRegistrationEvidence{Attestation: "evidence", AttestationKind: "gcp-cs-jwt"}
 	})
 	var registrationBodies [][]byte
@@ -235,19 +238,27 @@ func TestBootRegistrationRetriesIdenticalPayloadAndRequiresVerifiedResponse(t *t
 			if payload["kid"] != signer.Kid() || payload["attestation_evidence"] != "evidence" {
 				t.Fatalf("registration payload = %#v", payload)
 			}
-		case <-time.After(time.Second):
+		case <-time.After(2 * time.Minute):
 			t.Fatal("registration retry was not posted")
 		}
 	}
 	if !bytes.Equal(registrationBodies[0], registrationBodies[1]) {
 		t.Fatalf("registration retry changed payload:\n%s\n%s", registrationBodies[0], registrationBodies[1])
 	}
-	deadline := time.Now().Add(time.Second)
+	// The registration loop comes back after seconds, with evidence it loads
+	// again. This was the request's own retry.
+	if got := loads.Load(); got != 1 {
+		t.Fatalf("evidence was loaded %d times for the request and its retry, want once", got)
+	}
+	deadline := time.Now().Add(2 * time.Minute)
 	for time.Now().Before(deadline) && !client.spendLease.state.Registered() {
 		time.Sleep(time.Millisecond)
 	}
 	if !client.spendLease.state.Registered() {
 		t.Fatal("verified registration did not activate shadow state")
+	}
+	if got := loads.Load(); got != 1 {
+		t.Fatalf("evidence was loaded %d times until the registration, want once: the retry's answer was not taken", got)
 	}
 }
 

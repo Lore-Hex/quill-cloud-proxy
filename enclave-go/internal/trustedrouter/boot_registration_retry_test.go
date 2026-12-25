@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/receipt"
@@ -141,6 +142,10 @@ func TestBootRegistrationCancellationLeavesGateClosed(t *testing.T) {
 }
 
 func TestStageDBootRegistrationRecoversAfterInitialMintFailure(t *testing.T) {
+	synctest.Test(t, testStageDBootRegistrationRecoversAfterInitialMintFailure)
+}
+
+func testStageDBootRegistrationRecoversAfterInitialMintFailure(t *testing.T) {
 	signer, err := receipt.NewSigner()
 	if err != nil {
 		t.Fatal(err)
@@ -150,6 +155,7 @@ func TestStageDBootRegistrationRecoversAfterInitialMintFailure(t *testing.T) {
 		registered <- struct{}{}
 		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Request: request, Body: io.NopCloser(strings.NewReader(`{"data":{"verified":true}}`))}, nil
 	})})
+	begun := time.Now()
 	var loads atomic.Int32
 	client.StartStageDBootRegistration(t.Context(), signer, func() BootRegistrationEvidence {
 		if loads.Add(1) == 1 {
@@ -157,9 +163,14 @@ func TestStageDBootRegistrationRecoversAfterInitialMintFailure(t *testing.T) {
 		}
 		return BootRegistrationEvidence{Attestation: "recovered", AttestationKind: "gcp-cs-jwt"}
 	})
+	// The first retry comes at a random moment of the first five seconds.
+	const most = 5 * time.Second
 	select {
 	case <-registered:
-	case <-time.After(6 * time.Second):
-		t.Fatal("initial mint failure permanently disabled boot registration")
+	case <-time.After(most + time.Nanosecond):
+		t.Fatalf("no registration within %s, after %d mints", most, loads.Load())
+	}
+	if waited := time.Since(begun); waited > most || loads.Load() != 2 {
+		t.Fatalf("the registration came after %s and %d mints, want the second within %s", waited, loads.Load(), most)
 	}
 }

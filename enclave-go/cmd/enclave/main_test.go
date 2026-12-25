@@ -25,6 +25,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/abuse"
@@ -660,23 +661,43 @@ func TestServeOneNonAttestationStillClosesAfterOneResponse(t *testing.T) {
 
 func TestServeOneAttestationIdleTimeoutClosesConnection(t *testing.T) {
 	stubAttestationBody(t)
-	oldReadTimeout := requestReadTimeout
-	requestReadTimeout = 100 * time.Millisecond
-	t.Cleanup(func() { requestReadTimeout = oldReadTimeout })
-
-	network, addr, clientConfig := startTLSServeOneLoopback(t, auth.New(nil), nil)
-	conn, reader := dialServeOneTLS(t, network, addr, clientConfig)
-	defer conn.Close()
-
-	if _, err := io.WriteString(conn, attestationRequest("aa")); err != nil {
-		t.Fatalf("write attestation: %v", err)
-	}
-	resp, body := readHTTPResponseBody(t, reader)
-	if resp.StatusCode != 200 {
-		t.Fatalf("status = %d body=%s", resp.StatusCode, body)
-	}
-	expectConnectionClosed(t, conn, reader)
+	tlsServer, clientConfig := selfSignedServer(t, "test.quill.local")
+	issued := time.Now()
+	clientConfig.Time = func() time.Time { return issued } // the bubble's clock starts in 2000
+	synctest.Test(t, func(t *testing.T) {
+		client, server := net.Pipe()
+		served, err := tlsServer.Wrap(&singleConnListener{conn: server}).Accept()
+		if err != nil {
+			t.Fatal(err)
+		}
+		go serveOne(context.Background(), served, auth.New(nil), nil, tlsServer, []byte("devices"), nil, nil)
+		conn := tls.Client(client, clientConfig)
+		defer conn.Close()
+		reader := bufio.NewReader(conn)
+		if _, err := io.WriteString(conn, attestationRequest("aa")); err != nil {
+			t.Fatalf("write attestation: %v", err)
+		}
+		resp, body := readHTTPResponseBody(t, reader)
+		if resp.StatusCode != 200 {
+			t.Fatalf("status = %d body=%s", resp.StatusCode, body)
+		}
+		answered := time.Now()
+		if _, err := reader.Peek(1); err == nil {
+			t.Fatal("connection stayed open and produced another byte")
+		}
+		if idle := time.Since(answered); idle != requestReadTimeout {
+			t.Fatalf("an idle connection closed after %v, want %v", idle, requestReadTimeout)
+		}
+	})
 }
+
+// singleConnListener accepts one connection.
+type singleConnListener struct {
+	net.Listener
+	conn net.Conn
+}
+
+func (l *singleConnListener) Accept() (net.Conn, error) { return l.conn, nil }
 
 func TestServeOneAttestationCapClosesConnection(t *testing.T) {
 	stubAttestationBody(t)
@@ -732,27 +753,22 @@ func stubAttestationBody(t *testing.T) {
 }
 
 func TestServeUntilCanceledTreatsRolloutShutdownAsSuccess(t *testing.T) {
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() {
-		done <- serveUntilCanceled(ctx, listener, func(_ context.Context, conn net.Conn) {
-			_ = conn.Close()
-		})
-	}()
-
-	cancel()
-	select {
-	case serveErr := <-done:
-		if serveErr != nil {
-			t.Fatalf("serveUntilCanceled after cancellation: %v", serveErr)
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() {
+			done <- serveUntilCanceled(ctx, newPipeTestListener(), func(_ context.Context, conn net.Conn) {
+				_ = conn.Close()
+			})
+		}()
+		staysQuiet(t, done, time.Hour, "the listener stopped before anyone canceled it")
+		canceled := time.Now()
+		cancel()
+		if err := <-done; err != nil {
+			t.Fatalf("serveUntilCanceled after cancellation: %v", err)
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for canceled listener to stop")
-	}
+		atOnce(t, canceled, "an idle server stopped")
+	})
 }
 
 func TestServeUntilCanceledReportsUnexpectedListenerFailure(t *testing.T) {
@@ -779,10 +795,7 @@ func startTLSServeOneLoopback(t *testing.T, reg *auth.Registry, br llm.Client, h
 	if len(hostnames) == 0 {
 		hostnames = []string{"test.quill.local"}
 	}
-	tlsServer, err := enclavetls.NewSelfSigned(strings.Join(hostnames, ","))
-	if err != nil {
-		t.Fatalf("NewSelfSigned: %v", err)
-	}
+	tlsServer, clientConfig := selfSignedServer(t, hostnames...)
 	network, inner := listenServeOneTestSocket(t)
 	listener := tlsServer.Wrap(inner)
 	done := make(chan struct{})
@@ -800,18 +813,29 @@ func startTLSServeOneLoopback(t *testing.T, reg *auth.Registry, br llm.Client, h
 		_ = listener.Close()
 		select {
 		case <-done:
-		case <-time.After(2 * time.Second):
+		case <-time.After(hang):
 			t.Fatal("timed out closing test TLS listener")
 		}
 	})
 
+	return network, inner.Addr().String(), clientConfig
+}
+
+// selfSignedServer is a server's TLS and the configuration of a client that
+// trusts it.
+func selfSignedServer(t *testing.T, hostnames ...string) (*enclavetls.Server, *tls.Config) {
+	t.Helper()
+	tlsServer, err := enclavetls.NewSelfSigned(strings.Join(hostnames, ","))
+	if err != nil {
+		t.Fatalf("NewSelfSigned: %v", err)
+	}
 	pool := x509.NewCertPool()
 	leaf, err := x509.ParseCertificate(tlsServer.Certificate.Certificate[0])
 	if err != nil {
 		t.Fatalf("parse leaf: %v", err)
 	}
 	pool.AddCert(leaf)
-	return network, inner.Addr().String(), &tls.Config{
+	return tlsServer, &tls.Config{
 		RootCAs:    pool,
 		ServerName: hostnames[0],
 		MinVersion: tls.VersionTLS13,
@@ -846,7 +870,7 @@ func listenServeOneTestSocket(t *testing.T) (string, net.Listener) {
 
 func dialServeOneTLS(t *testing.T, network, addr string, config *tls.Config) (*tls.Conn, *bufio.Reader) {
 	t.Helper()
-	dialer := &net.Dialer{Timeout: 2 * time.Second}
+	dialer := &net.Dialer{Timeout: hang}
 	conn, err := tls.DialWithDialer(dialer, network, addr, config)
 	if err != nil {
 		t.Fatalf("dial TLS: %v", err)
@@ -888,7 +912,7 @@ func readHTTPResponseBody(t *testing.T, reader *bufio.Reader) (*http.Response, s
 
 func expectConnectionClosed(t *testing.T, conn net.Conn, reader *bufio.Reader) {
 	t.Helper()
-	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_ = conn.SetReadDeadline(time.Now().Add(hang))
 	_, err := reader.Peek(1)
 	_ = conn.SetReadDeadline(time.Time{})
 	if err == nil {
@@ -1052,7 +1076,7 @@ func TestServeOneResponsesNonStreamingReturnsResponseAndSettles(t *testing.T) {
 		providerUsage["contains_prompt_or_completion"] != false {
 		t.Fatalf("bad direct provider_usage: %#v", providerUsage)
 	}
-	deadline := time.Now().Add(time.Second)
+	deadline := time.Now().Add(hang)
 	for settleBody == "" && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
@@ -1140,7 +1164,7 @@ func TestServeOneResponsesRejectsUnsupportedNBeforeTrustedRouterAuthorization(t 
 	}
 	select {
 	case <-validated:
-	case <-time.After(time.Second):
+	case <-time.After(hang):
 		t.Fatal("metadata-only identity validation was not called")
 	}
 
@@ -1289,7 +1313,7 @@ func TestServeOneChatNonStreamingReturnsJSONAndSettles(t *testing.T) {
 	if !strings.Contains(string(bodyBytes), "Hello world") {
 		t.Fatalf("missing output text: %s", bodyBytes)
 	}
-	deadline := time.Now().Add(time.Second)
+	deadline := time.Now().Add(hang)
 	for settleBody == "" && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
@@ -1443,7 +1467,7 @@ func TestServeOneRejectsUnsupportedNBeforeTrustedRouterAuthorization(t *testing.
 	}
 	select {
 	case <-validated:
-	case <-time.After(time.Second):
+	case <-time.After(hang):
 		t.Fatal("metadata-only identity validation was not called")
 	}
 
@@ -2379,7 +2403,7 @@ func TestServeOnePrometheusTwoStreamsPinnedStagesAndSettlesEachSubcall(t *testin
 	client.Close()
 	select {
 	case <-done:
-	case <-time.After(2 * time.Second):
+	case <-time.After(hang):
 		t.Fatal("serveOne did not return")
 	}
 }
@@ -3691,7 +3715,7 @@ func TestServeOneTrustedRouterFusionRejectsUnsupportedExtensionToolNamespaces(t 
 			}
 			select {
 			case <-validated:
-			case <-time.After(time.Second):
+			case <-time.After(hang):
 				t.Fatal("metadata-only identity validation was not called")
 			}
 			mu.Lock()
@@ -3785,6 +3809,11 @@ func TestFusionOverthinkingConfigRequiresSynthCode(t *testing.T) {
 }
 
 func TestFusionCodePanelGLMOverthinkingRunsSameModelRescue(t *testing.T) {
+	onTestClock(testFusionCodePanelGLMOverthinkingRunsSameModelRescue)(t)
+}
+
+func testFusionCodePanelGLMOverthinkingRunsSameModelRescue(t *testing.T) {
+	begun := time.Now()
 	trGateway, recorder := newFusionBudgetGateway(t)
 
 	streamer := &fusionEchoLLM{
@@ -3800,6 +3829,7 @@ func TestFusionCodePanelGLMOverthinkingRunsSameModelRescue(t *testing.T) {
 		AnalysisModels:      []string{"z-ai/glm-5.2"},
 		MaxCompletionTokens: 64,
 	}, trGateway, nil, "bearer", "req_overthink_panel", "log_overthink_panel")
+	atOnce(t, begun, "the thinking was cut short and the rescue asked")
 	if err != nil {
 		t.Fatalf("runFusionPanel: %v", err)
 	}
@@ -3841,6 +3871,11 @@ func TestFusionCodePanelGLMOverthinkingRunsSameModelRescue(t *testing.T) {
 }
 
 func TestFusionCodeFinalGLMOverthinkingRunsRescueBeforeModelFallback(t *testing.T) {
+	onTestClock(testFusionCodeFinalGLMOverthinkingRunsRescueBeforeModelFallback)(t)
+}
+
+func testFusionCodeFinalGLMOverthinkingRunsRescueBeforeModelFallback(t *testing.T) {
+	begun := time.Now()
 	trGateway, recorder := newFusionBudgetGateway(t)
 
 	streamer := &fusionEchoLLM{
@@ -3866,6 +3901,7 @@ func TestFusionCodeFinalGLMOverthinkingRunsRescueBeforeModelFallback(t *testing.
 		"log_overthink_final",
 		nil,
 	)
+	atOnce(t, begun, "the thinking was cut short and the rescue asked")
 	if err != nil {
 		t.Fatalf("runFusionFinal: %v", err)
 	}
@@ -4453,7 +4489,7 @@ func TestServeOneOpenPatcherG2RunsAdvisorsWhenWorkerRequestsAdvice(t *testing.T)
 	client.Close()
 	select {
 	case <-done:
-	case <-time.After(2 * time.Second):
+	case <-time.After(hang):
 		t.Fatal("serveOne did not return")
 	}
 }
@@ -4776,7 +4812,7 @@ func TestServeOneParasailLibertyStreamingUsesPartnerBillingBoundary(t *testing.T
 	client.Close()
 	select {
 	case <-done:
-	case <-time.After(2 * time.Second):
+	case <-time.After(hang):
 		t.Fatal("serveOne did not return")
 	}
 }
@@ -4973,8 +5009,11 @@ func TestRunAdvisorWorkerFailureFallsBackToAdvisorFinal(t *testing.T) {
 }
 
 func TestRunAdvisorWorkerTimeoutFallsBackToNextWorker(t *testing.T) {
-	trGateway, recorder, cleanup := newFusionGatewayRecorder(t)
-	defer cleanup()
+	onTestClock(testRunAdvisorWorkerTimeoutFallsBackToNextWorker)(t)
+}
+
+func testRunAdvisorWorkerTimeoutFallsBackToNextWorker(t *testing.T) {
+	trGateway, recorder := newFusionBudgetGateway(t)
 	streamer := &advisorScriptedLLM{delayByModel: map[string]time.Duration{
 		"cerebras/gpt-oss-120b": 100 * time.Millisecond,
 	}}
@@ -4991,8 +5030,8 @@ func TestRunAdvisorWorkerTimeoutFallsBackToNextWorker(t *testing.T) {
 	if err != nil {
 		t.Fatalf("runAdvisor: %v", err)
 	}
-	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
-		t.Fatalf("runAdvisor elapsed = %s, want bounded worker timeout and fallback", elapsed)
+	if elapsed := time.Since(start); elapsed != 20*time.Millisecond {
+		t.Fatalf("runAdvisor took %s, want the first worker's 20ms and the fallback at once", elapsed)
 	}
 	if got := strings.TrimSpace(final.Result.Text); got != "answer from deepseek/deepseek-v4-flash" {
 		t.Fatalf("final text = %q", got)
@@ -6903,7 +6942,7 @@ func TestNamedOrchestrationPresetsReturnNonEmptyThroughLocalGateway(t *testing.T
 			client.Close()
 			select {
 			case <-done:
-			case <-time.After(2 * time.Second):
+			case <-time.After(hang):
 				t.Fatal("serveOne did not return")
 			}
 		})
@@ -6971,7 +7010,7 @@ func TestServeOnePromotesTopLevelFallbackControlBeforeAuthorize(t *testing.T) {
 	client.Close()
 	select {
 	case <-done:
-	case <-time.After(2 * time.Second):
+	case <-time.After(hang):
 		t.Fatal("serveOne did not return")
 	}
 }
@@ -7609,7 +7648,7 @@ func TestServeOnePreAuthorization501ResolvesWorkspaceWithoutBillingHold(t *testi
 		if payload["route_type"] != "/v1/responses" {
 			t.Fatalf("route type = %#v", payload["route_type"])
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(hang):
 		t.Fatal("error request did not perform metadata-only workspace attribution")
 	}
 }
@@ -7853,6 +7892,10 @@ func TestReadRequestRejectsOversizedBodyBeforeAllocation(t *testing.T) {
 }
 
 func TestReadRequestClearsHeaderSlowlorisDeadlineBeforeReadingLargePromptBody(t *testing.T) {
+	onTestClock(testReadRequestClearsHeaderSlowlorisDeadlineBeforeReadingLargePromptBody)(t)
+}
+
+func testReadRequestClearsHeaderSlowlorisDeadlineBeforeReadingLargePromptBody(t *testing.T) {
 	server, client := net.Pipe()
 	defer server.Close()
 	defer client.Close()
@@ -8250,7 +8293,7 @@ func TestServeOneMessagesRejectsUnsupportedNBeforeTrustedRouterAuthorization(t *
 	}
 	select {
 	case <-validated:
-	case <-time.After(time.Second):
+	case <-time.After(hang):
 		t.Fatal("metadata-only identity validation was not called")
 	}
 
@@ -8352,7 +8395,7 @@ func TestServeOneMessagesRejectsOrchestrationBeforeTrustedRouterAuthorization(t 
 			}
 			select {
 			case <-validated:
-			case <-time.After(time.Second):
+			case <-time.After(hang):
 				t.Fatal("metadata-only identity validation was not called")
 			}
 			mu.Lock()
@@ -8463,7 +8506,7 @@ func TestServeOneMessagesNonStreamingReturnsEnvelopeAndSettles(t *testing.T) {
 		t.Fatalf("cache_control stripped: %#v", blocks[0])
 	}
 
-	deadline := time.Now().Add(time.Second)
+	deadline := time.Now().Add(hang)
 	for settleBody == "" && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
@@ -8533,7 +8576,7 @@ func TestServeOneMessagesStreamingRelaysNativeSSE(t *testing.T) {
 		t.Fatalf("OpenAI [DONE] sentinel leaked into a Messages stream: %s", stream)
 	}
 
-	deadline := time.Now().Add(time.Second)
+	deadline := time.Now().Add(hang)
 	for settleBody == "" && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
@@ -8620,7 +8663,7 @@ func TestServeOneMessagesAcceptsLargeNativeVisionPayload(t *testing.T) {
 		if err != nil {
 			t.Fatalf("write request: %v", err)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(hang):
 		t.Fatal("timed out writing large vision request")
 	}
 	if streamer.body == nil || len(streamer.body.Messages) != 1 {
@@ -8896,7 +8939,7 @@ func (r *callRendezvous) wait(ctx context.Context) error {
 	case <-r.all:
 	case <-ctx.Done():
 		return ctx.Err()
-	case <-time.After(5 * time.Second):
+	case <-time.After(hang):
 		r.mu.Lock()
 		r.misses++
 		r.mu.Unlock()
@@ -9186,7 +9229,7 @@ data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(2 * time.Second):
+		case <-time.After(hang):
 			return errors.New("test overthinking stream was not canceled")
 		}
 	}
@@ -9506,7 +9549,7 @@ func TestServeOneTrustedRouterProviderErrorDoesNotReturnEmptyStream(t *testing.T
 	if strings.Contains(body, "private prompt") {
 		t.Fatalf("stream leaked prompt: %s", body)
 	}
-	deadline := time.Now().Add(time.Second)
+	deadline := time.Now().Add(hang)
 	for refundBody == "" && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
@@ -9579,7 +9622,7 @@ func TestServeOneResponsesProviderErrorReturnsHTTPFailure(t *testing.T) {
 	if strings.Contains(body, "private response input") {
 		t.Fatalf("stream leaked input: %s", body)
 	}
-	deadline := time.Now().Add(time.Second)
+	deadline := time.Now().Add(hang)
 	for refundBody == "" && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}

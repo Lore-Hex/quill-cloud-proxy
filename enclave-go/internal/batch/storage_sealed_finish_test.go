@@ -2135,7 +2135,7 @@ func TestSealedFinishReadsTheLeaseWhileTheHeartbeatRenewsIt(t *testing.T) {
 					wake <- struct{}{}
 					select {
 					case <-renewed:
-					case <-time.After(10 * time.Second):
+					case <-time.After(2 * time.Minute):
 						t.Error("the heartbeat did not renew the lease")
 					}
 				}
@@ -2385,7 +2385,10 @@ func TestSealedFinishStopsOnceTheLeaseIsPast(t *testing.T) {
 			wake <- struct{}{}
 			select {
 			case <-ctx.Done():
-			case <-time.After(10 * time.Second):
+				if !errors.Is(ctx.Err(), context.Canceled) {
+					t.Errorf("the work ended with %v, want it cancelled by the heartbeat", ctx.Err())
+				}
+			case <-time.After(2 * time.Minute):
 				t.Error("the heartbeat did not end the work")
 			}
 			marked.take(f)
@@ -2462,7 +2465,7 @@ func TestSealedFinishGoesOnUnderARenewedLease(t *testing.T) {
 		wake <- struct{}{}
 		select {
 		case <-renewed:
-		case <-time.After(10 * time.Second):
+		case <-time.After(2 * time.Minute):
 			t.Error("the heartbeat did not renew the lease")
 		}
 		f.serviceClock.advance(70 * time.Second)

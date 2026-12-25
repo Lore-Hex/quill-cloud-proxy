@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/attestation"
@@ -447,13 +448,13 @@ func TestReceiptKeyRouteReturns503WhenAttestationCacheIsEmpty(t *testing.T) {
 }
 
 func TestReceiptAttestationReminterSwapsAtomicPointer(t *testing.T) {
+	onTestClock(testReceiptAttestationReminterSwapsAtomicPointer)(t)
+}
+
+func testReceiptAttestationReminterSwapsAtomicPointer(t *testing.T) {
 	resetReceiptTestState(t)
 	oldGetAttestation := getAttestation
-	oldInterval := receiptAttestationRemintInterval
-	defer func() {
-		getAttestation = oldGetAttestation
-		receiptAttestationRemintInterval = oldInterval
-	}()
+	defer func() { getAttestation = oldGetAttestation }()
 
 	initial := newCachedReceiptAttestation([]byte("old"), attestation.Kind)
 	receiptAttestationCache.Store(initial)
@@ -468,26 +469,30 @@ func TestReceiptAttestationReminterSwapsAtomicPointer(t *testing.T) {
 		calls.Add(1)
 		return []byte("new"), nil
 	}
-	receiptAttestationRemintInterval = 5 * time.Millisecond
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		runReceiptAttestationReminter(ctx, nil, []byte("devices"), [32]byte{1}, &bytes.Buffer{})
 	}()
 
-	deadline := time.Now().Add(time.Second)
-	for receiptAttestationCache.Load() == initial && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
+	// Every half hour, give or take a tenth.
+	time.Sleep(27*time.Minute - time.Nanosecond)
+	synctest.Wait()
+	if calls.Load() != 0 {
+		t.Fatal("reminter minted before its time")
 	}
+	time.Sleep(6*time.Minute + time.Nanosecond)
+	synctest.Wait()
 	cancel()
 	<-done
 	got := receiptAttestationCache.Load()
 	if got == initial || got == nil || string(got.document) != "new" {
 		t.Fatalf("cache = %#v, want a newly stored document", got)
 	}
-	if calls.Load() == 0 {
-		t.Fatal("reminter did not mint")
+	if calls.Load() != 1 {
+		t.Fatalf("reminter minted %d times in one interval", calls.Load())
 	}
 }
 
@@ -785,7 +790,7 @@ func TestScheduledReceiptAttestationRenewalPassesItsInputsWhole(t *testing.T) {
 			select {
 			case got = <-seen:
 				minted = true
-			case <-time.After(10 * time.Second):
+			case <-time.After(hang):
 			}
 			cancel()
 			<-done

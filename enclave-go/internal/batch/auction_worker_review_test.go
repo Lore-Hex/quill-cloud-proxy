@@ -1385,7 +1385,7 @@ func nextClaimedOrder(t *testing.T, started <-chan string) string {
 	select {
 	case orderID := <-started:
 		return orderID
-	case <-time.After(30 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("no grant was claimed")
 		return ""
 	}

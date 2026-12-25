@@ -182,7 +182,7 @@ func TestWrap_RoundTrip(t *testing.T) {
 			return
 		}
 		defer conn.Close()
-		_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+		_ = conn.SetDeadline(time.Now().Add(2 * time.Minute))
 		buf := make([]byte, 64)
 		n, _ := conn.Read(buf)
 		if n > 0 {
@@ -196,7 +196,7 @@ func TestWrap_RoundTrip(t *testing.T) {
 	}
 	defer client.Close()
 	tc := tls.Client(client, clientCfg)
-	_ = tc.SetDeadline(time.Now().Add(2 * time.Second))
+	_ = tc.SetDeadline(time.Now().Add(2 * time.Minute))
 	if err := tc.Handshake(); err != nil {
 		t.Fatalf("client handshake: %v", err)
 	}
@@ -269,7 +269,7 @@ func TestWrapTracksSelectedLeafPerConnection(t *testing.T) {
 			return
 		}
 		defer conn.Close()
-		_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+		_ = conn.SetDeadline(time.Now().Add(2 * time.Minute))
 		buf := []byte{0}
 		_, _ = conn.Read(buf)
 		firstAccepted <- struct{}{}
@@ -286,7 +286,7 @@ func TestWrapTracksSelectedLeafPerConnection(t *testing.T) {
 		ServerName: "api.trustedrouter.com",
 		MinVersion: tls.VersionTLS12,
 	})
-	_ = tc1.SetDeadline(time.Now().Add(2 * time.Second))
+	_ = tc1.SetDeadline(time.Now().Add(2 * time.Minute))
 	if err := tc1.Handshake(); err != nil {
 		t.Fatalf("first handshake: %v", err)
 	}
@@ -303,7 +303,7 @@ func TestWrapTracksSelectedLeafPerConnection(t *testing.T) {
 			return
 		}
 		defer conn.Close()
-		_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+		_ = conn.SetDeadline(time.Now().Add(2 * time.Minute))
 		buf := []byte{0}
 		_, _ = conn.Read(buf)
 		secondDone <- SelectedLeafDER(conn)
@@ -318,7 +318,7 @@ func TestWrapTracksSelectedLeafPerConnection(t *testing.T) {
 		ServerName: "api.quillrouter.com",
 		MinVersion: tls.VersionTLS12,
 	})
-	_ = tc2.SetDeadline(time.Now().Add(2 * time.Second))
+	_ = tc2.SetDeadline(time.Now().Add(2 * time.Minute))
 	if err := tc2.Handshake(); err != nil {
 		t.Fatalf("second handshake: %v", err)
 	}
@@ -361,7 +361,7 @@ func TestSelectedExporterTLS13(t *testing.T) {
 			return
 		}
 		defer conn.Close()
-		_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+		_ = conn.SetDeadline(time.Now().Add(2 * time.Minute))
 		if _, err := conn.Read([]byte{0}); err != nil {
 			serverErr <- err
 			return
@@ -390,7 +390,7 @@ func TestSelectedExporterTLS13(t *testing.T) {
 		ServerName: "test.quill.local",
 		MinVersion: tls.VersionTLS13,
 	})
-	_ = tc.SetDeadline(time.Now().Add(2 * time.Second))
+	_ = tc.SetDeadline(time.Now().Add(2 * time.Minute))
 	if err := tc.Handshake(); err != nil {
 		t.Fatalf("client handshake: %v", err)
 	}
@@ -413,7 +413,7 @@ func TestSelectedExporterTLS13(t *testing.T) {
 		if !bytes.Equal(got, clientExporter) {
 			t.Fatal("server exporter did not match client exporter")
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("timed out waiting for server exporter")
 	}
 }
@@ -454,7 +454,7 @@ func selectedExporterForLoopbackSession(t *testing.T, tlsL net.Listener, innerL 
 			return
 		}
 		defer conn.Close()
-		_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+		_ = conn.SetDeadline(time.Now().Add(2 * time.Minute))
 		if _, err := conn.Read([]byte{0}); err != nil {
 			serverErr <- err
 			return
@@ -477,7 +477,7 @@ func selectedExporterForLoopbackSession(t *testing.T, tlsL net.Listener, innerL 
 		ServerName: "test.quill.local",
 		MinVersion: tls.VersionTLS13,
 	})
-	_ = tc.SetDeadline(time.Now().Add(2 * time.Second))
+	_ = tc.SetDeadline(time.Now().Add(2 * time.Minute))
 	if err := tc.Handshake(); err != nil {
 		t.Fatalf("client handshake: %v", err)
 	}
@@ -494,7 +494,7 @@ func selectedExporterForLoopbackSession(t *testing.T, tlsL net.Listener, innerL 
 			t.Fatalf("exporter length = %d, want %d", len(exporter), ExporterLength)
 		}
 		return exporter
-	case <-time.After(2 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("timed out waiting for server exporter")
 	}
 	return nil
@@ -547,7 +547,7 @@ func TestWrap_RejectsClientWithDifferentRoot(t *testing.T) {
 		// Drive the handshake by reading; the read will fail because the
 		// client aborts, but we just need to consume the side from the server
 		// goroutine so the test doesn't leak.
-		_ = conn.SetDeadline(time.Now().Add(1 * time.Second))
+		_ = conn.SetDeadline(time.Now().Add(2 * time.Minute))
 		_, _ = io.Copy(io.Discard, conn)
 		_ = conn.Close()
 	}()
@@ -562,7 +562,7 @@ func TestWrap_RejectsClientWithDifferentRoot(t *testing.T) {
 		ServerName: "test.quill.local",
 		MinVersion: tls.VersionTLS12,
 	})
-	_ = tc.SetDeadline(time.Now().Add(1 * time.Second))
+	_ = tc.SetDeadline(time.Now().Add(2 * time.Minute))
 	err = tc.Handshake()
 	if err == nil {
 		t.Fatal("handshake unexpectedly succeeded with empty trust pool")
@@ -741,7 +741,7 @@ func (h *resumptionHarness) dialWithConfig(
 			return
 		}
 		defer conn.Close()
-		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		_ = conn.SetDeadline(time.Now().Add(2 * time.Minute))
 		if _, err := io.ReadFull(conn, []byte{0}); err != nil {
 			serverLeaf <- nil
 			return
@@ -765,7 +765,7 @@ func (h *resumptionHarness) dialWithConfig(
 		ClientSessionCache: cache,
 		InsecureSkipVerify: insecureSkipVerify, // #nosec G402 -- test client for the in-test self-signed server; verification is the property under test elsewhere
 	})
-	_ = client.SetDeadline(time.Now().Add(5 * time.Second))
+	_ = client.SetDeadline(time.Now().Add(2 * time.Minute))
 	if err := client.Handshake(); err != nil {
 		h.t.Fatalf("handshake %s: %v", sni, err)
 	}

@@ -30,7 +30,7 @@ func TestPublicEvidenceBindsChallengeAndFreshRSAKey(t *testing.T) {
 				return []byte("test public evidence"), nil
 			})
 		}()
-		if err := client.SetDeadline(time.Now().Add(15 * time.Second)); err != nil {
+		if err := client.SetDeadline(time.Now().Add(2 * time.Minute)); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := client.Write(challenge); err != nil {

@@ -26,34 +26,54 @@ func TestLongStreamingClientIsProviderScoped(t *testing.T) {
 	}
 }
 
+type stallingTransport func(*http.Request) (*http.Response, error)
+
+func (f stallingTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// stallingBody gives its first bytes and then nothing more until its request
+// ends.
+type stallingBody struct {
+	ctx   context.Context
+	first []byte
+}
+
+func (b *stallingBody) Read(p []byte) (int, error) {
+	if len(b.first) != 0 {
+		n := copy(p, b.first)
+		b.first = b.first[n:]
+		return n, nil
+	}
+	<-b.ctx.Done()
+	return 0, b.ctx.Err()
+}
+
+func (b *stallingBody) Close() error { return nil }
+
 func TestProgressDeadlineStopsStalls(t *testing.T) {
 	for _, stage := range []string{"headers", "first-byte", "later-byte"} {
-		t.Run(stage, func(t *testing.T) {
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if stage != "headers" {
-					w.WriteHeader(http.StatusOK)
-					w.(http.Flusher).Flush()
+		t.Run(stage, onTestClock(func(t *testing.T) {
+			stalls := stallingTransport(func(r *http.Request) (*http.Response, error) {
+				if stage == "headers" {
+					<-r.Context().Done()
+					return nil, r.Context().Err()
 				}
+				body := &stallingBody{ctx: r.Context()}
 				if stage == "later-byte" {
-					_, _ = w.Write([]byte("x"))
-					w.(http.Flusher).Flush()
+					body.first = []byte("x")
 				}
-				<-r.Context().Done()
-			}))
-			defer server.Close()
-			client := server.Client()
-			client.Timeout = 3 * time.Second
-			client.Transport = &progressDeadlineTransport{base: client.Transport, timeout: 100 * time.Millisecond}
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: body, Request: r}, nil
+			})
+			client := &http.Client{Timeout: 3 * time.Second, Transport: &progressDeadlineTransport{base: stalls, timeout: 100 * time.Millisecond}}
 			start := time.Now()
-			response, err := client.Get(server.URL)
+			response, err := client.Get("https://provider.test")
 			if err == nil {
 				_, err = io.ReadAll(response.Body)
 				_ = response.Body.Close()
 			}
-			if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) >= 2*time.Second {
-				t.Fatalf("stall did not fail promptly: %v", err)
+			if took := time.Since(start); !errors.Is(err, context.DeadlineExceeded) || took != 100*time.Millisecond {
+				t.Fatalf("the stall ended after %s with %v, want the deadline of 100ms", took, err)
 			}
-		})
+		}))
 	}
 }
 

@@ -395,7 +395,10 @@ func TestSealedFinishReleasesOnlyUnderTheLease(t *testing.T) {
 				wake <- struct{}{}
 				select {
 				case <-ctx.Done():
-				case <-time.After(10 * time.Second):
+					if !errors.Is(ctx.Err(), context.Canceled) {
+						t.Errorf("the work ended with %v, want it cancelled by the heartbeat", ctx.Err())
+					}
+				case <-time.After(2 * time.Minute):
 					t.Error("the heartbeat did not end the work")
 				}
 				mark.Store(int64(front.count()))
@@ -474,7 +477,7 @@ func TestSealedFinishReleasesOnlyUnderTheLease(t *testing.T) {
 				wake <- struct{}{}
 				select {
 				case <-refused:
-				case <-time.After(10 * time.Second):
+				case <-time.After(2 * time.Minute):
 					t.Error("the heartbeat's renewal was not refused")
 				}
 				mark.Store(int64(front.count()))
@@ -782,7 +785,7 @@ func TestSealedFinishWritesNoSummaryOnceItsRenewalIsRefused(t *testing.T) {
 		wake <- struct{}{}
 		select {
 		case <-refused:
-		case <-time.After(10 * time.Second):
+		case <-time.After(2 * time.Minute):
 			t.Error("the heartbeat's renewal was not refused")
 		}
 		marked.take(f)

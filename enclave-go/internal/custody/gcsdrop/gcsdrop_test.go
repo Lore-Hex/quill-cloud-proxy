@@ -18,6 +18,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/custody/manager"
@@ -832,28 +833,35 @@ func TestRedirectsRefused(t *testing.T) {
 	}
 }
 
-func TestPerRequestTimeLimit(t *testing.T) {
-	release := make(chan struct{})
-	defer close(release)
+// silentStore takes a request and never answers it.
+type silentStore struct{}
 
-	fake := newFakeGCS(t, func(_ http.ResponseWriter, _ *http.Request) {
-		// Wait only for the test to finish, not for r.Context().Done().
-		// Returning when the client closes TLS at the deadline lets the
-		// server send a complete empty 200 before the socket closes.
-		<-release
-	})
-	store := newTestStore(t, fake, nil)
+func (silentStore) RoundTrip(r *http.Request) (*http.Response, error) {
+	<-r.Context().Done()
+	return nil, r.Context().Err()
+}
+
+func TestPerRequestTimeLimit(t *testing.T) {
+	synctest.Test(t, testPerRequestTimeLimit)
+}
+
+func testPerRequestTimeLimit(t *testing.T) {
+	store, err := New(testBucket, &staticTokenSource{token: testToken}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.client.Transport = silentStore{}
 	store.timeout = 80 * time.Millisecond
 
 	start := time.Now()
-	_, err := store.Read(context.Background(), "trustedrouter-custody/v1/requests/a.json", 1, 100)
+	_, err = store.Read(context.Background(), "trustedrouter-custody/v1/requests/a.json", 1, 100)
 	elapsed := time.Since(start)
 	assertErrHidesToken(t, err, testToken)
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("err = %v, want context.DeadlineExceeded", err)
 	}
-	if elapsed > 2*time.Second {
-		t.Fatalf("elapsed = %s, want prompt timeout", elapsed)
+	if elapsed != store.timeout {
+		t.Fatalf("elapsed = %s, want the limit of %s", elapsed, store.timeout)
 	}
 }
 
@@ -953,7 +961,7 @@ func TestAllowedAPIURLHostPinning(t *testing.T) {
 // plain mutex before inspecting ctx, so a second caller that enters without
 // the Store's gate would block behind the first caller past its own deadline.
 type blockingMutexTokenSource struct {
-	mu      sync.Mutex
+	mu      chan struct{} // one slot: a mutex on which a synctest bubble's clock goes on
 	entered chan struct{}
 	release chan struct{}
 	token   string
@@ -961,8 +969,8 @@ type blockingMutexTokenSource struct {
 }
 
 func (b *blockingMutexTokenSource) Token(ctx context.Context) (string, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	b.mu <- struct{}{}
+	defer func() { <-b.mu }()
 	if b.calls.Add(1) == 1 {
 		close(b.entered)
 		select {
@@ -977,17 +985,35 @@ func (b *blockingMutexTokenSource) Token(ctx context.Context) (string, error) {
 	return b.token, nil
 }
 
+// okStore answers every request at once and counts them.
+type okStore struct{ requests atomic.Int32 }
+
+func (s *okStore) RoundTrip(r *http.Request) (*http.Response, error) {
+	s.requests.Add(1)
+	return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, ContentLength: 2,
+		Body: io.NopCloser(strings.NewReader("ok")), Request: r}, nil
+}
+
 func TestTokenGateRespectsContextWhileAnotherCallMints(t *testing.T) {
+	synctest.Test(t, testTokenGateRespectsContextWhileAnotherCallMints)
+}
+
+func testTokenGateRespectsContextWhileAnotherCallMints(t *testing.T) {
 	const name = "trustedrouter-custody/v1/requests/a.json"
-	fake := newFakeGCS(t, func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = io.WriteString(w, "ok")
-	})
 	ts := &blockingMutexTokenSource{
+		mu:      make(chan struct{}, 1),
 		entered: make(chan struct{}),
 		release: make(chan struct{}),
 		token:   testToken,
 	}
-	store := newTestStore(t, fake, ts)
+	store, err := New(testBucket, ts, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sent := &okStore{}
+	store.client.Transport = sent
+	store.timeout = time.Hour // so it is not what ends the calls that wait
+	started := time.Now()
 
 	firstDone := make(chan error, 1)
 	var firstBody []byte
@@ -1000,25 +1026,21 @@ func TestTokenGateRespectsContextWhileAnotherCallMints(t *testing.T) {
 	// Wait until the first call is inside Token() holding both the gate and mutex.
 	<-ts.entered
 
-	// Second call has a short deadline: it must fail promptly with
-	// context.DeadlineExceeded without sending any HTTP request.
-	shortCtx, shortCancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	// A second call ends exactly at its own deadline, with
+	// context.DeadlineExceeded and without an HTTP request.
+	const short = 50 * time.Millisecond
+	shortCtx, shortCancel := context.WithTimeout(context.Background(), short)
 	defer shortCancel()
-	start := time.Now()
-	_, err := store.Read(shortCtx, name, 1, 100)
-	elapsed := time.Since(start)
+	_, err = store.Read(shortCtx, name, 1, 100)
 	assertErrHidesToken(t, err, testToken)
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("second call err = %v, want context.DeadlineExceeded", err)
 	}
-	if elapsed > time.Second {
-		t.Fatalf("second call took %s, want return at its 50ms deadline", elapsed)
-	}
-	if fake.count() != 0 {
-		t.Fatalf("second call sent %d HTTP requests, want 0", fake.count())
+	if took := time.Since(started); took != short {
+		t.Fatalf("second call took %s, want its deadline of %s", took, short)
 	}
 
-	// Third call with an explicit cancellation also leaves the gate promptly.
+	// A third call, cancelled while it waits, leaves at once.
 	cancelCtx, cancel := context.WithCancel(context.Background())
 	thirdDone := make(chan error, 1)
 	go func() {
@@ -1026,35 +1048,39 @@ func TestTokenGateRespectsContextWhileAnotherCallMints(t *testing.T) {
 		thirdDone <- err
 	}()
 	time.Sleep(20 * time.Millisecond)
-	cancel()
 	select {
 	case err := <-thirdDone:
-		assertErrHidesToken(t, err, testToken)
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("third call err = %v, want context.Canceled", err)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("third call did not return promptly after cancel")
+		t.Fatalf("third call returned %v before anyone cancelled it", err)
+	default:
 	}
-	if fake.count() != 0 {
-		t.Fatalf("cancelled calls sent %d HTTP requests, want 0", fake.count())
+	cancelled := time.Now()
+	cancel()
+	err = <-thirdDone
+	assertErrHidesToken(t, err, testToken)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("third call err = %v, want context.Canceled", err)
+	}
+	if took := time.Since(cancelled); took != 0 {
+		t.Fatalf("third call returned %s after its cancellation, want at once", took)
+	}
+	if n := sent.requests.Load(); n != 0 {
+		t.Fatalf("the calls that gave up sent %d HTTP requests, want 0", n)
 	}
 
 	// Release the first call; it must still complete normally.
+	released := time.Now()
 	close(ts.release)
-	select {
-	case err := <-firstDone:
-		if err != nil {
-			t.Fatalf("first call failed after release: %v", err)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("first call did not finish after release")
+	if err := <-firstDone; err != nil {
+		t.Fatalf("first call failed after release: %v", err)
+	}
+	if took := time.Since(released); took != 0 {
+		t.Fatalf("first call returned %s after its release, want at once", took)
 	}
 	if string(firstBody) != "ok" {
 		t.Fatalf("first call body = %q, want ok", firstBody)
 	}
-	if fake.count() != 1 {
-		t.Fatalf("total HTTP requests = %d, want 1", fake.count())
+	if n := sent.requests.Load(); n != 1 {
+		t.Fatalf("total HTTP requests = %d, want 1", n)
 	}
 }
 

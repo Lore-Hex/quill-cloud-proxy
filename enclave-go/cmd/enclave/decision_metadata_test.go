@@ -68,7 +68,7 @@ func TestChatDecisionMetadataReturnedButExcludedFromControlPlane(t *testing.T) {
 				gateway := trustedrouter.New(control.URL, "internal-test", control.Client())
 				server, client := net.Pipe()
 				defer client.Close()
-				_ = client.SetDeadline(time.Now().Add(10 * time.Second))
+				_ = client.SetDeadline(time.Now().Add(hang))
 				streamer := &decisionMetadataLLM{outputTokens: outputTokens}
 				done := make(chan struct{})
 				go func() {
@@ -83,7 +83,7 @@ func TestChatDecisionMetadataReturnedButExcludedFromControlPlane(t *testing.T) {
 				resp, responseBody := readHTTPResponseBody(t, bufio.NewReader(client))
 				select {
 				case <-done:
-				case <-time.After(10 * time.Second):
+				case <-time.After(hang):
 					t.Fatal("request did not complete")
 				}
 				if resp.StatusCode != 200 || !strings.Contains(responseBody, `"confidence":0.98`) || !strings.Contains(responseBody, "private-decision-label") || !strings.Contains(responseBody, `"cost_microdollars":5`) {

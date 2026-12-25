@@ -6,11 +6,13 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -25,6 +27,7 @@ type catalogCloseObserver struct {
 	*tls.Conn
 	sentNotify bool
 	waiting    chan struct{}
+	ended      error // what ended the wait for the peer
 }
 
 func (c *catalogCloseObserver) CloseWrite() error {
@@ -34,11 +37,16 @@ func (c *catalogCloseObserver) CloseWrite() error {
 }
 
 func (c *catalogCloseObserver) Read(p []byte) (int, error) {
-	if c.sentNotify {
+	waits := c.sentNotify
+	if waits {
 		c.sentNotify = false
 		close(c.waiting)
 	}
-	return c.Conn.Read(p)
+	n, err := c.Conn.Read(p)
+	if waits {
+		c.ended = err
+	}
+	return n, err
 }
 
 func TestCatalogCloseDeliversBodyBeforeTransportTeardown(t *testing.T) {
@@ -56,7 +64,7 @@ func TestCatalogCloseDeliversBodyBeforeTransportTeardown(t *testing.T) {
 			rawClient, rawServer := net.Pipe()
 			defer rawClient.Close()
 			defer rawServer.Close()
-			_ = rawClient.SetDeadline(time.Now().Add(5 * time.Second))
+			_ = rawClient.SetDeadline(time.Now().Add(hang))
 			server := &catalogCloseObserver{Conn: tls.Server(rawServer, origin.TLS), waiting: make(chan struct{})}
 			done := make(chan struct{})
 			go func() {
@@ -100,14 +108,17 @@ func TestCatalogCloseDeliversBodyBeforeTransportTeardown(t *testing.T) {
 			case <-done:
 				t.Fatal("gateway closed the transport without waiting for the peer")
 			case <-server.waiting:
-			case <-time.After(5 * time.Second):
+			case <-time.After(hang):
 				t.Fatal("gateway did not initiate graceful close")
 			}
 			_ = rawClient.Close()
 			select {
 			case <-done:
-			case <-time.After(time.Second):
+			case <-time.After(hang):
 				t.Fatal("gateway retained transport after peer disconnected")
+			}
+			if server.ended == nil || errors.Is(server.ended, os.ErrDeadlineExceeded) {
+				t.Fatalf("the wait for the peer ended with %v, want its disconnection and not the grace", server.ended)
 			}
 		})
 	}
@@ -118,19 +129,16 @@ type catalogWaitConn struct{ net.Conn }
 func (catalogWaitConn) CloseWrite() error { return nil }
 
 func TestCatalogCloseWaitIsBounded(t *testing.T) {
-	client, server := net.Pipe()
-	defer client.Close()
-	defer server.Close()
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		drainCatalogClose(catalogWaitConn{server}, 20*time.Millisecond)
-	}()
-	select {
-	case <-done:
-	case <-time.After(time.Second):
-		t.Fatal("silent peer kept closing catalog connection open")
-	}
+	onTestClock(func(t *testing.T) {
+		client, server := net.Pipe()
+		defer client.Close()
+		defer server.Close()
+		start := time.Now()
+		drainCatalogClose(catalogWaitConn{server}, 20*time.Millisecond) // The peer stays silent.
+		if waited := time.Since(start); waited != 20*time.Millisecond {
+			t.Fatalf("a silent peer kept the closing connection open for %s, want 20ms", waited)
+		}
+	})(t)
 }
 
 func TestKeepAliveCatalogDoesNotDrain(t *testing.T) {

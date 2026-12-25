@@ -401,7 +401,7 @@ func awaitForTest(t *testing.T, ch <-chan struct{}) {
 	t.Helper()
 	select {
 	case <-ch:
-	case <-time.After(10 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Error("what the test waits for did not happen")
 	}
 }
@@ -461,7 +461,7 @@ func TestAuctionJobLeaseEndsAWriteThatHangs(t *testing.T) {
 		if got {
 			t.Fatal("the lease is held past its end")
 		}
-	case <-time.After(10 * time.Second):
+	case <-time.After(2 * time.Minute):
 		close(giveUp)
 		t.Fatal("the hanging write kept the instance from stopping")
 	}

@@ -101,7 +101,7 @@ func TestEndAuthorizeClockFaultUnlocksAndReleases(t *testing.T) {
 	go func() { x.Finish(); close(done) }()
 	select {
 	case <-done:
-	case <-time.After(time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("callback fault leaked execution mutex")
 	}
 	if h.Failures() != 1 || h.releases != 2 {

@@ -142,7 +142,7 @@ func TestSealedFinishSendCheckSeesARefusalDuringItsLookup(t *testing.T) {
 			close(renewal)
 			select {
 			case <-inLookup:
-			case <-time.After(10 * time.Second):
+			case <-time.After(2 * time.Minute):
 				t.Error("the summary's send check did not look the epoch up")
 			}
 			mark.Store(int64(front.count()))
@@ -165,7 +165,7 @@ func TestSealedFinishSendCheckSeesARefusalDuringItsLookup(t *testing.T) {
 		wake <- struct{}{}
 		select {
 		case <-renewal:
-		case <-time.After(10 * time.Second):
+		case <-time.After(2 * time.Minute):
 			t.Error("the heartbeat's renewal did not reach the store")
 		}
 	})
@@ -284,7 +284,7 @@ func TestSealedSignsNothingOnceTheLeaseEndsDuringItsLastCheck(t *testing.T) {
 				wake <- struct{}{}
 				select {
 				case <-renewal:
-				case <-time.After(10 * time.Second):
+				case <-time.After(2 * time.Minute):
 					t.Error("the heartbeat's renewal did not reach the store")
 				}
 			}
@@ -294,7 +294,7 @@ func TestSealedSignsNothingOnceTheLeaseEndsDuringItsLastCheck(t *testing.T) {
 				close(renewal)
 				select {
 				case <-inRead:
-				case <-time.After(10 * time.Second):
+				case <-time.After(2 * time.Minute):
 					t.Error("the signer's check did not read the service clock")
 				}
 				return ErrPrecondition
@@ -725,7 +725,7 @@ func TestSealedRefusalIsPublishedBeforeItsAnswerIsClosed(t *testing.T) {
 				wake <- struct{}{}
 				select {
 				case <-closing:
-				case <-time.After(10 * time.Second):
+				case <-time.After(2 * time.Minute):
 					t.Error("the adapter did not close the store's refusal of the renewal")
 				}
 			}
@@ -747,7 +747,7 @@ func TestSealedRefusalIsPublishedBeforeItsAnswerIsClosed(t *testing.T) {
 				o := op.Load()
 				return o != nil && errors.Is(o.stoppedError(), errLeaseLost)
 			}
-			deadline := time.Now().Add(10 * time.Second)
+			deadline := time.Now().Add(2 * time.Minute)
 			for !signed.Load() && !refused() {
 				if time.Now().After(deadline) {
 					t.Error("the signer's check did not decide")
@@ -1016,7 +1016,7 @@ func TestSealedLeaseDecisionWaitsForNoContext(t *testing.T) {
 		if err != nil {
 			t.Fatalf("the decision: %v", err)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(2 * time.Minute):
 		release()
 		<-decided
 		t.Fatal("the lease's decision waited in the work context's Done")

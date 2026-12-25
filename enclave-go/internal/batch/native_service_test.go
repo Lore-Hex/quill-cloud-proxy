@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
@@ -938,7 +939,7 @@ func TestNativeBatchAuthorizesItemsWithBoundedConcurrency(t *testing.T) {
 	for range 2 {
 		select {
 		case <-authorizer.started:
-		case <-time.After(time.Second):
+		case <-time.After(2 * time.Minute):
 			t.Fatal("native authorization did not reach configured concurrency")
 		}
 	}
@@ -954,7 +955,7 @@ func TestNativeBatchAuthorizesItemsWithBoundedConcurrency(t *testing.T) {
 		if completed.err != nil || completed.state.Stage != nativeStagePrepared {
 			t.Fatalf("prepare state=%#v err=%v", completed.state, completed.err)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("native authorization workers did not finish")
 	}
 	authorizer.mu.Lock()
@@ -1988,6 +1989,10 @@ func TestNativeBatchExpirationClaimsLeaseBeforeRefunding(t *testing.T) {
 }
 
 func TestNativeBatchExpirationRenewsLeaseWhileRefunding(t *testing.T) {
+	synctest.Test(t, testNativeBatchExpirationRenewsLeaseWhileRefunding)
+}
+
+func testNativeBatchExpirationRenewsLeaseWhileRefunding(t *testing.T) {
 	store := newMemoryObjectStore()
 	baseAuthorizer := &fakeNativeAuthorizer{provider: "openai"}
 	provider := &fakeNativeProvider{name: "openai", pendingPolls: 100}
@@ -2018,7 +2023,7 @@ func TestNativeBatchExpirationRenewsLeaseWhileRefunding(t *testing.T) {
 	case <-blocking.entered:
 	case err := <-done:
 		t.Fatalf("expiration returned before refund: %v", err)
-	case <-time.After(5 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("expiration did not reach refund")
 	}
 	before, err := store.Get(t.Context(), activeJobName(created.ID))
@@ -3000,7 +3005,7 @@ func TestNativeResultByteBudgetBlocksAtConfiguredLimit(t *testing.T) {
 			t.Fatalf("acquire after release: %#v", result)
 		}
 		budget.release(result.units)
-	case <-time.After(time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("budget did not unblock after release")
 	}
 }

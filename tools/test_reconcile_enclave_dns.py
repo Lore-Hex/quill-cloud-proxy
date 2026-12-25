@@ -23,6 +23,7 @@ import time
 import traceback
 import unittest
 import urllib.error
+import warnings
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from types import SimpleNamespace
@@ -53,7 +54,20 @@ class OfflinePopen(REAL_POPEN):
         super().__init__(args, *rest, **kwargs)
 
 
+def http_error(test: unittest.TestCase, url: str, code: int, message: str,
+               headers: http.client.HTTPMessage | None = None, body: io.BytesIO | None = None) -> urllib.error.HTTPError:
+    """An HTTPError that ends with its test. One left open says so on stderr
+    when it is collected, which may be while a later test reads what its own
+    code printed there."""
+    error = urllib.error.HTTPError(url, code, message, headers or http.client.HTTPMessage(), body)
+    test.addCleanup(error.close)
+    return error
+
+
 def setUpModule() -> None:
+    # An HTTPError nobody closed says so when it is collected, which is during
+    # whichever later test, and some of those compare all of stderr.
+    warnings.filterwarnings("ignore", "Implicitly cleaning up <HTTPError", ResourceWarning)
     # Any missed mock must fail here, never reach credentials or the network.
     def offline_run(command, *args, **kwargs):
         _offline(command)
@@ -2181,9 +2195,8 @@ class MembershipRecordTests(unittest.TestCase):
 
     # What one membership A record's write can raise, and whether another
     # attempt is worth it (_transient_write_failure).
-    @staticmethod
-    def http_error(code: int) -> urllib.error.HTTPError:
-        return urllib.error.HTTPError("https://dns.googleapis.com/", code, f"status {code}", {}, None)  # type: ignore[arg-type]
+    def http_error(self, code: int) -> urllib.error.HTTPError:
+        return http_error(self, "https://dns.googleapis.com/", code, f"status {code}")
 
     def transient_failures(self) -> dict[str, BaseException]:
         return {
@@ -3424,7 +3437,7 @@ class PassOrderTests(unittest.TestCase):
         first, second = "_gateway-vms.api.trustedrouter.com.", "_gateway-vms.api.quillrouter.com."
         failures = {
             "its write": {"membership_change_errors": [
-                urllib.error.HTTPError("https://dns.example", 403, "Forbidden", None, None)]},  # type: ignore[arg-type]
+                http_error(self, "https://dns.example", 403, "Forbidden")]},
             "its marker": {"failing": {("create", first): "403 Forbidden"}},
             # Positive control: nothing had failed, so there is nothing to say.
             "nothing": {},
@@ -4327,15 +4340,7 @@ class TrustDigestTests(unittest.TestCase):
         for name, value in header_pairs:
             headers[name] = value
         fp = io.BytesIO(b"unavailable") if with_body else None
-        err = urllib.error.HTTPError(
-            reconciler.TRUST_DIGEST_URL,
-            code,
-            "error",
-            headers,
-            fp,
-        )
-        self.addCleanup(err.close)
-        return err, fp
+        return http_error(self, reconciler.TRUST_DIGEST_URL, code, "error", headers, fp), fp
 
     def test_active_phase_stops_retry_before_sleep(self) -> None:
         err, fp = self._http_error()
@@ -5629,7 +5634,7 @@ reconcile: excluding from canonical us-west1
         drifted = self.flat(self.CANONICAL, [CENTRAL, WEST])
         drifted["ttl"] = 300
         desired = self.geo_record(self.CANONICAL)
-        conflict = reconciler.urllib.error.HTTPError("url", 412, "preconditionFailed", {}, None)
+        conflict = http_error(self, "url", 412, "preconditionFailed")
         with (mock.patch.object(reconciler, "current_dns_record", side_effect=[old, drifted]),
               mock.patch.object(reconciler, "submit_dns_change", side_effect=[conflict, None]) as submit):
             reconciler.replace_dns_record("zone", desired)
@@ -9643,8 +9648,7 @@ class BenchClockTests(unittest.TestCase):
         copy = bench.load(SCRIPT)
         clock = [100.0]
         digest = "sha256:" + "1" * 64
-        failures = [urllib.error.HTTPError(copy.TRUST_DIGEST_URL, 503, "unavailable",
-                                           http.client.HTTPMessage(), io.BytesIO()) for _ in range(2)]
+        failures = [http_error(self, copy.TRUST_DIGEST_URL, 503, "unavailable") for _ in range(2)]
         waits = []
 
         def advance(seconds):
@@ -9738,6 +9742,11 @@ class BenchVerdictTests(unittest.TestCase):
 
 
 class RunEndTests(unittest.TestCase):
+    def test_no_http_error_outlives_its_test(self) -> None:
+        # Else it warns in the middle of a test below that compares all of stderr.
+        source = Path(__file__).read_text(encoding="utf-8")
+        self.assertEqual(source.count("HTTPError" + "("), 1, "make it with http_error()")
+
     def test_a_check_not_begun_is_made_before_the_lease_is_released_unless_a_ctrl_c_ended_the_run(self) -> None:
         # What a run's end finds not begun (held_until_shut_down) is cancelled,
         # but for the balancer's check (finish=True), however the pass ended.

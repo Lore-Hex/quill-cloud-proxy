@@ -252,7 +252,7 @@ func TestAsyncLiveMainAllocationClass(t *testing.T) {
 	// Benchmark reads process-wide counters. Isolate this decoder measurement
 	// from other tests' background workers without changing its allocation bounds.
 	if os.Getenv("ASYNC_LIVE_ALLOCATION_CHILD") != "1" {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
 		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestAsyncLiveMainAllocationClass$") //nolint:gosec // Relaunch this test binary with a fixed selector.
 		cmd.Env = append(os.Environ(), "ASYNC_LIVE_ALLOCATION_CHILD=1")

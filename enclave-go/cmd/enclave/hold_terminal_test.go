@@ -169,7 +169,7 @@ func postJSON(t *testing.T, path string, gateway *trustedrouter.Client, provider
 	_ = client.Close()
 	select {
 	case <-handlerDone:
-	case <-time.After(10 * time.Second):
+	case <-time.After(hang):
 		t.Fatal("the connection handler did not finish")
 	}
 	return response.StatusCode, string(body)

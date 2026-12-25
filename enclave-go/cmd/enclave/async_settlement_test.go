@@ -9,11 +9,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/adapter"
@@ -70,11 +70,11 @@ func TestAsyncStreamFinalFrameJoinAndPendingMetadata(t *testing.T) {
 	t.Setenv("TR_ASYNC_SETTLE_NEGOTIATE", "on")
 	public := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{1}, 32)).Public().(ed25519.PublicKey)
 	t.Setenv("TR_ASYNC_SETTLE_TICKET_PUBLIC_KEYS", `{"test":"router-fixture~`+base64.RawURLEncoding.EncodeToString(public)+`"}`)
-	for _, scenario := range []string{"chat.completions", "responses", "chat.completions-stage-d", "responses-stage-d", "chat.completions-cleanup-timeout", "responses-cleanup-timeout", "chat.completions-stage-d-cleanup-timeout", "responses-stage-d-cleanup-timeout", "chat.completions-cancelled", "responses-cancelled", "responses-stage-d-cancelled"} {
-		t.Run(scenario, func(t *testing.T) {
-			slow := strings.HasSuffix(scenario, "-cleanup-timeout")
-			cancelled := strings.HasSuffix(scenario, "-cancelled")
-			route := strings.TrimSuffix(strings.TrimSuffix(scenario, "-cleanup-timeout"), "-cancelled")
+	for _, scenario := range []string{"chat.completions", "responses", "chat.completions-stage-d", "responses-stage-d", "chat.completions-cleanup-timeout", "responses-cleanup-timeout", "chat.completions-stage-d-cleanup-timeout", "responses-stage-d-cleanup-timeout", "chat.completions-cleanup-late", "responses-cleanup-late", "chat.completions-stage-d-cleanup-late", "responses-stage-d-cleanup-late", "chat.completions-cancelled", "responses-cancelled", "responses-stage-d-cancelled"} {
+		t.Run(scenario, onTestClock(func(t *testing.T) {
+			route, _, slow := strings.Cut(scenario, "-cleanup-")
+			late := strings.HasSuffix(scenario, "-late")
+			route, cancelled := strings.CutSuffix(route, "-cancelled")
 			stageD := strings.HasSuffix(route, "-stage-d")
 			route = strings.TrimSuffix(route, "-stage-d")
 			t.Setenv("QUILL_TERMINATE_AT_CAP", "off")
@@ -111,8 +111,8 @@ func TestAsyncStreamFinalFrameJoinAndPendingMetadata(t *testing.T) {
 			var release sync.Once
 			defer release.Do(func() { close(provider.release) })
 			var out asyncOutput
-			settled := make(chan struct{}, 1)
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			settled := make(chan time.Time, 1) // when it was asked for
+			router := withoutNetwork(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path == "/internal/gateway/authorize" {
 					_ = json.NewEncoder(w).Encode(f.Response)
 					return
@@ -126,6 +126,7 @@ func TestAsyncStreamFinalFrameJoinAndPendingMetadata(t *testing.T) {
 					w.WriteHeader(500)
 					return
 				}
+				asked := time.Now()
 				select {
 				case <-provider.stopped:
 				default:
@@ -156,12 +157,12 @@ func TestAsyncStreamFinalFrameJoinAndPendingMetadata(t *testing.T) {
 				}
 				w.WriteHeader(202)
 				_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"acceptance": map[string]any{"status": "accepted", "payload_hash": hash, "settlement_status": "pending"}, "trusted_router_settlement": map[string]any{"v": 1, "settlement_id": "auth-v1.settle", "settlement_status": "pending", "cost_microdollars": body.Terminal.ChargeMicro, "status_url": "/v1/settlements/auth-v1.settle", "poll_after_ms": 1000}}})
-				settled <- struct{}{}
+				settled <- asked
 			}))
-			defer server.Close()
-			t.Setenv("TR_CONTROL_PLANE_BASE_URL", server.URL)
+			const address = "http://127.0.0.1:18080"
+			t.Setenv("TR_CONTROL_PLANE_BASE_URL", address)
 			t.Setenv("TR_INTERNAL_GATEWAY_TOKEN", "test")
-			gateway := trustedrouter.New(server.URL, "test", server.Client())
+			gateway := trustedrouter.New(address, "test", router)
 			if stageD {
 				signer, err := receipt.NewSigner()
 				if err != nil {
@@ -189,13 +190,9 @@ func TestAsyncStreamFinalFrameJoinAndPendingMetadata(t *testing.T) {
 			if route == "responses" {
 				needle = "response.output_item.done"
 			}
-			deadline := time.After(3 * time.Second)
-			for !strings.Contains(out.String(), needle) {
-				select {
-				case <-deadline:
-					t.Fatalf("final frame delayed: %s", out.String())
-				case <-time.After(time.Millisecond):
-				}
+			synctest.Wait()
+			if !strings.Contains(out.String(), needle) {
+				t.Fatalf("final frame delayed: %s", out.String())
 			}
 			select {
 			case <-settled:
@@ -205,18 +202,30 @@ func TestAsyncStreamFinalFrameJoinAndPendingMetadata(t *testing.T) {
 			if cancelled {
 				cancelStream()
 			}
-			if slow || cancelled {
-				go func() { time.Sleep(6 * time.Second); release.Do(func() { close(provider.release) }) }()
-			} else {
+			// The end of a stream waits five seconds for its provider, settles, and
+			// joins it for another five; one that was canceled settles at once.
+			// Neither goes on once the provider has ended.
+			ends, settles, want := time.Now(), time.Duration(0), time.Duration(0)
+			switch {
+			case late:
+				settles, want = 5*time.Second, 6*time.Second
+				time.AfterFunc(want, func() { release.Do(func() { close(provider.release) }) })
+			case slow: // it ends only after the stream has
+				settles, want = 5*time.Second, 10*time.Second
+			case cancelled:
+				want = 5 * time.Second
+			default:
 				release.Do(func() { close(provider.release) })
 			}
-			select {
-			case <-done:
-			case <-time.After(9 * time.Second):
-				t.Fatal("stream did not finish")
+			<-done
+			if waited := time.Since(ends); waited != want {
+				t.Fatalf("the stream finished after %s, want %s", waited, want)
 			}
 			select {
-			case <-settled:
+			case asked := <-settled:
+				if waited := asked.Sub(ends); waited != settles {
+					t.Errorf("the stream settled after %s, want %s", waited, settles)
+				}
 			default:
 				t.Error("settlement was not attempted")
 			}
@@ -259,7 +268,7 @@ func TestAsyncStreamFinalFrameJoinAndPendingMetadata(t *testing.T) {
 			if pending < 0 || end < pending || strings.Index(text, needle) > pending {
 				t.Fatalf("metadata ordering: %s", text)
 			}
-		})
+		}))
 	}
 }
 

@@ -6,6 +6,7 @@ import (
 	"io"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -32,17 +33,28 @@ func TestSSEKeepaliveNeverSplitsAnEvent(t *testing.T) {
 }
 
 func TestSSEKeepaliveIsNotUsageAndStopsBeforeCompletion(t *testing.T) {
+	onTestClock(testSSEKeepaliveIsNotUsageAndStopsBeforeCompletion)(t)
+}
+
+func testSSEKeepaliveIsNotUsageAndStopsBeforeCompletion(t *testing.T) {
+	const interval = 7 * time.Second
 	var out synchronizedBuffer
 	chunked := newChunkedWriter(&out)
-	w, stop := startSSEKeepalive(t.Context(), chunked, time.Millisecond, func(err error) { t.Error(err) })
+	w, stop := startSSEKeepalive(t.Context(), chunked, interval, func(err error) { t.Error(err) })
 	defer stop()
 	stats := newStreamStatsWriter(w)
-	deadline := time.Now().Add(time.Second)
-	for !strings.Contains(out.String(), ": keepalive") && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
+	time.Sleep(interval - time.Nanosecond)
+	synctest.Wait()
+	if out.Len() != 0 {
+		t.Fatalf("a heartbeat before its time: %q", out.String())
 	}
-	if !strings.Contains(out.String(), ": keepalive") {
-		t.Fatal("no heartbeat while model idle")
+	for beats := 1; beats <= 2; beats++ {
+		time.Sleep(time.Nanosecond)
+		synctest.Wait()
+		if got := strings.Count(out.String(), ": keepalive"); got != beats {
+			t.Fatalf("%d heartbeats while model idle, want %d", got, beats)
+		}
+		time.Sleep(interval - time.Nanosecond)
 	}
 	if stats.BytesWritten() != 0 {
 		t.Fatal("heartbeat counted as delivered model output")
@@ -55,7 +67,8 @@ func TestSSEKeepaliveIsNotUsageAndStopsBeforeCompletion(t *testing.T) {
 		t.Fatal(err)
 	}
 	wire := out.String()
-	time.Sleep(5 * time.Millisecond)
+	time.Sleep(3 * interval)
+	synctest.Wait()
 	if out.String() != wire {
 		t.Fatal("heartbeat after completion")
 	}
@@ -66,15 +79,22 @@ type keepaliveFailureWriter struct{}
 func (keepaliveFailureWriter) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
 
 func TestSSEKeepaliveFailureCancelsProvider(t *testing.T) {
+	onTestClock(testSSEKeepaliveFailureCancelsProvider)(t)
+}
+
+func testSSEKeepaliveFailureCancelsProvider(t *testing.T) {
+	const interval = 7 * time.Second
 	failed := make(chan error, 1)
-	w, stop := startSSEKeepalive(t.Context(), keepaliveFailureWriter{}, time.Millisecond, func(err error) { failed <- err })
+	w, stop := startSSEKeepalive(t.Context(), keepaliveFailureWriter{}, interval, func(err error) { failed <- err })
 	defer stop()
+	time.Sleep(interval)
+	synctest.Wait()
 	select {
 	case err := <-failed:
 		if !errors.Is(err, io.ErrClosedPipe) {
 			t.Fatal(err)
 		}
-	case <-time.After(time.Second):
+	default:
 		t.Fatal("write failure did not reach provider cancellation")
 	}
 	if !errors.Is(w.ClientWriteErr(), io.ErrClosedPipe) {

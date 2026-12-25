@@ -114,7 +114,7 @@ func TestServeOnePolyphemusResponses(t *testing.T) {
 			gateway := trustedrouter.New(server.URL, "internal-token", server.Client())
 			serverConn, client := net.Pipe()
 			defer client.Close()
-			_ = client.SetDeadline(time.Now().Add(10 * time.Second))
+			_ = client.SetDeadline(time.Now().Add(hang))
 			go serveOne(context.Background(), serverConn, auth.New(nil), &fakeStreamingLLM{}, nil, nil, gateway, nil)
 			body := fmt.Sprintf(`{"model":"trustedrouter/polyphemus-1.0","input":"PRIVATE INPUT","max_output_tokens":32,"stream":%t,"session_id":%q}`, stream, sessionID)
 			_, err := fmt.Fprintf(client, "POST /v1/responses HTTP/1.1\r\nAuthorization: Bearer test-user-bearer\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(body), body)

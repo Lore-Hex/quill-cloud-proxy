@@ -65,7 +65,7 @@ func TestDNS01OrderSubmitsP384CSR(t *testing.T) {
 		}
 		return true
 	})
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	err := runDNS01Order(ctx, DNS01Config{
 		DNSName: "api-aws.trustedrouter.com", Email: "ops@example.test",

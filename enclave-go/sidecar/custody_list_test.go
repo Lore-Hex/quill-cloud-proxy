@@ -731,7 +731,7 @@ func (h *custodyListHarness) awaitLog(text string) {
 
 func (h *custodyListHarness) await(reached func() bool, otherwise string) {
 	h.t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(2 * time.Minute)
 	for !reached() {
 		if time.Now().After(deadline) {
 			h.t.Fatal(otherwise)
@@ -1357,7 +1357,7 @@ func TestCustodyListRefreshOnDemandGivesUpAfterItsLimit(t *testing.T) {
 	// When it returns inside its limit, its root is put in place, although
 	// the request that started it has long been answered.
 	close(release)
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(2 * time.Minute)
 	for h.verifier.current.Load() == before {
 		if time.Now().After(deadline) {
 			t.Fatal("the root of the late fetch was not put in place")
@@ -1387,7 +1387,7 @@ func TestCustodyListRequestStopsWaitingWhenItsCallerLeaves(t *testing.T) {
 	requireRefused(t, <-answered, http.StatusForbidden)
 
 	close(release)
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(2 * time.Minute)
 	for !strings.Contains(h.logs(), "released by the test") {
 		if time.Now().After(deadline) {
 			t.Fatal("the fetch did not end")
@@ -1421,12 +1421,16 @@ func TestCustodyListVerificationDoesNotWaitForARunningFetch(t *testing.T) {
 	<-ended
 }
 
-// awaitDone waits for a context to end.
+// awaitDone waits for a context to be cancelled.
 func awaitDone(t *testing.T, ctx context.Context, otherwise string) {
 	t.Helper()
 	select {
 	case <-ctx.Done():
-	case <-time.After(10 * time.Second):
+		// The fetch's own limit of two minutes ends it too, much later.
+		if !errors.Is(ctx.Err(), context.Canceled) {
+			t.Fatalf("%s: %v", otherwise, ctx.Err())
+		}
+	case <-time.After(2 * time.Minute):
 		t.Fatal(otherwise)
 	}
 }
@@ -1536,7 +1540,7 @@ func TestCustodyListLoopGoesOnAfterAGivenUpFetch(t *testing.T) {
 	cancel()
 	select {
 	case <-stopped:
-	case <-time.After(10 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("the loop did not stop with its context")
 	}
 	close(release)
@@ -1676,7 +1680,7 @@ func TestCustodyListLoopFetchesOncePerTwelveHours(t *testing.T) {
 	cancel()
 	select {
 	case <-stopped:
-	case <-time.After(10 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("the loop did not stop with its context")
 	}
 	// Four fetches, each with its own limit, and four waits of twelve hours:
@@ -1710,11 +1714,11 @@ func TestCustodyListLoopStopsWhileItsFetchIsRunning(t *testing.T) {
 	cancel()
 	select {
 	case <-stopped:
-	case <-time.After(10 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("the loop did not stop while its fetch was running")
 	}
 	close(release)
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(2 * time.Minute)
 	for !strings.Contains(h.logs(), "released by the test") {
 		if time.Now().After(deadline) {
 			t.Fatal("the fetch did not end")

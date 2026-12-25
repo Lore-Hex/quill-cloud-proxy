@@ -40,7 +40,7 @@ func (f *auctionLingeringLLM) InvokeStreaming(
 	case <-ctx.Done():
 		f.cancelled.Store(true)
 		return ctx.Err()
-	case <-time.After(3 * time.Second):
+	case <-time.After(hang):
 		return nil
 	}
 }
@@ -62,27 +62,31 @@ func TestAuctionGrantEvidenceWhenTheGatewayEndsTheInvocation(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			isolateProviderCircuits(t)
 			cp := newAuctionControlPlaneSpy(t)
-			provider := &auctionLingeringLLM{success: auctionFakeLLM{inputTokens: 19, outputTokens: 23, text: "Hello auction"}}
-			executor := &batchEnclaveExecutor{registry: auth.New(nil), backend: provider, gateway: cp.gateway(true)}
+			onTestClock(func(t *testing.T) {
+				begun := time.Now()
+				provider := &auctionLingeringLLM{success: auctionFakeLLM{inputTokens: 19, outputTokens: 23, text: "Hello auction"}}
+				executor := &batchEnclaveExecutor{registry: auth.New(nil), backend: provider, gateway: cp.gateway(true)}
 
-			status, _, respBody, outcome, err := executor.ExecuteGranted(
-				context.Background(), lookupHash, tc.endpoint, []byte(tc.body), "tr-batch:lingering:0", validAuctionGrant(false),
-			)
-			if err != nil {
-				t.Fatalf("ExecuteGranted: %v", err)
-			}
-			cp.assertZeroCalls(t)
-			if !provider.cancelled.Load() {
-				t.Fatal("control: the gateway did not cancel the invocation that was still running")
-			}
-			if status != http.StatusOK || !strings.Contains(string(respBody), "Hello auction") {
-				t.Fatalf("status = %d body=%s, want a 200 with the answer", status, respBody)
-			}
-			if !outcome.Authorized || !outcome.Settled || outcome.Failed || outcome.DuplicateTerminals != 0 ||
-				outcome.ProviderAttempts != 1 || outcome.ProviderRawStatus != 0 || !outcome.ProviderAnswered ||
-				outcome.ProviderFailed || outcome.ProviderInterrupted {
-				t.Fatalf("unexpected outcome: %#v", outcome)
-			}
+				status, _, respBody, outcome, err := executor.ExecuteGranted(
+					context.Background(), lookupHash, tc.endpoint, []byte(tc.body), "tr-batch:lingering:0", validAuctionGrant(false),
+				)
+				if err != nil {
+					t.Fatalf("ExecuteGranted: %v", err)
+				}
+				cp.assertZeroCalls(t)
+				if !provider.cancelled.Load() {
+					t.Fatal("control: the gateway did not cancel the invocation that was still running")
+				}
+				atOnce(t, begun, "the gateway cancelled the invocation")
+				if status != http.StatusOK || !strings.Contains(string(respBody), "Hello auction") {
+					t.Fatalf("status = %d body=%s, want a 200 with the answer", status, respBody)
+				}
+				if !outcome.Authorized || !outcome.Settled || outcome.Failed || outcome.DuplicateTerminals != 0 ||
+					outcome.ProviderAttempts != 1 || outcome.ProviderRawStatus != 0 || !outcome.ProviderAnswered ||
+					outcome.ProviderFailed || outcome.ProviderInterrupted {
+					t.Fatalf("unexpected outcome: %#v", outcome)
+				}
+			})(t)
 		})
 	}
 }
@@ -105,7 +109,7 @@ func (f *auctionSilentLLM) InvokeStreaming(
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
-	case <-time.After(3 * time.Second):
+	case <-time.After(hang):
 		return errors.New("the gateway never ended the try")
 	}
 }
@@ -121,27 +125,33 @@ func TestAuctionGrantNoOutputWithinTheFirstOutputLimitIsTheProvidersFailure(t *t
 	t.Cleanup(func() { firstByteBudget, finalCandidateFirstByteBudget = oldBudget, oldFinal })
 	isolateProviderCircuits(t)
 	cp := newAuctionControlPlaneSpy(t)
-	provider := &auctionSilentLLM{}
-	executor := &batchEnclaveExecutor{registry: auth.New(nil), backend: provider, gateway: cp.gateway(true)}
+	onTestClock(func(t *testing.T) {
+		begun := time.Now()
+		provider := &auctionSilentLLM{}
+		executor := &batchEnclaveExecutor{registry: auth.New(nil), backend: provider, gateway: cp.gateway(true)}
 
-	status, _, respBody, outcome, err := executor.ExecuteGranted(
-		context.Background(), trustedrouter.LookupHash("buyer-secret-bearer"), "/v1/chat/completions",
-		[]byte(`{"model":"grade/a","stream":false,"messages":[{"role":"user","content":"hi"}],"max_tokens":32}`),
-		"tr-batch:silent:0", validAuctionGrant(false),
-	)
-	if err != nil {
-		t.Fatalf("ExecuteGranted: %v", err)
-	}
-	cp.assertZeroCalls(t)
-	if status < http.StatusInternalServerError || strings.Contains(string(respBody), "never ended the try") {
-		t.Fatalf("status = %d body=%s, want a failure the gateway's limit brought about", status, respBody)
-	}
-	if calls := provider.calls.Load(); calls != 1 {
-		t.Fatalf("provider calls = %d, want 1: the one try used the whole wait", calls)
-	}
-	if !outcome.Authorized || outcome.Settled || !outcome.Failed || outcome.ProviderAttempts != 1 ||
-		outcome.ProviderRawStatus != 0 || outcome.ProviderAnswered ||
-		!outcome.ProviderFailed || outcome.ProviderInterrupted {
-		t.Fatalf("unexpected outcome: %#v", outcome)
-	}
+		status, _, respBody, outcome, err := executor.ExecuteGranted(
+			context.Background(), trustedrouter.LookupHash("buyer-secret-bearer"), "/v1/chat/completions",
+			[]byte(`{"model":"grade/a","stream":false,"messages":[{"role":"user","content":"hi"}],"max_tokens":32}`),
+			"tr-batch:silent:0", validAuctionGrant(false),
+		)
+		if err != nil {
+			t.Fatalf("ExecuteGranted: %v", err)
+		}
+		if took := time.Since(begun); took != firstByteBudget {
+			t.Fatalf("the try ended after %s, want the wait for the first output of %s", took, firstByteBudget)
+		}
+		cp.assertZeroCalls(t)
+		if status < http.StatusInternalServerError || strings.Contains(string(respBody), "never ended the try") {
+			t.Fatalf("status = %d body=%s, want a failure the gateway's limit brought about", status, respBody)
+		}
+		if calls := provider.calls.Load(); calls != 1 {
+			t.Fatalf("provider calls = %d, want 1: the one try used the whole wait", calls)
+		}
+		if !outcome.Authorized || outcome.Settled || !outcome.Failed || outcome.ProviderAttempts != 1 ||
+			outcome.ProviderRawStatus != 0 || outcome.ProviderAnswered ||
+			!outcome.ProviderFailed || outcome.ProviderInterrupted {
+			t.Fatalf("unexpected outcome: %#v", outcome)
+		}
+	})(t)
 }

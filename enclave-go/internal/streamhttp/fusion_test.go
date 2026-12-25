@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -152,7 +153,8 @@ func TestFusionProgressTimeout(t *testing.T) {
 
 func TestFusionTimeoutCancellationAndClose(t *testing.T) {
 	for _, cancelParent := range []bool{false, true} {
-		t.Run(map[bool]string{false: "close", true: "parent cancellation"}[cancelParent], func(t *testing.T) {
+		t.Run(map[bool]string{false: "close", true: "parent cancellation"}[cancelParent], inBubble(func(t *testing.T) {
+			start := time.Now()
 			ctx, cancel := context.WithCancel(WithFusionTimeout(context.Background()))
 			defer cancel()
 			var upstream context.Context
@@ -174,10 +176,9 @@ func TestFusionTimeoutCancellationAndClose(t *testing.T) {
 			} else {
 				_ = resp.Body.Close()
 			}
-			select {
-			case <-upstream.Done():
-			case <-time.After(time.Second):
-				t.Fatal("upstream context not released")
+			<-upstream.Done()
+			if waited := time.Since(start); waited != 0 {
+				t.Fatalf("upstream context released only after %s", waited)
 			}
 			body := resp.Body.(*progressBody)
 			body.watch.mu.Lock()
@@ -186,17 +187,22 @@ func TestFusionTimeoutCancellationAndClose(t *testing.T) {
 			if !stopped {
 				t.Fatal("idle timer not stopped")
 			}
-		})
+		}))
 	}
+}
+
+func inBubble(test func(*testing.T)) func(*testing.T) {
+	return func(t *testing.T) { synctest.Test(t, test) }
 }
 
 // A zero-timeout client models NEAR's pinned connection. No sockets are used.
 func TestDirectStreamIdleDeadline(t *testing.T) {
 	t.Setenv("QUILL_STREAM_IDLE_TIMEOUT_MS", "100")
 	for _, progress := range []bool{false, true} {
-		t.Run(map[bool]string{false: "silent_200", true: "stalls_after_progress"}[progress], func(t *testing.T) {
+		t.Run(map[bool]string{false: "silent_200", true: "stalls_after_progress"}[progress], inBubble(func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 			defer cancel()
+			start := time.Now()
 			client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 				pr, pw := io.Pipe()
 				go func() {
@@ -228,6 +234,13 @@ func TestDirectStreamIdleDeadline(t *testing.T) {
 			if progress && len(got) != 12*len(": thinking\n\n") {
 				t.Fatalf("raw keepalives failed to reset idle deadline: %q", got)
 			}
-		})
+			want := 100 * time.Millisecond
+			if progress {
+				want += 11 * 20 * time.Millisecond
+			}
+			if took := time.Since(start); took != want {
+				t.Fatalf("the stream ended after %s, want %s", took, want)
+			}
+		}))
 	}
 }

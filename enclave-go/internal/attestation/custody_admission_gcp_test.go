@@ -132,7 +132,7 @@ func TestCustodyOffPublicPathDoesNotTouchFairness(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(2 * time.Minute):
 		unlock()
 		<-done
 		t.Fatal("custody-off mint waited for fairness lock")
@@ -148,7 +148,7 @@ func TestCustodyOffPublicPathDoesNotTouchFairness(t *testing.T) {
 		if !errors.Is(err, context.Canceled) {
 			t.Fatal(err)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(2 * time.Minute):
 		unlock()
 		<-done
 		t.Fatal("cancellation waited for fairness lock")

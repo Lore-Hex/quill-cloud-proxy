@@ -14,6 +14,7 @@ import (
 	"errors"
 	"net"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -97,6 +98,10 @@ func TestFreshRecipientNativeProtocol(t *testing.T) {
 }
 
 func TestUnresponsiveParentHasBoundedDeadline(t *testing.T) {
+	synctest.Test(t, testUnresponsiveParentHasBoundedDeadline)
+}
+
+func testUnresponsiveParentHasBoundedDeadline(t *testing.T) {
 	_, signer, _ := fixture(t, "eu-west-1", 4)
 	ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
 	defer cancel()
@@ -111,8 +116,8 @@ func TestUnresponsiveParentHasBoundedDeadline(t *testing.T) {
 	if peer != nil {
 		_ = peer.Close()
 	}
-	if err == nil || time.Since(start) > 2*time.Second {
-		t.Fatal("unresponsive parent was not bounded")
+	if took := time.Since(start); err == nil || took != 400*time.Millisecond {
+		t.Fatalf("an unresponsive parent held the fetch for %s (%v), want its 400ms", took, err)
 	}
 }
 

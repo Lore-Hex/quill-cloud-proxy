@@ -175,7 +175,7 @@ func TestConnectionWatchChutesSharedFetch(t *testing.T) {
 		select {
 		case err := <-ch:
 			return err
-		case <-time.After(5 * time.Second):
+		case <-time.After(2 * time.Minute):
 			t.Fatalf("%s did not return within five seconds", what)
 			return nil
 		}
@@ -184,7 +184,7 @@ func TestConnectionWatchChutesSharedFetch(t *testing.T) {
 	go func() { first <- invoke(t.Context()) }()
 	select {
 	case <-entered: // the first invocation's fetch is at the provider
-	case <-time.After(5 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("the first invocation's fetch never reached the provider")
 	}
 
@@ -198,7 +198,7 @@ func TestConnectionWatchChutesSharedFetch(t *testing.T) {
 	var id string
 	select {
 	case id = <-secondID:
-	case <-time.After(5 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("the second invocation never started")
 	}
 	waitForSharedFetch(t, id)
@@ -233,7 +233,7 @@ func currentGoroutineID() string {
 // itself. It fails the test after five seconds.
 func waitForSharedFetch(t *testing.T, id string) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(2 * time.Minute)
 	buf := make([]byte, 1<<20)
 	for time.Now().Before(deadline) {
 		n := runtime.Stack(buf, true)

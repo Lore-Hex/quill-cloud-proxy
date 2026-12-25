@@ -143,7 +143,7 @@ func TestVertexArgumentsReachChatClientBeforeCallFinishes(t *testing.T) {
 		geminiCallEvent(`"functionCall":{"partialArgs":[{"jsonPath":"$.items[0].text","stringValue":"early-fragment","willContinue":true}],"willContinue":true}`))
 	select {
 	case <-first:
-	case <-time.After(3 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("no Chat Completions argument delta before Vertex completion")
 	}
 	write(geminiCallEvent(`"functionCall":{"partialArgs":[{"jsonPath":"$.items[0].text","stringValue":"\n\"\\","willContinue":true},{"jsonPath":"$.items[0].text"},{"jsonPath":"$.items[1]","boolValue":false},{"jsonPath":"$['a.b']","nullValue":null},{"jsonPath":"$.n","numberValue":9007199254740993}],"willContinue":true}`) +

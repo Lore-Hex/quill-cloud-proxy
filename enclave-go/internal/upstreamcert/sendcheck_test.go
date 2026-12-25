@@ -50,10 +50,10 @@ func TestCheckedCertificateTransport(t *testing.T) {
 				}()
 				return local, nil
 			}
-			base := &http.Transport{TLSClientConfig: cfg, DialTLSContext: registry.DialTLSContext(dial, cfg, time.Second), ForceAttemptHTTP2: true}
+			base := &http.Transport{TLSClientConfig: cfg, DialTLSContext: registry.DialTLSContext(dial, cfg, 2*time.Minute), ForceAttemptHTTP2: true}
 			tr := &Transport{Base: base, Registry: registry}
 			refused := errors.New("permission ended")
-			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 			defer cancel()
 			if tracked {
 				ctx = WithCarrier(ctx)

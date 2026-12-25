@@ -399,7 +399,7 @@ func (g *renewalGate) renewOnce(t *testing.T) bool {
 	var waiting context.Context
 	select {
 	case waiting = <-g.waits:
-	case <-time.After(5 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("the lease never waited for a renewal")
 	}
 	g.renew <- struct{}{}
@@ -408,7 +408,7 @@ func (g *renewalGate) renewOnce(t *testing.T) bool {
 		return true
 	case <-waiting.Done():
 		return false
-	case <-time.After(5 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("the renewal neither ended nor was refused")
 	}
 	return false
@@ -550,7 +550,7 @@ func TestSealedRunWritesNothingAfterItSeesDamage(t *testing.T) {
 			if where != unexpected {
 				select {
 				case <-seen:
-				case <-time.After(15 * time.Second):
+				case <-time.After(2 * time.Minute):
 					t.Fatal("the run did not see the damage")
 				}
 				renewed = gate.renewOnce(t)
