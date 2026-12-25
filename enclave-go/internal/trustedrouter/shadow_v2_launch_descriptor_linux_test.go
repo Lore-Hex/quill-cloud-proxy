@@ -31,7 +31,7 @@ func TestStartupDescriptorDoesNotOwnEpoll(t *testing.T) {
 	}
 	f := os.NewFile(uintptr(fd), "epoll-test")
 	defer f.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	command := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestStartupDescriptorDoesNotOwnEpoll$") // #nosec G204 -- Re-exec this test binary with a fixed selector.
 	command.ExtraFiles = []*os.File{f}

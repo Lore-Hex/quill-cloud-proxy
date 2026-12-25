@@ -53,7 +53,7 @@ func TestAuctionGrantWriteTheGatewayRefusedIsNotTheProvidersFailure(t *testing.T
 		}
 		select {
 		case <-closed:
-		case <-time.After(3 * time.Second):
+		case <-time.After(hang):
 			return errors.New("the gateway's end was never closed")
 		}
 		if _, err := io.WriteString(w, "second"); err != nil {
@@ -75,7 +75,7 @@ func TestAuctionGrantWriteTheGatewayRefusedIsNotTheProvidersFailure(t *testing.T
 	close(closed)
 	select {
 	case <-invocation.done:
-	case <-time.After(5 * time.Second):
+	case <-time.After(hang):
 		t.Fatal("the invocation did not return")
 	}
 	if !refused.Load() {

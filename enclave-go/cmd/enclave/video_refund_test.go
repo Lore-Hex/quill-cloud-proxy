@@ -362,7 +362,7 @@ func TestVideoRoutingRefundPollingDuringOutage(t *testing.T) {
 	unrelated := trustedrouter.VideoJob{ID: "job-unrelated", AuthorizationID: "unrelated", Provider: "fal", EndpointID: "fallback", Model: "minimax/h3-max", ProviderModel: "minimax/h3-max", ProviderJobID: "working", Status: "pending", QuotedMicrodollars: 500000}
 	a.jobs[unrelated.ID] = unrelated
 	a.order = append(a.order, unrelated.ID)
-	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), hang)
 	defer cancel()
 	before := len(a.refunds)
 	n, err := s.drain(ctx)
@@ -371,6 +371,10 @@ func TestVideoRoutingRefundPollingDuringOutage(t *testing.T) {
 	}
 }
 func TestVideoRoutingRefundClaimTimeoutAndLeaseRetry(t *testing.T) {
+	onTestClock(testVideoRoutingRefundClaimTimeoutAndLeaseRetry)(t)
+}
+
+func testVideoRoutingRefundClaimTimeoutAndLeaseRetry(t *testing.T) {
 	a := newRefundAuthority(t)
 	a.failRefund = true
 	s, _, _ := a.service()
@@ -383,7 +387,7 @@ func TestVideoRoutingRefundClaimTimeoutAndLeaseRetry(t *testing.T) {
 		t.Fatalf("drain: %d %v", n, err)
 	}
 	// Refund has its own 10s deadline inside the worker's 45s per-job budget.
-	if elapsed := time.Since(start); elapsed > 15*time.Second || a.refundBudget <= 0 || a.refundBudget > 45*time.Second {
+	if elapsed := time.Since(start); elapsed != 10*time.Second || a.refundBudget != 10*time.Second {
 		t.Fatalf("unbounded claimed refund: elapsed=%v budget=%v", elapsed, a.refundBudget)
 	}
 	if a.jobs[job.ID].Status != "submitting" || !a.held[job.AuthorizationID] {

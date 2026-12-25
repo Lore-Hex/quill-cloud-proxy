@@ -88,6 +88,14 @@ jobs:
         with:
           go-version: "1.27.5"
           cache-dependency-path: enclave-go/near-transport/go.sum
+      - name: Download the modules and the scanner
+        if: matrix.part == 'module'
+        working-directory: enclave-go/near-transport
+        run: |
+          "$GITHUB_WORKSPACE/tools/ci-fetch.sh" go mod download
+          git ls-files --error-unmatch go.mod go.sum  # a missing one would be made anew, and git diff does not show a new file
+          git diff --exit-code -- go.mod go.sum  # the download would mend them, and hide that they need it
+          "$GITHUB_WORKSPACE/tools/ci-fetch.sh" go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 -version
       - name: Check the isolated NEAR transport offline
         if: matrix.part == 'module'
         working-directory: enclave-go/near-transport
@@ -250,6 +258,16 @@ jobs:
             --require-hashes -r "$RUNNER_TEMP/sealing-requirements.txt"
           echo "QUILL_AWS_SEALER_PYTHON=$RUNNER_TEMP/sealing-contract/bin/python" >> "$GITHUB_ENV"
           echo "QUILL_AZURE_SEALER_PYTHON=$RUNNER_TEMP/sealing-contract/bin/python" >> "$GITHUB_ENV"
+      - name: Download the modules
+        run: |
+          "$GITHUB_WORKSPACE/tools/ci-fetch.sh" go mod download
+          git ls-files --error-unmatch go.mod go.sum  # a missing one would be made anew, and git diff does not show a new file
+          git diff --exit-code -- go.mod go.sum  # the download would mend them, and hide that they need it
+      - name: Download the linter and the scanner
+        if: matrix.part == 'checks'
+        run: |
+          "$GITHUB_WORKSPACE/tools/ci-fetch.sh" go run github.com/golangci/golangci-lint/cmd/golangci-lint@v1.64.8 version
+          "$GITHUB_WORKSPACE/tools/ci-fetch.sh" go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 -version
       - name: Build (${{ matrix.tags }})
         if: matrix.part == 'checks'
         run: go build -tags '${{ matrix.tags }}' ./...
@@ -382,8 +400,16 @@ jobs:
         with:
           go-version: "1.27.5"
           cache-dependency-path: enclave-go/sidecar/go.sum
-      - name: Build, vet, race-test and scan AWS attestation sidecar
+      - name: Download the sidecar's modules and the scanner
         if: &sidecar-ready ${{ !cancelled() && steps.sidecar-go.outcome == 'success' }}
+        working-directory: enclave-go/sidecar
+        run: |
+          "$GITHUB_WORKSPACE/tools/ci-fetch.sh" go mod download
+          git ls-files --error-unmatch go.mod go.sum  # a missing one would be made anew, and git diff does not show a new file
+          git diff --exit-code -- go.mod go.sum  # the download would mend them, and hide that they need it
+          "$GITHUB_WORKSPACE/tools/ci-fetch.sh" go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 -version
+      - name: Build, vet, race-test and scan AWS attestation sidecar
+        if: *sidecar-ready
         working-directory: enclave-go/sidecar
         env:
           CLOUD_TAG: cloud_aws
@@ -590,6 +616,8 @@ jobs:
       - name: Test deploy gate helpers
         if: matrix.part == 'helpers'
         run: |
+          python3 tools/test_go_test_limits.py
+          python3 tools/test_fake_clock.py
           python3 tools/test_synthetic_gate_status.py
           python3 tools/test_provider_probe_status.py
           python3 tools/test_watchdog.py

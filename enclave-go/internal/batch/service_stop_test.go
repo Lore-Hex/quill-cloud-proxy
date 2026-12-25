@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -135,7 +136,7 @@ func (f *shadowFixture) storeCallCount() int {
 // that work which never joins fails the test instead of hanging it.
 func stopWithin(t *testing.T, s *Service) bool {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 	return s.Stop(ctx)
 }
@@ -194,13 +195,13 @@ func TestStopEndsAJobMidWorkAndJoinsEveryObservation(t *testing.T) {
 			f.service.Start(startCtx)
 			select {
 			case <-held:
-			case <-time.After(30 * time.Second):
+			case <-time.After(2 * time.Minute):
 				t.Fatal("the job's provider call was not reached")
 			}
 			// An orderly exit: the signal ends the tasks' context, then the
 			// service is stopped.
 			exit()
-			stopCtx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			stopCtx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 			defer cancel()
 			if !f.service.Stop(stopCtx) {
 				t.Fatal("Stop did not join the work")
@@ -295,13 +296,13 @@ func TestStopWaitsForACheckpointWriteInFlight(t *testing.T) {
 			f.service.Start(startCtx)
 			select {
 			case <-writing:
-			case <-time.After(30 * time.Second):
+			case <-time.After(2 * time.Minute):
 				t.Fatal("no checkpoint was written")
 			}
 			exit()
 			stopped := make(chan bool, 1)
 			go func() {
-				stopCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				stopCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 				defer cancel()
 				stopped <- f.service.Stop(stopCtx)
 			}()
@@ -418,7 +419,7 @@ func TestStopLetsAReadInProgressFinish(t *testing.T) {
 	}()
 	<-entered
 	stopped := make(chan bool, 1)
-	stopCtx, cancelStop := context.WithTimeout(t.Context(), 30*time.Second)
+	stopCtx, cancelStop := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancelStop()
 	go func() { stopped <- f.service.Stop(stopCtx) }()
 	select {
@@ -559,7 +560,7 @@ func heldTaskStop(t *testing.T, f *shadowFixture, entered, release chan struct{}
 	f.service.Start(startCtx)
 	select {
 	case <-entered:
-	case <-time.After(30 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatalf("the %s made no store call", task)
 	}
 	exit()
@@ -597,6 +598,7 @@ func TestStopEndsASlowJudgementPass(t *testing.T) {
 	judge := f.service.storage.judge
 	epoch := format3.EpochID{0x5a, 0x5a, 0x5a}
 	listing := make(chan struct{})
+	var ended atomic.Value // what ended the listing
 	var once sync.Once
 	f.timed.mu.Lock()
 	f.timed.beforeList = func(ctx context.Context, prefix string) error {
@@ -604,6 +606,7 @@ func TestStopEndsASlowJudgementPass(t *testing.T) {
 			once.Do(func() { close(listing) })
 			// A store that answers only once its caller gives up.
 			<-ctx.Done()
+			ended.Store(ctx.Err())
 			return ctx.Err()
 		}
 		return nil
@@ -620,10 +623,13 @@ func TestStopEndsASlowJudgementPass(t *testing.T) {
 	if verdict := <-answered; verdict != heldNothing {
 		t.Fatalf("the caller that went away got %s", verdict)
 	}
-	stopCtx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	stopCtx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 	if !f.service.Stop(stopCtx) {
 		t.Fatal("a judgement pass whose store does not answer held Stop past its deadline")
+	}
+	if err, _ := ended.Load().(error); !errors.Is(err, context.Canceled) {
+		t.Fatalf("the listing ended with %v, want it cancelled by Stop and not at its own limit", err)
 	}
 	if verdict, _ := judge.keptVerdict(epoch); verdict != heldNothing {
 		t.Fatalf("the ended pass was kept as %s", verdict)

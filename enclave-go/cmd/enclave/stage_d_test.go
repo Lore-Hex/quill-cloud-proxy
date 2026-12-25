@@ -329,7 +329,7 @@ func TestDueHeartbeatStallsSliceUntilPinnedAcceptance(t *testing.T) {
 	go func() { done <- controller.beforeSlice(adapter.StreamDelta{Type: "text_delta", Text: "abcd"}) }()
 	select {
 	case <-requestSeen:
-	case <-time.After(time.Second):
+	case <-time.After(hang):
 		t.Fatal("heartbeat was not sent")
 	}
 	select {
@@ -511,7 +511,7 @@ func TestServeStreamingStageDPreHeaderWaitsForHeartbeatAcceptance(t *testing.T) 
 	close(provider.release)
 	select {
 	case <-heartbeatSeen:
-	case <-time.After(time.Second):
+	case <-time.After(hang):
 		t.Fatal("heartbeat not sent")
 	}
 	if out.Len() != 0 {
@@ -520,7 +520,7 @@ func TestServeStreamingStageDPreHeaderWaitsForHeartbeatAcceptance(t *testing.T) 
 	close(heartbeatRelease)
 	select {
 	case <-done:
-	case <-time.After(5 * time.Second):
+	case <-time.After(hang):
 		t.Fatal("stream did not finish")
 	}
 	if body := out.String(); !strings.Contains(body, "HTTP/1.1 200 OK") || !strings.Contains(body, "data: [DONE]") {

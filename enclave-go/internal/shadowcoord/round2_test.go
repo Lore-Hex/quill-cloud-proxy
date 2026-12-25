@@ -188,7 +188,7 @@ func Test64PredecisionsDoNotHoldLockDuringEvaluation(t *testing.T) {
 	go func() { wg.Wait(); close(others) }()
 	select {
 	case <-others:
-	case <-time.After(2 * time.Second):
+	case <-time.After(2 * time.Minute):
 		close(paused.release)
 		<-done
 		<-others

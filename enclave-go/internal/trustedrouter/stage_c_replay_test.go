@@ -255,7 +255,7 @@ func TestStageCConcurrentReserveEntersOnce(t *testing.T) {
 	var err error
 	select {
 	case err = <-second:
-	case <-time.After(time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Error("second reserve reached the blocked transport")
 	}
 	close(release)

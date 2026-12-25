@@ -15,6 +15,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+from fake_clock import HANG
+
 ROOT = Path(__file__).resolve().parents[1]
 PY = "tools/gate_hold.py"
 LIB = "tools/gate-hold-lib.sh"
@@ -348,7 +350,7 @@ MUTATIONS = [
           ("primary restore", "        # slow, and less than 2 more at 32.\n", 6),
           ("final cleanup", "      - name: Clear healthy rollout-created canonical drains\n", 5))),
     ("job limit past the worst case", WORKFLOW,
-     "    timeout-minutes: 360", "    timeout-minutes: 355",
+     "recomputes it.\n    timeout-minutes: 360", "recomputes it.\n    timeout-minutes: 355",
      "Wiring.test_the_rollout_job_ends_before_githubs_limit_in_the_worst_case"),
 ]
 
@@ -365,10 +367,11 @@ def main(names: set[str]) -> int:
             completed = subprocess.run(  # noqa: S603 - fixed test command on the copy
                 [sys.executable, "tools/test_gate_hold.py", test], cwd=copy,
                 env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
-                capture_output=True, text=True, timeout=240, check=False,
+                capture_output=True, text=True, check=False,
+                timeout=2 * HANG,  # the test ends a script that hangs, and all it began, itself
             )
             output = completed.stdout + completed.stderr
-            if "SyntaxError" in output or "ImportError" in output:
+            if any(error in output for error in ("SyntaxError", "ImportError", "ScriptHungError")):
                 return "build-broken"
             return "survived" if completed.returncode == 0 else "red"
 

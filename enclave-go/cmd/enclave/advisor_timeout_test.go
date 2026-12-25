@@ -67,7 +67,7 @@ func TestAdvisorRequestDeadline(t *testing.T) {
 	t.Cleanup(func() { advisorRequestTimeout = oldTimeout })
 	for _, kind := range []string{"worker", "fusion advice", "fusion worker", "partner", "hidden"} {
 		for _, stream := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/stream=%t", kind, stream), func(t *testing.T) {
+			t.Run(fmt.Sprintf("%s/stream=%t", kind, stream), onTestClock(func(t *testing.T) {
 				var active, blocked atomic.Int32
 				var completionDeadline atomic.Int64
 				gateway, recorder := newFusionBudgetGateway(t, func(r *http.Request) {
@@ -114,8 +114,12 @@ func TestAdvisorRequestDeadline(t *testing.T) {
 				if err != nil || !handled {
 					t.Fatalf("handled=%t error=%v", handled, err)
 				}
-				if elapsed := time.Since(started); elapsed > time.Second {
-					t.Fatalf("advisor did not stop at its deadline: %s", elapsed)
+				want := advisorRequestTimeout
+				if completionDeadline.Load() != 0 {
+					want += time.Millisecond // the settle held back above
+				}
+				if elapsed := time.Since(started); elapsed != want {
+					t.Fatalf("advisor stopped after %s, want %s", elapsed, want)
 				}
 				resp, err := http.ReadResponse(bufio.NewReader(&out), nil)
 				if err != nil {
@@ -167,7 +171,7 @@ func TestAdvisorRequestDeadline(t *testing.T) {
 						t.Errorf("completed inner usage changed: %#v", call)
 					}
 				}
-			})
+			}))
 		}
 	}
 }
@@ -177,7 +181,7 @@ func TestFusionAdvisorDeadline(t *testing.T) {
 	fusionAdvisorTimeout = 100 * time.Millisecond
 	t.Cleanup(func() { fusionAdvisorTimeout = oldTimeout })
 	for _, kind := range []string{"advice tool", "final error", "final fallback"} {
-		t.Run(kind, func(t *testing.T) {
+		t.Run(kind, onTestClock(func(t *testing.T) {
 			gateway, recorder := newFusionBudgetGateway(t, func(r *http.Request) { checkAdvisorFinalizationContext(t, r) })
 			config := testAdvisorConfig(t)
 			config.AdvisorModels = []string{trustedRouterPrometheus40Model}
@@ -212,8 +216,8 @@ func TestFusionAdvisorDeadline(t *testing.T) {
 			} else {
 				result, _, err = runAdvisorFinal(ctx, provider, req, config, req.Messages, gateway, nil, "bearer", "id", "log", nil, nil, 0, nil)
 			}
-			if time.Since(started) > time.Second || ctx.Err() != nil || blocked.Load() == 0 {
-				t.Fatalf("fusion advice did not stop at its own bound: %v", err)
+			if elapsed := time.Since(started); elapsed != fusionAdvisorTimeout || ctx.Err() != nil || blocked.Load() == 0 {
+				t.Fatalf("fusion advice stopped after %s, want its own bound %s: %v", elapsed, fusionAdvisorTimeout, err)
 			}
 			if kind == "final error" {
 				if !errors.Is(err, context.DeadlineExceeded) {
@@ -227,13 +231,13 @@ func TestFusionAdvisorDeadline(t *testing.T) {
 			if len(recorder.refund) != int(blocked.Load()) || len(recorder.authorize) != len(recorder.refund)+len(recorder.settle) {
 				t.Fatalf("unfinalized calls: %#v", recorder)
 			}
-		})
+		}))
 	}
 }
 
 func TestFusionCollectorClosesReader(t *testing.T) {
 	for _, kind := range []string{"message_stop", "collector error"} {
-		t.Run(kind, func(t *testing.T) {
+		t.Run(kind, onTestClock(func(t *testing.T) {
 			gateway, recorder := newFusionBudgetGateway(t)
 			writerDone := make(chan error, 1)
 			provider := advisorTimeoutLLM(func(ctx context.Context, req *types.OpenAIChatRequest, out io.Writer) error {
@@ -271,7 +275,7 @@ func TestFusionCollectorClosesReader(t *testing.T) {
 			if kind == "collector error" && (len(recorder.settle) != 0 || len(recorder.refund) != 1) {
 				t.Fatal("failed generation was not refunded")
 			}
-		})
+		}))
 	}
 }
 
@@ -290,6 +294,10 @@ func TestPartnerSettlementSurvivesAdvisorDeadline(t *testing.T) {
 }
 
 func TestAdvisorDeadlineStopsProviderFallback(t *testing.T) {
+	onTestClock(testAdvisorDeadlineStopsProviderFallback)(t)
+}
+
+func testAdvisorDeadlineStopsProviderFallback(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
 	defer cancel()
 	var calls atomic.Int32

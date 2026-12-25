@@ -88,7 +88,7 @@ func TestHeldProtectorAsksAgainAfterWaitingForItsLock(t *testing.T) {
 		// is about to. The permission runs out before it gets the lock.
 		select {
 		case <-asked:
-		case <-time.After(2 * time.Second):
+		case <-time.After(2 * time.Minute):
 			// The act went for the lock without a question. Then what
 			// follows would be a test of something else: the lock is
 			// given up, the act is let finish, and the case has failed.

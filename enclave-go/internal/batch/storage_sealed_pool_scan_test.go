@@ -280,7 +280,7 @@ func TestPoolWorkerRunsWithoutThePoolsClients(t *testing.T) {
 		if wait != time.Minute {
 			t.Errorf("the next tick comes after %v", wait)
 		}
-	case <-time.After(30 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("no tick")
 	}
 	alone.waitAuctionWorkerIdle()
@@ -288,7 +288,7 @@ func TestPoolWorkerRunsWithoutThePoolsClients(t *testing.T) {
 		t.Error("no worker took the job")
 	}
 	end()
-	stopCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	stopCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	if !alone.Stop(stopCtx) {
 		t.Fatal("Stop did not join the worker")
@@ -651,11 +651,14 @@ func TestSealedPoolLookEndsWhenTheBookIsAsked(t *testing.T) {
 		if name != endless {
 			return nil
 		}
+		if until, limited := ctx.Deadline(); !limited || time.Until(until) > w.service.auction.QuietPollInterval {
+			t.Errorf("the read has until %v (%t), want it to end when the book is asked", until, limited)
+		}
 		select {
 		case <-ctx.Done():
 			w.serviceClock.advance(w.service.auction.QuietPollInterval)
 			return ctx.Err()
-		case <-time.After(30 * time.Second):
+		case <-time.After(2 * time.Minute):
 			t.Error("the read was not given up")
 			return errors.New("no answer")
 		}
@@ -844,9 +847,9 @@ func (w *sealedPoolWork) passesOf(t *testing.T, until, holds time.Duration) stri
 		return nil
 	})
 	working := func(digit string) bool { return w.service.auctionWorker.isInFlight(poolIDOf(digit)) }
-	until30s := func(what string, came func() bool) {
+	soon := func(what string, came func() bool) {
 		t.Helper()
-		for end := time.Now().Add(30 * time.Second); !came(); time.Sleep(time.Millisecond) {
+		for end := time.Now().Add(2 * time.Minute); !came(); time.Sleep(time.Millisecond) {
 			if time.Now().After(end) {
 				t.Fatal(what)
 			}
@@ -855,7 +858,7 @@ func (w *sealedPoolWork) passesOf(t *testing.T, until, holds time.Duration) stri
 	began := map[string]time.Duration{}
 	end := func(digit string) {
 		close(isOver(digit))
-		until30s("a pass does not end", func() bool { return !working(digit) })
+		soon("a pass does not end", func() bool { return !working(digit) })
 		mu.Lock()
 		delete(over, digit)
 		delete(writes, digit)
@@ -872,7 +875,7 @@ func (w *sealedPoolWork) passesOf(t *testing.T, until, holds time.Duration) stri
 		}
 		wait := w.service.runAuctionTick(t.Context())
 		// A pass that has nothing to do ends without a write.
-		until30s("a pass does not begin", func() bool {
+		soon("a pass does not begin", func() bool {
 			mu.Lock()
 			defer mu.Unlock()
 			return !slices.ContainsFunc(digits, func(digit string) bool { return working(digit) && !writes[digit] })
@@ -1099,7 +1102,7 @@ func TestPoolScanThatStartsNoSealedJobKeepsItsTurn(t *testing.T) {
 		if digit != "1" {
 			t.Errorf("the free worker took job %s", digit)
 		}
-	case <-time.After(30 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Error("no worker took a job")
 	}
 }

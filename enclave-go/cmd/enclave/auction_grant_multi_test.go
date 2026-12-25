@@ -190,7 +190,7 @@ func TestAuctionWorkerOpenGrantCanDispatchPrepaidEndToEnd(t *testing.T) {
 
 	select {
 	case <-settledAll:
-	case <-time.After(5 * time.Second):
+	case <-time.After(hang):
 		t.Fatal("timed out waiting for unroutable open grants to settle")
 	}
 	cancelWorker()

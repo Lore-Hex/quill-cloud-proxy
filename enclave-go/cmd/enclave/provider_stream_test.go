@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/llm"
@@ -430,7 +431,7 @@ func captureProviderStreamStderr(t *testing.T, fn func() *providerInvocation) st
 		// Also support captures that invoke providers without a handler.
 		select {
 		case <-invocation.done:
-		case <-time.After(5 * time.Second):
+		case <-time.After(hang):
 			t.Fatal("provider invocation did not finish before restoring captured stderr")
 		}
 	}
@@ -481,7 +482,7 @@ func TestCaptureProviderStreamStderrWaitsForProviderCompletion(t *testing.T) {
 		t.Cleanup(func() {
 			select {
 			case <-invocation.done:
-			case <-time.After(5 * time.Second):
+			case <-time.After(hang):
 				t.Error("provider invocation did not finish during cleanup")
 			}
 		})
@@ -495,12 +496,17 @@ func TestCaptureProviderStreamStderrWaitsForProviderCompletion(t *testing.T) {
 }
 
 func TestServeStreamingDoesNotWriteSuccessHeadBeforeProviderFirstByte(t *testing.T) {
+	onTestClock(testServeStreamingDoesNotWriteSuccessHeadBeforeProviderFirstByte)(t)
+}
+
+func testServeStreamingDoesNotWriteSuccessHeadBeforeProviderFirstByte(t *testing.T) {
 	client := &blockingFirstByteClient{
 		started: make(chan struct{}),
 		release: make(chan struct{}),
 	}
 	out := &synchronizedBuffer{}
 	done := make(chan struct{})
+	begun := time.Now()
 	go func() {
 		defer close(done)
 		serveStreaming(
@@ -518,17 +524,18 @@ func TestServeStreamingDoesNotWriteSuccessHeadBeforeProviderFirstByte(t *testing
 		t.Fatalf("response bytes before provider first byte = %d, want 0", got)
 	}
 	close(client.release)
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("serveStreaming did not finish")
-	}
+	<-done
+	atOnce(t, begun, "serveStreaming finished")
 	if got := out.String(); !strings.Contains(got, "HTTP/1.1 200 OK") || !strings.Contains(got, "data: [DONE]") {
 		t.Fatalf("completed stream = %q, want success head and terminal event", got)
 	}
 }
 
 func TestStageCProviderPipeBlocksFirstByteUntilReserveGate(t *testing.T) {
+	onTestClock(testStageCProviderPipeBlocksFirstByteUntilReserveGate)(t)
+}
+
+func testStageCProviderPipeBlocksFirstByteUntilReserveGate(t *testing.T) {
 	started := make(chan struct{})
 	writeReturned := make(chan struct{})
 	client := &scriptedProviderStreamClient{invoke: func(_ llm.InvokeOptions, out io.Writer) error {
@@ -544,22 +551,18 @@ func TestStageCProviderPipeBlocksFirstByteUntilReserveGate(t *testing.T) {
 	)
 	defer invocation.cancel()
 	<-started
-	select {
-	case <-writeReturned:
-		t.Fatal("provider first byte passed the unbuffered gate before reserve resolution")
-	case <-time.After(20 * time.Millisecond):
-	}
+	staysQuiet(t, writeReturned, time.Hour, "provider first byte passed the unbuffered gate before reserve resolution")
 	if _, err := io.ReadAll(invocation.reader); err != nil {
 		t.Fatal(err)
 	}
-	select {
-	case <-writeReturned:
-	case <-time.After(time.Second):
-		t.Fatal("provider did not finish after the gate opened")
-	}
+	<-writeReturned
 }
 
 func TestStageCRejectedReserveCancelsSpeculativeProvider(t *testing.T) {
+	onTestClock(testStageCRejectedReserveCancelsSpeculativeProvider)(t)
+}
+
+func testStageCRejectedReserveCancelsSpeculativeProvider(t *testing.T) {
 	client := &stageCCancelClient{started: make(chan struct{}), done: make(chan struct{})}
 	invocation := startProviderInvocation(
 		context.Background(), client,
@@ -567,20 +570,23 @@ func TestStageCRejectedReserveCancelsSpeculativeProvider(t *testing.T) {
 		[]llm.InvokeOptions{{Model: "model-a", EndpointID: "endpoint-a"}}, true, nil, "stage-c-cancel-test",
 	)
 	<-client.started
+	rejected := time.Now()
 	invocation.abort(errors.New("admission_rejected"))
-	select {
-	case <-client.done:
-	case <-time.After(time.Second):
-		t.Fatal("speculative provider was not cancelled on reserve rejection")
-	}
+	<-client.done
+	atOnce(t, rejected, "the speculative provider was cancelled")
 }
 
 func TestServeStreamingEmptyProviderDoesNotDeadlockBeforeHead(t *testing.T) {
+	onTestClock(testServeStreamingEmptyProviderDoesNotDeadlockBeforeHead)(t)
+}
+
+func testServeStreamingEmptyProviderDoesNotDeadlockBeforeHead(t *testing.T) {
 	client := &scriptedProviderStreamClient{invoke: func(llm.InvokeOptions, io.Writer) error {
 		return nil
 	}}
 	out := &synchronizedBuffer{}
 	done := make(chan struct{})
+	begun := time.Now()
 	go func() {
 		defer close(done)
 		serveStreaming(
@@ -596,11 +602,8 @@ func TestServeStreamingEmptyProviderDoesNotDeadlockBeforeHead(t *testing.T) {
 		)
 	}()
 
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("serveStreaming deadlocked before reading the provider failure")
-	}
+	<-done
+	atOnce(t, begun, "serveStreaming read the provider's failure")
 	assertJSONFailure(t, out.String(), 502, map[string]any{"error": map[string]any{"message": "provider error", "type": "provider_error", "code": nil, "param": nil, "source": "provider", "status": 502}})
 }
 
@@ -752,7 +755,8 @@ func TestHandlersWaitForProviderCleanup(t *testing.T) {
 	t.Setenv("QUILL_USAGE_HEARTBEAT", "off")
 	for _, route := range []string{"messages", "chat.completions", "responses"} {
 		for _, scenario := range []string{"head-failure", "body-failure", "terminal", "non-streaming"} {
-			t.Run(route+"/"+scenario, func(t *testing.T) {
+			t.Run(route+"/"+scenario, onTestClock(func(t *testing.T) {
+				begun := time.Now()
 				client := &cleanupProviderClient{cancelled: make(chan struct{}), release: make(chan struct{})}
 				var releaseOnce sync.Once
 				release := func() { releaseOnce.Do(func() { close(client.release) }) }
@@ -784,31 +788,27 @@ func TestHandlersWaitForProviderCleanup(t *testing.T) {
 						serveChatNonStreaming(ctx, out, client, req, &types.AnthropicMessagesRequest{}, nil, nil, nil, nil, time.Now(), nil, "cleanup-test", req.Model)
 					}
 				}()
-				select {
-				case <-client.cancelled:
-				case <-time.After(2 * time.Second):
-					t.Fatal("handler did not cancel provider")
-				}
-				select {
-				case <-returned:
-					t.Fatal("handler returned before provider cleanup finished")
-				case <-time.After(20 * time.Millisecond):
-				}
+				<-client.cancelled
+				atOnce(t, begun, "the handler cancelled the provider")
+				// The join waits five seconds.
+				staysQuiet(t, returned, 4900*time.Millisecond, "handler returned before provider cleanup finished")
 				release()
-				select {
-				case <-returned:
-				case <-time.After(2 * time.Second):
-					t.Fatal("handler did not return after provider cleanup")
-				}
+				released := time.Now()
+				<-returned
+				atOnce(t, released, "the handler returned with the provider")
 				if strings.HasSuffix(scenario, "failure") && len(out.failed) == 0 {
 					t.Fatal("client write did not fail")
 				}
-			})
+			}))
 		}
 	}
 }
 
 func TestProviderInvocationAbortDuringBackoff(t *testing.T) {
+	onTestClock(testProviderInvocationAbortDuringBackoff)(t)
+}
+
+func testProviderInvocationAbortDuringBackoff(t *testing.T) {
 	entered, release := make(chan struct{}), make(chan struct{})
 	var releaseOnce sync.Once
 	unblock := func() { releaseOnce.Do(func() { close(release) }) }
@@ -838,8 +838,7 @@ func TestProviderInvocationAbortDuringBackoff(t *testing.T) {
 		start := time.Now()
 		invocation.abort(errors.New("admission_rejected"))
 		elapsed := time.Since(start)
-		t.Logf("abort during backoff: %s", elapsed)
-		if elapsed >= 50*time.Millisecond {
+		if elapsed != 0 {
 			t.Errorf("abort blocked for %s", elapsed)
 		}
 		select {
@@ -858,7 +857,22 @@ func TestProviderInvocationAbortDuringBackoff(t *testing.T) {
 	}
 }
 
+// onTestClock runs a test on a clock that moves only when the whole test waits,
+// so its times are exact. One that never waits keeps the clock from moving and
+// with it any limit of its own, so a limit on the real clock ends that.
+func onTestClock(test func(*testing.T)) func(*testing.T) {
+	return func(t *testing.T) {
+		name := t.Name()
+		defer time.AfterFunc(hang, func() { panic(name + " still runs") }).Stop()
+		synctest.Test(t, test)
+	}
+}
+
 func TestProviderInvocationJoinWaitsAtMostOnce(t *testing.T) {
+	onTestClock(testProviderInvocationJoinWaitsAtMostOnce)(t)
+}
+
+func testProviderInvocationJoinWaitsAtMostOnce(t *testing.T) {
 	pr, pw := io.Pipe()
 	defer pw.Close()
 	ctx, cancel := context.WithCancel(t.Context())
@@ -868,15 +882,13 @@ func TestProviderInvocationJoinWaitsAtMostOnce(t *testing.T) {
 	invocation.abort(io.ErrClosedPipe)
 	invocation.join()
 	first := time.Since(start)
-	if ctx.Err() != context.Canceled || first < 5*time.Second || first > 6*time.Second {
+	if ctx.Err() != context.Canceled || first != 5*time.Second {
 		t.Fatalf("first abort/join = %s, context error = %v", first, ctx.Err())
 	}
 	start = time.Now()
 	invocation.abort(io.ErrClosedPipe)
 	invocation.join()
-	second := time.Since(start)
-	t.Logf("first abort/join: %s; second abort/join: %s", first, second)
-	if second >= 50*time.Millisecond {
+	if second := time.Since(start); second != 0 {
 		t.Fatalf("repeated abort/join waited again: %s", second)
 	}
 }
@@ -886,7 +898,7 @@ func TestProviderBackoffCancellationKeepsOutcome(t *testing.T) {
 	for _, route := range []string{"messages", "chat.completions", "responses"} {
 		for _, stream := range []bool{false, true} {
 			for _, backoff := range []bool{false, true} {
-				t.Run(fmt.Sprintf("%s/stream=%t/backoff=%t", route, stream, backoff), func(t *testing.T) {
+				t.Run(fmt.Sprintf("%s/stream=%t/backoff=%t", route, stream, backoff), onTestClock(func(t *testing.T) {
 					ctx, cancel := context.WithCancel(t.Context())
 					defer cancel()
 					oldSleep := sleepBeforeTransientRetry
@@ -896,12 +908,12 @@ func TestProviderBackoffCancellationKeepsOutcome(t *testing.T) {
 						if wait != time.Second {
 							t.Errorf("backoff = %s, want 1s", wait)
 						}
-						// Cancel during the real one-second timer, not before entering it.
+						// Cancel during the one-second timer, not before entering it.
 						timer := time.AfterFunc(10*time.Millisecond, cancel)
 						defer timer.Stop()
 						start := time.Now()
 						err := oldSleep(ctx, wait)
-						if elapsed := time.Since(start); elapsed >= 100*time.Millisecond {
+						if elapsed := time.Since(start); elapsed != 10*time.Millisecond {
 							t.Errorf("cancelled backoff took %s", elapsed)
 						}
 						return err
@@ -951,7 +963,7 @@ func TestProviderBackoffCancellationKeepsOutcome(t *testing.T) {
 					if !strings.Contains(out.String(), "HTTP/1.1 502") {
 						t.Fatalf("cancellation response = %s", out.String())
 					}
-				})
+				}))
 			}
 		}
 	}

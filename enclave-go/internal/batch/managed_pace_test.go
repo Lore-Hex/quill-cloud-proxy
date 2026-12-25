@@ -880,7 +880,7 @@ func TestStorageManagedRefusedRenewalWaitsForNoOperationLock(t *testing.T) {
 		if !errors.Is(err, errLeaseLost) {
 			t.Fatalf("the refused renewal: %v, want the lease lost", err)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(2 * time.Minute):
 		unlock()
 		<-done
 		t.Fatal("the refused renewal waited for the operation's lock")
@@ -930,7 +930,7 @@ func TestStorageManagedRenewalWhilePaced(t *testing.T) {
 	stop := lease.maintain(ctx, cancel)
 	select {
 	case <-looked:
-	case <-time.After(2 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Error("clearance renewal waited for a paced write")
 	}
 	close(resume)

@@ -66,7 +66,7 @@ func (s *outboxTestStore) List(context.Context, string, int, string) ([]batch.Ob
 // order.
 func (s *outboxTestStore) parked(t *testing.T, want int) []settleoutbox.Object {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(hang)
 	for {
 		s.mu.Lock()
 		n := len(s.order)
@@ -222,7 +222,7 @@ func TestRetryExhaustionWithoutAnOutboxIsALogLineAsBefore(t *testing.T) {
 	if !q.Enqueue(outboxSettleJob(gateway)) {
 		t.Fatal("Enqueue refused")
 	}
-	waitCtx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	waitCtx, cancel := context.WithTimeout(t.Context(), hang)
 	defer cancel()
 	if err := q.WaitForIdle(waitCtx); err != nil {
 		t.Fatal(err)

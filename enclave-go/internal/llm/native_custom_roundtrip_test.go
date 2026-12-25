@@ -291,7 +291,7 @@ func TestNativeCustomDeltaArrivesBeforeUpstreamFinishes(t *testing.T) {
 	}
 	select {
 	case <-first:
-	case <-time.After(3 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("client did not receive a custom tool delta before upstream completion")
 	}
 	if _, err := io.WriteString(send, lines[2]); err != nil {

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch/format3"
@@ -986,6 +987,10 @@ func TestAListingThatFailsOrDoesNotEndShowsNoOtherHolder(t *testing.T) {
 }
 
 func TestASlowLookDoesNotDelayTheNextPass(t *testing.T) {
+	synctest.Test(t, testASlowLookDoesNotDelayTheNextPass)
+}
+
+func testASlowLookDoesNotDelayTheNextPass(t *testing.T) {
 	// A listing that never answers is given up when the look's time is over;
 	// the marks of this pass were written and acknowledged before it began.
 	f := newMarksFixture(heldTestEpoch)
@@ -997,18 +1002,9 @@ func TestASlowLookDoesNotDelayTheNextPass(t *testing.T) {
 		return ctx.Err()
 	}
 	began := time.Now()
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		f.marks.pass(context.Background(), began.Add(200*time.Millisecond))
-	}()
-	select {
-	case <-done:
-	case <-time.After(10 * time.Second):
-		t.Fatal("a pass did not end with its look's time")
-	}
-	if elapsed := time.Since(began); elapsed < 150*time.Millisecond {
-		t.Errorf("the pass ended after %v, before the look's time", elapsed)
+	f.marks.pass(context.Background(), began.Add(200*time.Millisecond))
+	if elapsed := time.Since(began); elapsed != 200*time.Millisecond {
+		t.Errorf("the pass ended after %v, want the look's 200ms", elapsed)
 	}
 	if !f.permissions.has(heldTestEpoch) || f.marks.otherHolderSeen(heldTestEpoch) {
 		t.Error("a slow look changed the permission or showed another holder")
@@ -1049,7 +1045,7 @@ func TestMarksOfManyEpochsAreWrittenSideBySide(t *testing.T) {
 		f.marks.writeAll(context.Background())
 	}()
 	outNow := func() int { mu.Lock(); defer mu.Unlock(); return out }
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(2 * time.Minute)
 	for outNow() < heldMarkWritesAtOnce && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
@@ -1085,7 +1081,7 @@ func TestMarksOfManyEpochsAreWrittenSideBySide(t *testing.T) {
 		defer close(finished)
 		g.marks.writeAll(context.Background())
 	}()
-	deadline = time.Now().Add(10 * time.Second)
+	deadline = time.Now().Add(2 * time.Minute)
 	for {
 		granted := 0
 		for _, epoch := range epochs[1:] {

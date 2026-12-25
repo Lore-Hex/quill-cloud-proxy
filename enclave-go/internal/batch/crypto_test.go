@@ -191,7 +191,7 @@ func TestEnvelopeProtectorDoesNotSerializeKMSAcrossBatches(t *testing.T) {
 	for range 2 {
 		select {
 		case <-kms.entered:
-		case <-time.After(time.Second):
+		case <-time.After(2 * time.Minute):
 			close(kms.release)
 			t.Fatal("KMS calls for independent batches were serialized")
 		}

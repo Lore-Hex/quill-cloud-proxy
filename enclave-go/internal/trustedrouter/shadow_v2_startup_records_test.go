@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -236,6 +237,10 @@ type startupPausedWriter struct{ release chan struct{} }
 
 func (w startupPausedWriter) Write(p []byte) (int, error) { <-w.release; return len(p), nil }
 func TestStartupBoundedEmitter(t *testing.T) {
+	synctest.Test(t, testStartupBoundedEmitter)
+}
+
+func testStartupBoundedEmitter(t *testing.T) {
 	release := make(chan struct{})
 	e := newStartupEmitter(startupPausedWriter{release})
 	defer e.close()
@@ -244,8 +249,8 @@ func TestStartupBoundedEmitter(t *testing.T) {
 	if _, ok := e.emit(startupReady{"a3_traffic_ready", "boot", 1}); ok {
 		t.Fatal("unfinished write accepted")
 	}
-	if time.Since(start) > time.Second {
-		t.Fatal("unbounded emitter")
+	if took := time.Since(start); took != 250*time.Millisecond {
+		t.Fatalf("the emitter waited %s for its writer, want 250ms", took)
 	}
 }
 

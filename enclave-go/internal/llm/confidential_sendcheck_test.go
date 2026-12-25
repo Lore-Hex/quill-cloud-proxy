@@ -27,7 +27,7 @@ import (
 func waitForProofCache(t *testing.T, id string) {
 	t.Helper()
 	buf := make([]byte, 1<<20)
-	end := time.Now().Add(5 * time.Second)
+	end := time.Now().Add(2 * time.Minute)
 	for time.Now().Before(end) {
 		n := runtime.Stack(buf, true)
 		for _, stack := range strings.Split(string(buf[:n]), "\n\n") {

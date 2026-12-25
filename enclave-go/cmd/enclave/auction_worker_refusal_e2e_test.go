@@ -173,13 +173,13 @@ func runAuctionRefusalBatch(t *testing.T, provider llm.Client, finish bool) auct
 	svc.Start(ctx)
 	select {
 	case <-settled:
-	case <-time.After(10 * time.Second):
+	case <-time.After(hang):
 		t.Fatal("the grant was never settled")
 	}
 	if finish {
 		select {
 		case <-run.store.terminalDone:
-		case <-time.After(10 * time.Second):
+		case <-time.After(hang):
 			t.Fatal("the batch did not finish")
 		}
 	}

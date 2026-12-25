@@ -20,7 +20,7 @@ import (
 // Regression cases adapted from Sol's SOL_REPROS.go.txt.
 func TestReviewCompletedBeforeDeadline(t *testing.T) {
 	for _, stream := range []bool{false, true} {
-		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
+		t.Run(fmt.Sprintf("stream=%t", stream), onTestClock(func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 			defer cancel()
 			gateway, recorder := newFusionBudgetGateway(t, func(r *http.Request) {
@@ -54,7 +54,7 @@ func TestReviewCompletedBeforeDeadline(t *testing.T) {
 			if len(recorder.settle) != 1 || len(recorder.refund) != 0 {
 				t.Fatalf("settlements=%d refunds=%d, want 1/0", len(recorder.settle), len(recorder.refund))
 			}
-		})
+		}))
 	}
 }
 
@@ -67,7 +67,7 @@ func TestReviewPartialGenerationBilling(t *testing.T) {
 		{"both", 11, 7, true}, {"input_only", 11, 0, true}, {"output_only", 0, 7, true},
 		{"zero_usage", 0, 0, true}, {"no_usage", 0, 0, false},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
+		t.Run(tc.name, onTestClock(func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 			defer cancel()
 			gateway, recorder := newFusionBudgetGateway(t, func(r *http.Request) { checkAdvisorFinalizationContext(t, r) })
@@ -106,7 +106,7 @@ func TestReviewPartialGenerationBilling(t *testing.T) {
 			if usage["actual_input_tokens"] != float64(tc.input) || usage["actual_output_tokens"] != float64(tc.output) || usage["usage_estimated"] != true {
 				t.Fatalf("incorrect partial settlement: %#v", usage)
 			}
-		})
+		}))
 	}
 }
 
@@ -121,7 +121,7 @@ func (b *reviewKeepAliveBuffer) DisableResponseReuse()   { b.disabled = true }
 func TestReviewDeadlineStreamFraming(t *testing.T) {
 	for _, stage := range []string{"generation", "partner_settlement"} {
 		for _, hidden := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/hidden=%t", stage, hidden), func(t *testing.T) {
+			t.Run(fmt.Sprintf("%s/hidden=%t", stage, hidden), onTestClock(func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 				defer cancel()
 				config := testAdvisorConfig(t)
@@ -183,7 +183,7 @@ func TestReviewDeadlineStreamFraming(t *testing.T) {
 				if _, err := io.ReadAll(next.Body); err != nil {
 					t.Fatal(err)
 				}
-			})
+			}))
 		}
 	}
 }

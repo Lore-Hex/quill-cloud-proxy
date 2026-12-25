@@ -3352,7 +3352,7 @@ func TestAuctionInstantExecutionPaths(t *testing.T) {
 		// The immediate pass started in the background (POST returned while it blocked).
 		select {
 		case <-statusEntered:
-		case <-time.After(5 * time.Second):
+		case <-time.After(2 * time.Minute):
 			t.Fatal("immediate deadline pass did not start after Create")
 		}
 		close(releasePass)
@@ -4154,7 +4154,7 @@ func TestAuctionInstantExecutionPaths(t *testing.T) {
 		_ = h.createPoolBatch(t, instantPoolCreateBody("spot", "", 1))
 		select {
 		case <-entered:
-		case <-time.After(5 * time.Second):
+		case <-time.After(2 * time.Minute):
 			cancel()
 			<-loopDone
 			t.Fatal("immediate instant pass did not start")

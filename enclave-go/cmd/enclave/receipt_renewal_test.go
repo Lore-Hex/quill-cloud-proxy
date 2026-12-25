@@ -48,6 +48,10 @@ func TestReceiptRenewalCancellationStopsPendingRetry(t *testing.T) {
 }
 
 func TestReceiptRenewalRetriesFailedMintBeforeNormalCadence(t *testing.T) {
+	onTestClock(testReceiptRenewalRetriesFailedMintBeforeNormalCadence)(t)
+}
+
+func testReceiptRenewalRetriesFailedMintBeforeNormalCadence(t *testing.T) {
 	resetReceiptTestState(t)
 	oldGet, oldInterval := getAttestation, receiptAttestationRemintInterval
 	defer func() {
@@ -70,10 +74,7 @@ func TestReceiptRenewalRetriesFailedMintBeforeNormalCadence(t *testing.T) {
 		defer close(done)
 		runReceiptAttestationReminter(ctx, nil, nil, [32]byte{1}, &bytes.Buffer{})
 	}()
-	deadline := time.Now().Add(7 * time.Second)
-	for receiptAttestationCache.Load() == lastGood && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
-	}
+	time.Sleep(6 * time.Second)
 	cancel()
 	<-done
 	got := receiptAttestationCache.Load()
@@ -86,6 +87,10 @@ func TestReceiptRenewalRetriesFailedMintBeforeNormalCadence(t *testing.T) {
 }
 
 func TestReceiptRenewalRetriesMissingInitialEvidence(t *testing.T) {
+	onTestClock(testReceiptRenewalRetriesMissingInitialEvidence)(t)
+}
+
+func testReceiptRenewalRetriesMissingInitialEvidence(t *testing.T) {
 	resetReceiptTestState(t)
 	oldGet, oldInterval := getAttestation, receiptAttestationRemintInterval
 	defer func() {
@@ -102,10 +107,7 @@ func TestReceiptRenewalRetriesMissingInitialEvidence(t *testing.T) {
 		defer close(done)
 		runReceiptAttestationReminter(ctx, nil, nil, [32]byte{1}, &bytes.Buffer{})
 	}()
-	deadline := time.Now().Add(7 * time.Second)
-	for receiptAttestationCache.Load() == nil && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
-	}
+	time.Sleep(6 * time.Second)
 	cancel()
 	<-done
 	if got := receiptAttestationCache.Load(); got == nil || string(got.document) != "first-good" {

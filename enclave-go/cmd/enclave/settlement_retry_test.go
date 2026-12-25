@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/llm"
@@ -56,6 +57,10 @@ func TestSettlementRetryHoldReachesCopiedRouterEnvelope(t *testing.T) {
 // including one whose settle was cancelled before it was ever sent, must be
 // sent by the shutdown flush rather than lost.
 func TestSettlementRetryFlushSendsHeldRetry(t *testing.T) {
+	onTestClock(testSettlementRetryFlushSendsHeldRetry)(t)
+}
+
+func testSettlementRetryFlushSendsHeldRetry(t *testing.T) {
 	gateway, arrivals := settleArrivals(t)
 	q := &settlementRetryQueue{jobs: make(chan settlementRetryJob, 4), maxAttempts: 1, abandonedDelay: time.Hour}
 	q.Start(t.Context())
@@ -65,16 +70,18 @@ func TestSettlementRetryFlushSendsHeldRetry(t *testing.T) {
 	}) {
 		t.Fatal("held retry was not accepted")
 	}
-	time.Sleep(20 * time.Millisecond)
+	time.Sleep(time.Minute) // of the hour that it is held
 	if q.deferred.Load() != 1 || len(arrivals) != 0 {
 		t.Fatalf("deferred=%d sent=%d before shutdown, want one held and none sent", q.deferred.Load(), len(arrivals))
 	}
-	flush, stop := context.WithTimeout(context.Background(), 3*time.Second)
+	begun := time.Now()
+	flush, stop := context.WithTimeout(context.Background(), 3*time.Second) // as the shutdown has it
 	defer stop()
 	q.Flush(flush)
 	if flush.Err() != nil {
 		t.Fatal("flush did not finish before its deadline")
 	}
+	atOnce(t, begun, "the flush ended")
 	if len(arrivals) != 1 || q.deferred.Load() != 0 || len(q.jobs) != 0 {
 		t.Fatalf("sent=%d deferred=%d queued=%d after flush, want the held retry sent once", len(arrivals), q.deferred.Load(), len(q.jobs))
 	}
@@ -97,7 +104,7 @@ func TestSettlementRetryAfterAbandonedSettleWaitsForDelay(t *testing.T) {
 		"canceled": context.Canceled,
 		"wrapped":  fmt.Errorf("settle: %w", context.DeadlineExceeded),
 	} {
-		t.Run(name, func(t *testing.T) {
+		t.Run(name, onTestClock(func(t *testing.T) {
 			gateway, arrivals := settleArrivals(t)
 			const delay = 150 * time.Millisecond
 			q := &settlementRetryQueue{jobs: make(chan settlementRetryJob, 4), maxAttempts: 1, abandonedDelay: delay}
@@ -112,22 +119,14 @@ func TestSettlementRetryAfterAbandonedSettleWaitsForDelay(t *testing.T) {
 			if len(q.jobs) != 0 || q.deferred.Load() != 1 {
 				t.Fatalf("queued=%d deferred=%d, want the retry held off the queue", len(q.jobs), q.deferred.Load())
 			}
-			select {
-			case arrived := <-arrivals:
-				if waited := arrived.Sub(enqueued); waited < delay {
-					t.Fatalf("retry sent after %s, before the %s delay", waited, delay)
-				}
-			case <-time.After(5 * time.Second):
-				t.Fatal("deferred retry was never sent")
+			if waited := (<-arrivals).Sub(enqueued); waited != delay {
+				t.Fatalf("retry sent after %s, want the %s delay", waited, delay)
 			}
-			deadline := time.Now().Add(time.Second)
-			for q.deferred.Load() != 0 && time.Now().Before(deadline) {
-				time.Sleep(time.Millisecond)
-			}
+			synctest.Wait()
 			if q.deferred.Load() != 0 {
 				t.Fatalf("deferred=%d after delivery", q.deferred.Load())
 			}
-		})
+		}))
 	}
 }
 
@@ -139,7 +138,7 @@ func TestSettlementRetryAfterRealErrorKeepsImmediateTiming(t *testing.T) {
 		"rejected":   &trustedrouter.ControlPlaneError{Path: "/internal/gateway/settle", StatusCode: http.StatusBadRequest},
 		"unreported": nil,
 	} {
-		t.Run(name, func(t *testing.T) {
+		t.Run(name, onTestClock(func(t *testing.T) {
 			gateway, arrivals := settleArrivals(t)
 			q := &settlementRetryQueue{jobs: make(chan settlementRetryJob, 4), maxAttempts: 1, abandonedDelay: time.Hour}
 			if !q.Enqueue(settlementRetryJob{
@@ -159,13 +158,13 @@ func TestSettlementRetryAfterRealErrorKeepsImmediateTiming(t *testing.T) {
 			q.process(t.Context(), job)
 			select {
 			case arrived := <-arrivals:
-				if waited := arrived.Sub(started); waited > time.Second {
+				if waited := arrived.Sub(started); waited != 0 {
 					t.Fatalf("error-caused retry waited %s", waited)
 				}
 			default:
 				t.Fatal("error-caused retry was not sent")
 			}
-		})
+		}))
 	}
 }
 
@@ -200,6 +199,10 @@ func TestSettlementRetryDeferOverflowQueuesImmediately(t *testing.T) {
 // must still go out at the wait with the estimated cost, and the retry must not
 // reach the router until the original has ended and the delay has passed.
 func TestServeStreamingStageDSettleTimeoutRetryWaitsForOriginalSettle(t *testing.T) {
+	onTestClock(testServeStreamingStageDSettleTimeoutRetryWaitsForOriginalSettle)(t)
+}
+
+func testServeStreamingStageDSettleTimeoutRetryWaitsForOriginalSettle(t *testing.T) {
 	t.Setenv("QUILL_USAGE_HEARTBEAT", "on")
 	t.Setenv("QUILL_TERMINATE_AT_CAP", "off")
 	t.Setenv("QUILL_SETTLE_BEFORE_TERMINAL_MS", "50")
@@ -269,19 +272,15 @@ func TestServeStreamingStageDSettleTimeoutRetryWaitsForOriginalSettle(t *testing
 	if settles.Load() != 1 || q.deferred.Load() != 1 {
 		t.Fatalf("settles=%d deferred=%d at stream end, want the retry held", settles.Load(), q.deferred.Load())
 	}
-	select {
-	case arrived := <-retried:
-		mu.Lock()
-		ended := originalEnded
-		mu.Unlock()
-		if ended.IsZero() || arrived.Before(ended) {
-			t.Fatalf("retry arrived at %s while the original settle ran until %s", arrived, ended)
-		}
-		if waited := arrived.Sub(streamEnded); waited < delay-100*time.Millisecond {
-			t.Fatalf("retry arrived %s after the stream, before the %s delay", waited, delay)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("deferred retry was never sent")
+	arrived := <-retried
+	mu.Lock()
+	ended := originalEnded
+	mu.Unlock()
+	if ended.IsZero() || arrived.Before(ended) {
+		t.Fatalf("retry arrived at %s while the original settle ran until %s", arrived, ended)
+	}
+	if waited := arrived.Sub(streamEnded); waited != delay {
+		t.Fatalf("retry arrived %s after the stream, want the %s delay", waited, delay)
 	}
 	if settles.Load() != 2 {
 		t.Fatalf("settles=%d, want the original and one retry", settles.Load())
@@ -291,6 +290,10 @@ func TestServeStreamingStageDSettleTimeoutRetryWaitsForOriginalSettle(t *testing
 // A real error is not a settle the router may still be running: its retry
 // keeps the zero first-attempt delay even with Stage D deferral configured.
 func TestServeStreamingStageDSettleErrorRetriesImmediately(t *testing.T) {
+	onTestClock(testServeStreamingStageDSettleErrorRetriesImmediately)(t)
+}
+
+func testServeStreamingStageDSettleErrorRetriesImmediately(t *testing.T) {
 	t.Setenv("QUILL_USAGE_HEARTBEAT", "on")
 	t.Setenv("QUILL_TERMINATE_AT_CAP", "off")
 	q := &settlementRetryQueue{jobs: make(chan settlementRetryJob, 4), maxAttempts: 1, abandonedDelay: time.Hour}

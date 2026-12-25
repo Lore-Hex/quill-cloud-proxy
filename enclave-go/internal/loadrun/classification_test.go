@@ -449,7 +449,7 @@ func TestClassificationConcurrent(t *testing.T) {
 			done <- err
 		}(c)
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 	receive := func() pending {
 		select {

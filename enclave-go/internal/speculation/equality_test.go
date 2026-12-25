@@ -7,6 +7,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -140,6 +141,18 @@ func TestEqualValues(t *testing.T) {
 }
 
 // The time bound also kills missing-identity mutations without hanging a run.
+// cpuTime is what this process has computed so far. A graph walked as a tree
+// shows in it, and a machine that stops the process for a while does not.
+func cpuTime(t *testing.T) time.Duration {
+	t.Helper()
+	var usage syscall.Rusage
+	if err := syscall.Getrusage(syscall.RUSAGE_SELF, &usage); err != nil {
+		t.Fatal(err)
+	}
+	return time.Duration(usage.Utime.Nano() + usage.Stime.Nano())
+}
+
+// equalWithin compares a and b, and fails if that takes more computing than limit.
 func equalWithin(t *testing.T, a, b any, limit time.Duration) bool {
 	t.Helper()
 	type outcome struct {
@@ -147,7 +160,7 @@ func equalWithin(t *testing.T, a, b any, limit time.Duration) bool {
 		panicValue any
 	}
 	result := make(chan outcome, 1)
-	start := time.Now()
+	start := cpuTime(t)
 	go func() {
 		var got outcome
 		defer func() { got.panicValue = recover(); result <- got }()
@@ -158,10 +171,12 @@ func equalWithin(t *testing.T, a, b any, limit time.Duration) bool {
 		if got.panicValue != nil {
 			t.Fatalf("comparison panicked: %v", got.panicValue)
 		}
-		t.Logf("comparison: %s", time.Since(start))
+		if took := cpuTime(t) - start; took > limit {
+			t.Fatalf("comparison computed for %s, more than %s", took, limit)
+		}
 		return got.value
-	case <-time.After(limit):
-		t.Fatalf("comparison exceeded %s", limit)
+	case <-time.After(2 * time.Minute):
+		t.Fatal("comparison goes on without an end")
 		return false
 	}
 }
@@ -300,9 +315,9 @@ func TestEqualSharedDAG(t *testing.T) {
 			other[k] = v
 		}
 		other["extra"] = b
-		// A timeout bounds regressions that expand a shared graph into a tree.
+		// The limit catches a regression that expands a shared graph into a tree.
 		result := make(chan bool, 1)
-		start := time.Now()
+		start := cpuTime(t)
 		go func() {
 			same, err1 := VerifyAcceptance(map[string]any{"authorization": auth}, h.descriptor, auth)
 			independent, err2 := VerifyAcceptance(map[string]any{"authorization": other}, h.descriptor, auth)
@@ -313,9 +328,11 @@ func TestEqualSharedDAG(t *testing.T) {
 			if !ok {
 				t.Fatal("shared subtrees must refuse authorization")
 			}
-			t.Logf("depth-30 DAG maps=%v: %s", maps, time.Since(start))
-		case <-time.After(time.Second):
-			t.Fatal("shared subtree comparison exceeded one second")
+			if took := cpuTime(t) - start; took > time.Second {
+				t.Fatalf("maps=%v: comparing shared subtrees computed for %s, more than a second", maps, took)
+			}
+		case <-time.After(2 * time.Minute):
+			t.Fatal("shared subtree comparison goes on without an end")
 		}
 	}
 }

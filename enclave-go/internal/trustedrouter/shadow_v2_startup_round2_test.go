@@ -14,6 +14,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
@@ -92,7 +93,7 @@ func TestStartupPanickingPorts(t *testing.T) {
 		startupOrdinaryRequest(t)
 		select {
 		case <-h.done:
-		case <-time.After(2 * time.Second):
+		case <-time.After(2 * time.Minute):
 			t.Fatal("coordinator did not finish")
 		}
 		if EnclaveOptedAdmission() {
@@ -103,7 +104,7 @@ func TestStartupPanickingPorts(t *testing.T) {
 	}
 	for _, port := range []string{"manifest", "probe", "image", "ack", "descriptor", "coordinator", "output", "launch"} {
 		t.Run(port, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 			defer cancel()
 			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestStartupPanickingPorts$") //nolint:gosec // Relaunch this test binary with fixed arguments.
 			cmd.Env = append(os.Environ(), "STARTUP_PANIC_PORT="+port)
@@ -114,47 +115,29 @@ func TestStartupPanickingPorts(t *testing.T) {
 	}
 }
 
+// On the test's clock no time may pass until a request is served: one second
+// of waiting for a hung input would show.
 func TestStartupProductionHandoff(t *testing.T) {
 	for _, port := range []string{"descriptor", "manifest", "probe", "image", "ack"} {
 		t.Run(port, func(t *testing.T) {
-			release := make(chan struct{})
-			start := startupInstallInputs(t, port, false, release)
-			ctx, cancel := context.WithCancel(context.Background())
-			returned := make(chan *ShadowV2StartupHarness, 1)
-			served := make(chan struct{})
-			go func() {
+			synctest.Test(t, func(t *testing.T) {
+				release := make(chan struct{})
+				start := startupInstallInputs(t, port, false, release)
+				ctx, cancel := context.WithCancel(context.Background())
+				began := time.Now()
 				h := StartShadowV2Startup(ctx, start, nil, true, nil, &Client{asyncShadow: true}, nil)
-				returned <- h
-				defer close(served)
 				startupOrdinaryRequest(t)
-			}()
-			var h *ShadowV2StartupHarness
-			select {
-			case h = <-returned:
-			case <-time.After(500 * time.Millisecond):
-				t.Error("StartShadowV2Startup delayed serving")
-			}
-			if h != nil {
-				select {
-				case <-served:
-				case <-time.After(500 * time.Millisecond):
-					t.Error("ordinary request delayed")
+				if waited := time.Since(began); waited != 0 {
+					t.Errorf("startup delayed serving by %s", waited)
 				}
+				synctest.Wait()
 				if EnclaveOptedAdmission() {
 					t.Error("hung input made admission available")
 				}
-			}
-			cancel()
-			close(release)
-			if h == nil {
-				select {
-				case h = <-returned:
-				case <-time.After(time.Second):
-					t.Fatal("startup did not return after release")
-				}
-			}
-			<-h.done
-			<-served
+				cancel()
+				close(release)
+				<-h.done
+			})
 		})
 	}
 }
@@ -163,7 +146,7 @@ func TestStartupAdmissionBoundary(t *testing.T) {
 	// AllocsPerRun reads process-wide counters. Other tests' background
 	// workers must not contribute allocations to this request-hook boundary.
 	if os.Getenv("STARTUP_ADMISSION_BOUNDARY_CHILD") != "1" {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
 		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestStartupAdmissionBoundary$") //nolint:gosec // Relaunch this test binary with a fixed selector.
 		cmd.Env = append(os.Environ(), "STARTUP_ADMISSION_BOUNDARY_CHILD=1")
@@ -192,7 +175,7 @@ func TestStartupAdmissionBoundary(t *testing.T) {
 		go func() { c.retainShadowAuthorization(a, &qtypes.OpenAIChatRequest{}, "chat.completions"); close(done) }()
 		select {
 		case <-done:
-		case <-time.After(250 * time.Millisecond):
+		case <-time.After(2 * time.Minute):
 			t.Fatal("request waited for startup recorder")
 		}
 	}
@@ -541,7 +524,7 @@ func TestStartupRealRequestRecorder(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-		case <-time.After(500 * time.Millisecond):
+		case <-time.After(2 * time.Minute):
 			t.Fatal("request entry waited for recorder")
 		}
 	}

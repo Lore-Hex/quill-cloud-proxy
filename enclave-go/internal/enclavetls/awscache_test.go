@@ -106,7 +106,7 @@ func TestNitroSealedCacheColdReplicaAndRotation(t *testing.T) {
 				t.Fatal(err)
 			}
 			a, b := net.Pipe()
-			deadline := time.Now().Add(5 * time.Second)
+			deadline := time.Now().Add(2 * time.Minute)
 			_ = a.SetDeadline(deadline)
 			_ = b.SetDeadline(deadline)
 			done := make(chan error, 1)

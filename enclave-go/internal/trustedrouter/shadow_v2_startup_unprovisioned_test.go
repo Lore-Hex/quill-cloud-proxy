@@ -63,7 +63,7 @@ func awaitProductionStartup(t *testing.T, h *ShadowV2StartupHarness) {
 	t.Helper()
 	select {
 	case <-h.done:
-	case <-time.After(5 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("startup did not finish")
 	}
 }

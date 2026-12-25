@@ -17,11 +17,13 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 )
 
-func TestBillingBackoffHandler(t *testing.T) {
+func TestBillingBackoffHandler(t *testing.T) { onTestClock(testBillingBackoffHandler)(t) }
+
+func testBillingBackoffHandler(t *testing.T) {
 	t.Setenv("QUILL_BILLING_402_BACKOFF_MS", "5000")
 	t.Setenv("QUILL_KEEPALIVE", "off")
 	var calls, validations atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	router := withoutNetwork(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/internal/gateway/authorize" {
 			calls.Add(1)
 			w.Header().Set("Retry-After", "7")
@@ -32,8 +34,7 @@ func TestBillingBackoffHandler(t *testing.T) {
 			_, _ = io.WriteString(w, `{"data":{"workspace_id":"ws-test","api_key_hash":"credential-test"}}`)
 		}
 	}))
-	defer server.Close()
-	gateway := trustedrouter.New(server.URL, "internal", server.Client())
+	gateway := trustedrouter.New("http://127.0.0.1:18080", "internal", router)
 	body := `{"model":"test-model","messages":[{"role":"user","content":"private prompt"}]}`
 	request := func(key, header, requestBody, path string) ([]byte, string) {
 		raw := fmt.Sprintf("POST %s HTTP/1.1\r\nAuthorization: Bearer %s\r\n%sContent-Length: %d\r\nConnection: close\r\n\r\n%s", path, key, header, len(requestBody), requestBody)
@@ -86,7 +87,7 @@ func TestBillingBackoffHandler(t *testing.T) {
 	if calls.Load() != before+1 {
 		t.Fatal("different credential did not reach authorize")
 	}
-	// Wait only in this integration test; cache boundary tests use a supplied clock.
+	// To the end of the window, which the requests above took no time of.
 	time.Sleep(5 * time.Second)
 	before = calls.Load()
 	_, logs = request("private-key", "", body, "/v1/chat/completions")

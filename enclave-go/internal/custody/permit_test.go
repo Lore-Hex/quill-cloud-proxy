@@ -66,7 +66,7 @@ func TestSteadyClockReaderWaitsForNoOtherReader(t *testing.T) {
 		if got.Unix() != 200 {
 			t.Errorf("the other reader was given %d, want 200", got.Unix())
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Error("a reader waited for another reader whose platform clock had not answered")
 	}
 	close(resume)

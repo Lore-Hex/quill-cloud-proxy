@@ -695,7 +695,7 @@ func TestDispatchConcurrent(t *testing.T) {
 			done <- copyOfDispatcher.Consume(t.Context(), binding, f.item, f.attempt)
 		}(d)
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 	receive := func() pending {
 		select {

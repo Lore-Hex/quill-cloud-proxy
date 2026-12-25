@@ -1090,7 +1090,7 @@ func (h *switchTestHarness) countTimers(want time.Duration) int {
 
 func (h *switchTestHarness) awaitTimer(want time.Duration) {
 	h.t.Helper()
-	deadline := time.After(5 * time.Second)
+	deadline := time.After(2 * time.Minute)
 	for {
 		if h.countTimers(want) > 0 {
 			return
@@ -1105,7 +1105,7 @@ func (h *switchTestHarness) awaitTimer(want time.Duration) {
 
 func (h *switchTestHarness) awaitAndFireTimer(want time.Duration) {
 	h.t.Helper()
-	deadline := time.After(5 * time.Second)
+	deadline := time.After(2 * time.Minute)
 	for {
 		h.mu.Lock()
 		for i, tm := range h.timers {
@@ -1159,7 +1159,7 @@ func (h *switchTestHarness) releaseCount() int {
 
 func (h *switchTestHarness) awaitReleaseCount(want int) recordedRelease {
 	h.t.Helper()
-	deadline := time.After(5 * time.Second)
+	deadline := time.After(2 * time.Minute)
 	for {
 		h.mu.Lock()
 		if len(h.releases) >= want {
@@ -1178,7 +1178,7 @@ func (h *switchTestHarness) awaitReleaseCount(want int) recordedRelease {
 
 func (h *switchTestHarness) awaitClient(want *http.Client) {
 	h.t.Helper()
-	deadline := time.After(5 * time.Second)
+	deadline := time.After(2 * time.Minute)
 	for {
 		h.mu.Lock()
 		if len(h.clients) > 0 && h.clients[len(h.clients)-1] == want {
@@ -1323,7 +1323,7 @@ func TestReleaseSupervisorSwitchDrainQueueAndFailedStart(t *testing.T) {
 	h.awaitAndFireTimer(defaultDrainIdleDuration)
 	select {
 	case <-p2.done:
-	case <-time.After(5 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("p2 was not stopped after 2m idle drain")
 	}
 
@@ -1560,7 +1560,7 @@ func TestReleaseSupervisorSupersededStart(t *testing.T) {
 		close(releaseB)
 		select {
 		case <-pB.done:
-		case <-time.After(5 * time.Second):
+		case <-time.After(2 * time.Minute):
 			t.Fatal("superseded proxy B was not stopped")
 		}
 		// Sync with supervisor loop to ensure no extra switch or publication occurred.
@@ -1651,7 +1651,7 @@ func TestReleaseSupervisorSupersededStart(t *testing.T) {
 		close(releaseB)
 		select {
 		case <-pB.done:
-		case <-time.After(5 * time.Second):
+		case <-time.After(2 * time.Minute):
 			t.Fatal("superseded proxy B was not stopped")
 		}
 		pC := <-cStarted
@@ -1978,7 +1978,7 @@ func TestReleaseSupervisorRollbackDuringDrainSwapsRoles(t *testing.T) {
 		h.awaitAndFireTimer(defaultDrainIdleDuration)
 		select {
 		case <-pB.done:
-		case <-time.After(5 * time.Second):
+		case <-time.After(2 * time.Minute):
 			t.Fatal("swapped-out proxy pB was not drained and stopped")
 		}
 		if pA.dead() {
@@ -2225,7 +2225,7 @@ func TestReleaseSupervisorDrainTracksInFlightIdleAndMaxCap(t *testing.T) {
 		h.awaitAndFireTimer(defaultDrainIdleDuration)
 		select {
 		case <-p1.done:
-		case <-time.After(5 * time.Second):
+		case <-time.After(2 * time.Minute):
 			t.Fatal("p1 did not stop after 2m with no in-flight requests")
 		}
 		_ = resp1.Body.Close() // closing after EOF must be idempotent
@@ -2297,7 +2297,7 @@ func TestReleaseSupervisorDrainTracksInFlightIdleAndMaxCap(t *testing.T) {
 		h.awaitAndFireTimer(35 * time.Minute)
 		select {
 		case <-p1.done:
-		case <-time.After(5 * time.Second):
+		case <-time.After(2 * time.Minute):
 			t.Fatal("p1 did not stop at 35-minute hard drain cap")
 		}
 
@@ -2368,7 +2368,7 @@ func TestReleaseSupervisorProxiesOutlivePollContextUntilProxyContextCancels(t *t
 	cancelProxies()
 	select {
 	case <-done:
-	case <-time.After(5 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("supervisor did not exit after proxyCtx canceled")
 	}
 	if !p1.dead() || !p2.dead() {

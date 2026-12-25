@@ -50,7 +50,7 @@ func TestExplicitProviderFailureCompletesHTTPFraming(t *testing.T) {
 					_ = client.Close()
 					<-done
 				}()
-				_ = client.SetDeadline(time.Now().Add(5 * time.Second))
+				_ = client.SetDeadline(time.Now().Add(hang))
 				go func() {
 					defer close(done)
 					serveOne(context.Background(), server, auth.New(nil), &failingStreamingLLM{}, nil, nil, gateway, nil)

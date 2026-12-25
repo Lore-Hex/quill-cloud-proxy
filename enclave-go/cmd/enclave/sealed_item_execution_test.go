@@ -26,8 +26,7 @@ import (
 // A candidate of the provider "silent" sends nothing until its context ends;
 // any other sends its first event at once and then a token every few
 // milliseconds until its context ends. Each gives up after five seconds, so
-// that a request its deadline does not cut fails the test instead of hanging
-// it: the silent one with a provider error, the other by finishing its answer.
+// that a request its deadline does not cut ends the test: the silent one with a provider error, the other by finishing its answer.
 type endlessStreamLLM struct {
 	sealedFakeLLM
 	seenMu    sync.Mutex
@@ -115,16 +114,21 @@ func TestSealedItemEndsAtItsDeadline(t *testing.T) {
 			}
 			cp.answerRouteCandidates(routes)
 			backend := &endlessStreamLLM{}
-			executor := &batchEnclaveExecutor{registry: auth.New(nil), backend: backend, gateway: cp.gateway()}
+			executor := &batchEnclaveExecutor{registry: auth.New(nil), backend: backend, gateway: cp.gatewayWithoutNetwork()}
 			marked := trustedrouter.WithSealedItem(context.Background(), "batch_deadline", 3)
-			ctx, cancel := context.WithTimeout(marked, deadline)
-			defer cancel()
-			started := time.Now()
-			status, _, body, err := executor.Execute(ctx, trustedrouter.LookupHash("sealed-deadline-bearer"), "/v1/chat/completions",
-				[]byte(`{"model":"test/model","stream":false,"messages":[{"role":"user","content":"hello"}],"max_tokens":32}`), "tr-batch:batch_deadline:3")
-			if elapsed := time.Since(started); elapsed > deadline+2*time.Second {
-				t.Fatalf("the item ended after %v, want it ended at its deadline of %v", elapsed, deadline)
-			}
+			var status int
+			var body []byte
+			var err error
+			onTestClock(func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(marked, deadline)
+				defer cancel()
+				started := time.Now()
+				status, _, body, err = executor.Execute(ctx, trustedrouter.LookupHash("sealed-deadline-bearer"), "/v1/chat/completions",
+					[]byte(`{"model":"test/model","stream":false,"messages":[{"role":"user","content":"hello"}],"max_tokens":32}`), "tr-batch:batch_deadline:3")
+				if elapsed := time.Since(started); elapsed != deadline {
+					t.Errorf("the item ended after %v, want it ended at its deadline of %v", elapsed, deadline)
+				}
+			})(t)
 			var decoded struct {
 				Error struct {
 					Type string `json:"type"`

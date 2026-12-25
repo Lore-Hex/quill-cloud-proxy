@@ -114,7 +114,7 @@ func TestRenewalReusesAuthorizationAndPollsOriginalOrder(t *testing.T) {
 		return true
 	})
 	p := &recordingProvider{}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	err := runDNS01Order(ctx, DNS01Config{DNSName: "api-aws.trustedrouter.com", Email: "ops@example.test", Cache: autocert.DirCache(t.TempDir()), HTTPClient: server.Client(), Provider: p}, DNS01CA{DirectoryURL: server.URL + "/directory"})
 	if err == nil || !strings.Contains(err.Error(), "fixture certificate endpoint reached") || polls.Load() != 2 || len(p.added) != 0 {
@@ -156,7 +156,7 @@ func TestDNS01RateLimitedPrimaryReachesFallback(t *testing.T) {
 		fallbackReached = ctx.Err() == nil
 		return ctx.Err()
 	})
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	err := runDNS01Orders(ctx, DNS01Config{
 		DNSName: "api.confidential.trustedrouter.com", Email: "acme@example.com",

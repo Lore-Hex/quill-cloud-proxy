@@ -141,7 +141,7 @@ func TestManagedSealedJobIsAsBefore(t *testing.T) {
 				// one order.
 				select {
 				case <-counted:
-				case <-time.After(30 * time.Second):
+				case <-time.After(2 * time.Minute):
 					t.Error("the first item is not counted")
 				}
 			}

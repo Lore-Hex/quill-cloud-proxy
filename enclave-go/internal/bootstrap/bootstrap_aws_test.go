@@ -15,6 +15,7 @@ import (
 	"os"
 	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/bootstrap/awssealed"
@@ -118,6 +119,10 @@ func TestAWSStrictRetriesAndNeverTouchesLegacy(t *testing.T) {
 }
 
 func TestAWSBootCancellationStopsWait(t *testing.T) {
+	synctest.Test(t, testAWSBootCancellationStopsWait)
+}
+
+func testAWSBootCancellationStopsWait(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	start := time.Now()
 	_, err := fetchAWS(ctx, "strict",
@@ -125,7 +130,7 @@ func TestAWSBootCancellationStopsWait(t *testing.T) {
 			cancel()
 			return nil, awssealed.Manifest{}, errors.New("unavailable")
 		}, nil, time.Minute, time.Minute)
-	if err == nil || time.Since(start) > time.Second {
+	if err == nil || time.Since(start) != 0 {
 		t.Fatal("boot ignored cancellation")
 	}
 }

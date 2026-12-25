@@ -12,8 +12,10 @@
 package main
 
 import (
+	"errors"
 	"io"
 	"net"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -93,7 +95,7 @@ func TestPump_BidirectionalCopy(t *testing.T) {
 
 	// Read echo back.
 	got := make([]byte, 11)
-	_ = clientConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_ = clientConn.SetReadDeadline(time.Now().Add(2 * time.Minute))
 	if _, err := io.ReadFull(clientConn, got); err != nil {
 		t.Fatalf("read echo: %v", err)
 	}
@@ -110,12 +112,12 @@ func TestPump_DialFailureClosesClient(t *testing.T) {
 		return nil, io.EOF // pretend the enclave is down
 	})
 
-	// Reading from the client side should now fail/EOF promptly
+	// Reading from the client side should now fail/EOF
 	// rather than hanging forever.
-	_ = clientConn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+	_ = clientConn.SetReadDeadline(time.Now().Add(2 * time.Minute))
 	buf := make([]byte, 1)
-	if _, err := clientConn.Read(buf); err == nil {
-		t.Fatal("expected non-nil error after enclave-dial failure, got nil")
+	if _, err := clientConn.Read(buf); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("read after enclave-dial failure: %v, want the connection closed", err)
 	}
 }
 

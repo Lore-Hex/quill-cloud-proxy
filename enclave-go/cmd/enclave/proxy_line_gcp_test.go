@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/abuse"
@@ -590,7 +591,7 @@ func (l peerListener) Accept() (net.Conn, error) {
 
 // peerConn is the server's end of a test connection. It records every read
 // deadline armed on the socket, which is how a test can tell one read budget
-// from two without watching a clock.
+// from two.
 type peerConn struct {
 	net.Conn
 	peer net.Addr
@@ -603,12 +604,11 @@ func (c *peerConn) RemoteAddr() net.Addr { return c.peer }
 func (c *peerConn) NetConn() net.Conn    { return c.Conn }
 
 func (c *peerConn) recordReadDeadline(deadline time.Time) {
-	if deadline.IsZero() {
-		return
-	}
 	c.mu.Lock()
-	c.readDeadlines = append(c.readDeadlines, deadline)
-	c.mu.Unlock()
+	defer c.mu.Unlock()
+	if !deadline.IsZero() {
+		c.readDeadlines = append(c.readDeadlines, deadline)
+	}
 }
 
 func (c *peerConn) SetReadDeadline(deadline time.Time) error {
@@ -630,8 +630,7 @@ func (c *peerConn) armedReadDeadlines() []time.Time {
 }
 
 type proxyLineGateway struct {
-	network string
-	addr    string
+	connect func() (net.Conn, error)
 	tls     *tls.Config
 	limiter *abuse.Limiter
 	// accepted yields the server's end of each connection, in accept order.
@@ -644,12 +643,32 @@ type proxyLineGateway struct {
 // listener is left out, which is the gateway as it was before.
 func startProxyLineGateway(t *testing.T, peer net.Addr, proxyLines bool) *proxyLineGateway {
 	t.Helper()
+	network, inner := listenServeOneTestSocket(t)
+	return serveProxyLines(t, inner, func() (net.Conn, error) {
+		return net.DialTimeout(network, inner.Addr().String(), hang)
+	}, peer, proxyLines)
+}
+
+// proxyLineGatewayOnPipes is that gateway, for a peer whose lines are read, on
+// connections in memory: the clock of a synctest bubble moves on while it
+// waits, so how long it took to refuse a connection can be told exactly.
+func proxyLineGatewayOnPipes(t *testing.T, peer net.Addr) *proxyLineGateway {
+	t.Helper()
+	inner := newPipeTestListener()
+	return serveProxyLines(t, inner, func() (net.Conn, error) {
+		client, server := net.Pipe()
+		inner.conns <- server
+		return client, nil
+	}, peer, true)
+}
+
+func serveProxyLines(t *testing.T, inner net.Listener, connect func() (net.Conn, error), peer net.Addr, proxyLines bool) *proxyLineGateway {
+	t.Helper()
 	gateway, limiter := newSignInLimiter(t)
 	tlsServer, err := enclavetls.NewSelfSigned("test.quill.local")
 	if err != nil {
 		t.Fatalf("NewSelfSigned: %v", err)
 	}
-	network, inner := listenServeOneTestSocket(t)
 	accepted := make(chan *peerConn, 64)
 	var raw net.Listener = peerListener{Listener: inner, peer: peer, accepted: accepted}
 	if proxyLines {
@@ -682,7 +701,7 @@ func startProxyLineGateway(t *testing.T, peer net.Addr, proxyLines bool) *proxyL
 		}()
 		select {
 		case <-finished:
-		case <-time.After(5 * time.Second):
+		case <-time.After(hang):
 			t.Error("timed out stopping the test gateway")
 		}
 	})
@@ -694,8 +713,7 @@ func startProxyLineGateway(t *testing.T, peer net.Addr, proxyLines bool) *proxyL
 	}
 	pool.AddCert(leaf)
 	return &proxyLineGateway{
-		network:  network,
-		addr:     inner.Addr().String(),
+		connect:  connect,
 		limiter:  limiter,
 		accepted: accepted,
 		tls:      &tls.Config{RootCAs: pool, ServerName: "test.quill.local", MinVersion: tls.VersionTLS13},
@@ -704,12 +722,12 @@ func startProxyLineGateway(t *testing.T, peer net.Addr, proxyLines bool) *proxyL
 
 func (g *proxyLineGateway) dial(t *testing.T) net.Conn {
 	t.Helper()
-	conn, err := net.DialTimeout(g.network, g.addr, 2*time.Second)
+	conn, err := g.connect()
 	if err != nil {
 		t.Fatalf("dial: %v", err)
 	}
 	t.Cleanup(func() { _ = conn.Close() })
-	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+	_ = conn.SetDeadline(time.Now().Add(hang))
 	return conn
 }
 
@@ -762,7 +780,8 @@ func (c *serverBytesConn) Read(p []byte) (int, error) {
 func (g *proxyLineGateway) refusedHandshake(t *testing.T, preface string) []byte {
 	t.Helper()
 	raw := &serverBytesConn{Conn: g.dial(t)}
-	if _, err := io.WriteString(raw, preface); err != nil {
+	// On a pipe the server's end can close with the preface half read.
+	if _, err := io.WriteString(raw, preface); err != nil && !errors.Is(err, io.ErrClosedPipe) {
 		t.Fatalf("write preface: %v", err)
 	}
 	err := tls.Client(raw, g.tls).Handshake()
@@ -810,21 +829,21 @@ func TestProxyPeerWithALineIsServedAndChargedAsTheNamedCaller(t *testing.T) {
 // and nothing is charged. The balancer writes the line on every connection,
 // so such a connection can only mean its header setting is off.
 func TestProxyPeerWithoutALineIsRefused(t *testing.T) {
-	gateway := startProxyLineGateway(t, peerAddr(proxyPeerIP), true)
+	synctest.Test(t, testProxyPeerWithoutALineIsRefused)
+}
+
+func testProxyPeerWithoutALineIsRefused(t *testing.T) {
+	gateway := proxyLineGatewayOnPipes(t, peerAddr(proxyPeerIP))
+	opened := time.Now()
 
 	// A TLS ClientHello with no line in front of it.
-	started := time.Now()
 	if got := gateway.refusedHandshake(t, ""); len(got) != 0 {
 		t.Fatalf("server sent %q to a proxied connection without a line, want no bytes", got)
 	}
-	// The default read budget is ten seconds. A refusal does not wait for it.
-	if elapsed := time.Since(started); elapsed > 3*time.Second {
-		t.Fatalf("refused only after %v, want at once", elapsed)
-	}
 	// A request in the clear with no line in front of it.
 	raw := gateway.dial(t)
-	if _, err := io.WriteString(raw, wrongKeyRequest("Connection: close\r\n")); err != nil {
-		t.Fatalf("write: %v", err)
+	if _, err := io.WriteString(raw, wrongKeyRequest("Connection: close\r\n")); !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("write = %v, want a connection closed before the request was read", err)
 	}
 	received, err := io.ReadAll(raw)
 	var netErr net.Error
@@ -834,6 +853,7 @@ func TestProxyPeerWithoutALineIsRefused(t *testing.T) {
 	if len(received) != 0 {
 		t.Fatalf("server sent %q to a proxied request without a line, want no bytes", received)
 	}
+	atOnce(t, opened, "both connections were refused")
 	assertCharged(t, gateway.limiter)
 
 	// The gateway still serves a connection that begins with the line.
@@ -880,7 +900,12 @@ func TestDirectPeerSendingAProxyLineFailsAsABadTLSRecord(t *testing.T) {
 }
 
 func TestProxyPeerSendingABadLineBeforeTLSGetsNoBytes(t *testing.T) {
-	gateway := startProxyLineGateway(t, peerAddr(proxyPeerIP), true)
+	synctest.Test(t, testProxyPeerSendingABadLineBeforeTLSGetsNoBytes)
+}
+
+func testProxyPeerSendingABadLineBeforeTLSGetsNoBytes(t *testing.T) {
+	gateway := proxyLineGatewayOnPipes(t, peerAddr(proxyPeerIP))
+	opened := time.Now()
 	for _, preface := range []string{
 		"PROXY TCP4 " + namedCallerIP + " 198.51.100.1 56324 443\n",
 		"PROXY TCP4 " + namedCallerIP + " 198.51.100.1 56324 65536\r\n",
@@ -892,6 +917,7 @@ func TestProxyPeerSendingABadLineBeforeTLSGetsNoBytes(t *testing.T) {
 			t.Fatalf("server sent %q after preface %q, want no bytes", got, preface)
 		}
 	}
+	atOnce(t, opened, "the connections were refused")
 	assertCharged(t, gateway.limiter)
 	// The gateway still serves.
 	if status := gateway.signIn(t, lineNamingCaller); status != http.StatusUnauthorized {
@@ -949,81 +975,48 @@ func TestProxyLineCallerHoldsForLaterRequestsOnTheConnection(t *testing.T) {
 // line that arrives late, with or without a first byte of TLS behind it, does
 // not buy a second budget.
 //
-// The proof does not lean on the clock. The server's end of each connection
-// records every read deadline armed on its socket, and exactly one may be
-// armed: the first request's. The timing checks beside it are one-sided: a
-// loaded runner can only make a close look later, so the test waits out
-// anything short of a budget that was plainly started again.
+// The budget is the ten seconds of production, on the clock of a synctest
+// bubble, so the connection must be closed at that very moment. The server's
+// end of it also records every read deadline armed on its socket: one.
 func TestProxyLineIsReadWithinTheFirstRequestReadBudget(t *testing.T) {
-	const budget = 2 * time.Second
-	const late = budget * 8 / 10
-	previous := requestReadTimeout
+	for _, s := range []struct{ name, send string }{
+		{"nothing sent", ""},
+		{"half a line", "PROXY TCP4 " + namedCallerIP},
+		{"a whole line, then nothing", lineNamingCaller},
+		{"a whole line and one byte of TLS, then nothing", lineNamingCaller + "\x16"},
+		{"a whole line and half a TLS record header, then nothing", lineNamingCaller + "\x16\x03\x01"},
+	} {
+		t.Run(s.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) { testProxyLineReadBudget(t, s.send) })
+		})
+	}
+}
+
+func testProxyLineReadBudget(t *testing.T, send string) {
+	budget, previous := productionReadTimeout, requestReadTimeout
 	requestReadTimeout = budget
 	t.Cleanup(func() { requestReadTimeout = previous })
-	gateway := startProxyLineGateway(t, peerAddr(proxyPeerIP), true)
-
-	type stall struct {
-		name  string
-		after time.Duration
-		send  string
+	gateway := proxyLineGatewayOnPipes(t, peerAddr(proxyPeerIP))
+	opened := time.Now()
+	raw := gateway.dial(t)
+	// The line comes late: the server waits for it already.
+	time.Sleep(budget * 8 / 10)
+	if _, err := io.WriteString(raw, send); err != nil {
+		t.Fatalf("write: %v", err)
 	}
-	stalls := []stall{
-		{"nothing sent", 0, ""},
-		{"half a line", 0, "PROXY TCP4 " + namedCallerIP},
-		{"a whole line late, then nothing", late, lineNamingCaller},
-		{"a whole line late and one byte of TLS, then nothing", late, lineNamingCaller + "\x16"},
-		{"a whole line late and half a TLS record header, then nothing", late, lineNamingCaller + "\x16\x03\x01"},
+	received, err := io.ReadAll(raw)
+	if err != nil {
+		t.Fatalf("read: %v, want a connection the server closed", err)
 	}
-	var wait sync.WaitGroup
-	for _, s := range stalls {
-		raw := gateway.dial(t)
-		started := time.Now()
-		var server *peerConn
-		select {
-		case server = <-gateway.accepted:
-		case <-time.After(5 * time.Second):
-			t.Fatalf("%s: the gateway did not accept the connection", s.name)
-		}
-		wait.Add(1)
-		go func() {
-			defer wait.Done()
-			time.Sleep(s.after)
-			if _, err := io.WriteString(raw, s.send); err != nil {
-				t.Errorf("%s: write: %v", s.name, err)
-				return
-			}
-			received, err := io.ReadAll(raw)
-			elapsed := time.Since(started)
-			var netErr net.Error
-			if errors.As(err, &netErr) && netErr.Timeout() {
-				t.Errorf("%s: server kept the connection open", s.name)
-				return
-			}
-			if len(received) != 0 {
-				t.Errorf("%s: server sent %q, want no bytes", s.name, received)
-			}
-			// Exactly one read deadline was ever armed on this socket.
-			armed := server.armedReadDeadlines()
-			if len(armed) != 1 {
-				t.Errorf("%s: %d read deadlines were armed on the socket, want only the first request's", s.name, len(armed))
-				return
-			}
-			// It is the first request's: one budget from when the connection
-			// was accepted, give or take how long the runner took to get there.
-			if armed[0].After(started.Add(budget + 5*time.Second)) {
-				t.Errorf("%s: the read deadline was armed %v after the connection opened, want one budget of %v", s.name, armed[0].Sub(started), budget)
-			}
-			// The server waited for its budget, and did not start another one
-			// when the late line arrived (that would end at late + budget).
-			if elapsed < budget*9/10 {
-				t.Errorf("%s: closed after %v, before the budget of %v ran out", s.name, elapsed, budget)
-			}
-			if elapsed >= late+budget {
-				t.Errorf("%s: closed after %v, as if the budget of %v had started again", s.name, elapsed, budget)
-			}
-		}()
+	if took := time.Since(opened); took != budget {
+		t.Errorf("closed %v after the connection opened, want one budget of %v", took, budget)
 	}
-	wait.Wait()
+	if len(received) != 0 {
+		t.Errorf("server sent %q, want no bytes", received)
+	}
+	if armed := (<-gateway.accepted).armedReadDeadlines(); len(armed) != 1 || !armed[0].Equal(opened.Add(budget)) {
+		t.Errorf("read deadlines armed on the socket: %v, want only the first request's, %v", armed, opened.Add(budget))
+	}
 	assertCharged(t, gateway.limiter)
 }
 
@@ -1055,12 +1048,12 @@ func TestProductionChainKeepsPeerAndCallerApart(t *testing.T) {
 		t.Fatalf("parse leaf: %v", err)
 	}
 	pool.AddCert(leaf)
-	raw, err := net.DialTimeout(network, inner.Addr().String(), 2*time.Second)
+	raw, err := net.DialTimeout(network, inner.Addr().String(), hang)
 	if err != nil {
 		t.Fatalf("dial: %v", err)
 	}
 	defer raw.Close()
-	_ = raw.SetDeadline(time.Now().Add(10 * time.Second))
+	_ = raw.SetDeadline(time.Now().Add(hang))
 	if _, err := io.WriteString(raw, lineNamingCaller); err != nil {
 		t.Fatal(err)
 	}
@@ -1073,7 +1066,7 @@ func TestProductionChainKeepsPeerAndCallerApart(t *testing.T) {
 		t.Fatal("Accept failed")
 	}
 	defer server.Close()
-	_ = server.SetDeadline(time.Now().Add(10 * time.Second))
+	_ = server.SetDeadline(time.Now().Add(hang))
 	stats := &responseStatsConn{Conn: server}
 	if caller := proxyLineCaller(stats); caller != nil {
 		t.Fatalf("caller %v was known before the handshake read the line", caller)

@@ -10,13 +10,16 @@ import (
 	"io"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 )
 
-func TestPeanutOverlap(t *testing.T) {
+func TestPeanutOverlap(t *testing.T) { synctest.Test(t, testPeanutOverlap) }
+
+func testPeanutOverlap(t *testing.T) {
 	// Use the actual input, dispatch and framing code, substituting only exec.
 	var starts, waits atomic.Int32
 	var child *peanutProcess
@@ -124,9 +127,14 @@ func TestPeanutOverlap(t *testing.T) {
 	run(cold)
 	discard()
 	_, discard = prepare("a", true)
-	select {
-	case <-child.ctx.Done():
-	case <-time.After(2 * time.Second):
+	time.Sleep(250*time.Millisecond - time.Nanosecond)
+	synctest.Wait()
+	if child.ctx.Err() != nil {
+		t.Fatal("worker canceled before its time")
+	}
+	time.Sleep(time.Nanosecond)
+	synctest.Wait()
+	if child.ctx.Err() == nil {
 		t.Fatal("unclaimed worker not canceled")
 	}
 	discard()
