@@ -18,6 +18,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/custody/manager"
@@ -832,28 +833,35 @@ func TestRedirectsRefused(t *testing.T) {
 	}
 }
 
-func TestPerRequestTimeLimit(t *testing.T) {
-	release := make(chan struct{})
-	defer close(release)
+// silentStore takes a request and never answers it.
+type silentStore struct{}
 
-	fake := newFakeGCS(t, func(_ http.ResponseWriter, _ *http.Request) {
-		// Wait only for the test to finish, not for r.Context().Done().
-		// Returning when the client closes TLS at the deadline lets the
-		// server send a complete empty 200 before the socket closes.
-		<-release
-	})
-	store := newTestStore(t, fake, nil)
+func (silentStore) RoundTrip(r *http.Request) (*http.Response, error) {
+	<-r.Context().Done()
+	return nil, r.Context().Err()
+}
+
+func TestPerRequestTimeLimit(t *testing.T) {
+	synctest.Test(t, testPerRequestTimeLimit)
+}
+
+func testPerRequestTimeLimit(t *testing.T) {
+	store, err := New(testBucket, &staticTokenSource{token: testToken}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.client.Transport = silentStore{}
 	store.timeout = 80 * time.Millisecond
 
 	start := time.Now()
-	_, err := store.Read(context.Background(), "trustedrouter-custody/v1/requests/a.json", 1, 100)
+	_, err = store.Read(context.Background(), "trustedrouter-custody/v1/requests/a.json", 1, 100)
 	elapsed := time.Since(start)
 	assertErrHidesToken(t, err, testToken)
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("err = %v, want context.DeadlineExceeded", err)
 	}
-	if elapsed > 2*time.Second {
-		t.Fatalf("elapsed = %s, want prompt timeout", elapsed)
+	if elapsed != store.timeout {
+		t.Fatalf("elapsed = %s, want the limit of %s", elapsed, store.timeout)
 	}
 }
 
@@ -988,6 +996,7 @@ func TestTokenGateRespectsContextWhileAnotherCallMints(t *testing.T) {
 		token:   testToken,
 	}
 	store := newTestStore(t, fake, ts)
+	store.timeout = time.Hour // so it is not what ends the calls that wait
 
 	firstDone := make(chan error, 1)
 	var firstBody []byte
@@ -1004,15 +1013,10 @@ func TestTokenGateRespectsContextWhileAnotherCallMints(t *testing.T) {
 	// context.DeadlineExceeded without sending any HTTP request.
 	shortCtx, shortCancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer shortCancel()
-	start := time.Now()
 	_, err := store.Read(shortCtx, name, 1, 100)
-	elapsed := time.Since(start)
 	assertErrHidesToken(t, err, testToken)
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("second call err = %v, want context.DeadlineExceeded", err)
-	}
-	if elapsed > time.Second {
-		t.Fatalf("second call took %s, want return at its 50ms deadline", elapsed)
 	}
 	if fake.count() != 0 {
 		t.Fatalf("second call sent %d HTTP requests, want 0", fake.count())

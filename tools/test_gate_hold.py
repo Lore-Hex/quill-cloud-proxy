@@ -584,8 +584,7 @@ class Library(unittest.TestCase):
                   'gate_hold canary us-central1 watch; echo "second=$?"')
         done, log = self.run_lib(script, lane_lines=[MOVING], status=page(), hold_max=30,
                                  env={"WATCH_PLAN": str(self.temp / "plan.json")})
-        self.assertIn("first=0", done.stdout, done.stderr)
-        self.assertIn("second=7", done.stdout, done.stderr)
+        self.assertEqual(done.stdout.splitlines(), ["first=0", "second=7"], done.stderr)
         self.assertEqual(len(log), 4, done.stderr)
         self.assertEqual(len(self.inconclusive(done.stderr)), 2, done.stderr)
 
@@ -826,8 +825,7 @@ class Library(unittest.TestCase):
         done, log = self.run_lib(script, codes="65 0 1 1 1 1 1 1 1 1 1 1", lane_lines=[MOVING],
                                  status=self.fresh_page(), hold_max=6,
                                  env={"TR_CP_HOLD_BUDGET_SECONDS": "100"})
-        self.assertIn("first=0", done.stdout)
-        self.assertIn("second=1", done.stdout)
+        self.assertEqual(done.stdout.splitlines(), ["first=0", "second=1"], done.stderr)
         self.assertEqual(len(log) - 2, 6)  # the second gate held on its own clock
 
     def test_the_job_budget_ends_every_hold(self) -> None:
@@ -889,7 +887,7 @@ class Library(unittest.TestCase):
         for kind, codes, expected in (("pong", "0", "rc=0"), ("pong", "4", "rc=4"), ("canary", "0", "rc=1")):
             done, log = self.run_lib(f'gate_hold {kind} r gate; echo "rc=$?"', codes=codes,
                                      lane_lines=[MOVING])
-            self.assertIn(expected, done.stdout, (kind, codes, done.stderr))
+            self.assertEqual(done.stdout.splitlines(), [expected], (kind, codes, done.stderr))
             self.assertEqual(len(log), 1)
 
     def test_under_errexit_like_actions_the_loop_still_decides(self) -> None:
@@ -1259,7 +1257,8 @@ class Wiring(unittest.TestCase):
         stub = '''
 python3() {
   if [[ "$1" != tools/test_secondary_wave.py ]]; then
-    until [[ -e "$RUNNER_TEMP/wave-started" ]]; do sleep 0.02; done
+    # Ends with the test: its directory goes when it gives up.
+    until [[ -e "$RUNNER_TEMP/wave-started" || ! -d "$RUNNER_TEMP" ]]; do sleep 0.02; done
   else
     touch "$RUNNER_TEMP/wave-started"
   fi

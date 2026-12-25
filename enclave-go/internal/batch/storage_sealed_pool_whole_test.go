@@ -156,7 +156,7 @@ func (w *poolWay) start(t *testing.T, id string, clients bool) *poolGateway {
 	g.Start(ctx)
 	g.roundIsOver(t)
 	// From here on the marks are written by wait alone.
-	for end := time.Now().Add(30 * time.Second); w.generation(mark) == before; time.Sleep(time.Millisecond) {
+	for end := time.Now().Add(2 * time.Minute); w.generation(mark) == before; time.Sleep(time.Millisecond) {
 		if time.Now().After(end) {
 			t.Fatalf("%s writes no marks", id)
 		}

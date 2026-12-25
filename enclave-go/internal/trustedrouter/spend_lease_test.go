@@ -257,6 +257,9 @@ func TestBootRegistrationRetriesIdenticalPayloadAndRequiresVerifiedResponse(t *t
 	if !client.spendLease.state.Registered() {
 		t.Fatal("verified registration did not activate shadow state")
 	}
+	if got := loads.Load(); got != 1 {
+		t.Fatalf("evidence was loaded %d times until the registration, want once: the retry's answer was not taken", got)
+	}
 }
 
 func TestSpendLeaseFeatureOffLeavesAuthorizeWireShapeUnchanged(t *testing.T) {

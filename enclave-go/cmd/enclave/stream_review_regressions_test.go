@@ -29,7 +29,8 @@ func TestGatewayClosesAbandonedProviderReader(t *testing.T) {
 	t.Setenv("QUILL_USAGE_HEARTBEAT", "off")
 	for _, route := range []string{"chat.completions", "responses"} {
 		for _, stream := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/%t", route, stream), func(t *testing.T) {
+			t.Run(fmt.Sprintf("%s/%t", route, stream), onTestClock(func(t *testing.T) {
+				begun := time.Now()
 				provider := streamingProviderFunc(func(_ context.Context, w io.Writer, _ llm.InvokeOptions) error {
 					if _, err := io.WriteString(w, providerStreamTestResponse); err != nil {
 						return err
@@ -43,12 +44,9 @@ func TestGatewayClosesAbandonedProviderReader(t *testing.T) {
 				defer invocation.abort(io.ErrClosedPipe)
 				var out bytes.Buffer
 				serveErrorTestRoute(withProviderInvocation(t.Context(), invocation), route, stream, &out, provider, nil, nil, opts)
-				select {
-				case <-invocation.done:
-				case <-time.After(hang):
-					t.Fatal("abandoned provider pipe reader left writer blocked")
-				}
-			})
+				<-invocation.done
+				atOnce(t, begun, "the abandoned reader let its writer go")
+			}))
 		}
 	}
 }

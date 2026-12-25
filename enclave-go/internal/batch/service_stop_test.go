@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -597,6 +598,7 @@ func TestStopEndsASlowJudgementPass(t *testing.T) {
 	judge := f.service.storage.judge
 	epoch := format3.EpochID{0x5a, 0x5a, 0x5a}
 	listing := make(chan struct{})
+	var ended atomic.Value // what ended the listing
 	var once sync.Once
 	f.timed.mu.Lock()
 	f.timed.beforeList = func(ctx context.Context, prefix string) error {
@@ -604,6 +606,7 @@ func TestStopEndsASlowJudgementPass(t *testing.T) {
 			once.Do(func() { close(listing) })
 			// A store that answers only once its caller gives up.
 			<-ctx.Done()
+			ended.Store(ctx.Err())
 			return ctx.Err()
 		}
 		return nil
@@ -624,6 +627,9 @@ func TestStopEndsASlowJudgementPass(t *testing.T) {
 	defer cancel()
 	if !f.service.Stop(stopCtx) {
 		t.Fatal("a judgement pass whose store does not answer held Stop past its deadline")
+	}
+	if err, _ := ended.Load().(error); !errors.Is(err, context.Canceled) {
+		t.Fatalf("the listing ended with %v, want it cancelled by Stop and not at its own limit", err)
 	}
 	if verdict, _ := judge.keptVerdict(epoch); verdict != heldNothing {
 		t.Fatalf("the ended pass was kept as %s", verdict)

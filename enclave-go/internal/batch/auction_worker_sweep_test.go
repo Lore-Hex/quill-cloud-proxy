@@ -390,6 +390,9 @@ func TestAuctionClaimLoopStopsOnEndedLeaseOrDeadline(t *testing.T) {
 			wakeOnce.Do(func() { close(wake) })
 			select {
 			case <-ctx.Done():
+				if !errors.Is(ctx.Err(), context.Canceled) {
+					t.Errorf("the lease context ended with %v, want it cancelled", ctx.Err())
+				}
 			case <-time.After(2 * time.Minute):
 				t.Error("lease context did not end after heartbeat write failure")
 			}
@@ -469,6 +472,9 @@ func TestAuctionClaimRecordingStopsWhenLeaseContextEnds(t *testing.T) {
 		wakeOnce.Do(func() { close(wake) })
 		select {
 		case <-ctx.Done():
+			if !errors.Is(ctx.Err(), context.Canceled) {
+				t.Errorf("the lease context ended with %v, want it cancelled", ctx.Err())
+			}
 		case <-time.After(2 * time.Minute):
 			t.Error("lease context did not end during grants/claim")
 		}

@@ -20,6 +20,10 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 )
 
+// never is a clock on which the requests' grace period does not end, so a drain
+// that ends has not waited for it.
+func never(time.Duration) <-chan time.Time { return nil }
+
 func TestServeUntilCanceledWaitsForActiveHandler(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -35,14 +39,14 @@ func TestServeUntilCanceledWaitsForActiveHandler(t *testing.T) {
 	defer releaseHandler()
 	done := make(chan error, 1)
 	go func() {
-		done <- serveUntilCanceled(ctx, listener, func(requestContext context.Context, conn net.Conn) {
+		done <- serveWithDrainClock(ctx, listener, func(requestContext context.Context, conn net.Conn) {
 			defer conn.Close()
 			close(started)
 			<-release
 			if requestContext.Err() != nil {
 				t.Error("shutdown canceled an active request before its grace period")
 			}
-		})
+		}, requestDrainTimeout, requestCancelTimeout, never, nil)
 	}()
 	client, err := net.Dial("tcp", listener.Addr().String())
 	if err != nil {
@@ -160,8 +164,6 @@ func TestDrainClosesPartialUploadAndCachedAddressWithoutAuthorizing(t *testing.T
 	done := make(chan error, 1)
 	ready := make(chan struct{})
 	go func() {
-		// The requests' grace period never ends here, so the drain cannot wait for it.
-		never := func(time.Duration) <-chan time.Time { return nil }
 		done <- serveWithDrainClock(ctx, listener, func(requestContext context.Context, conn net.Conn) {
 			markConnectionIdle(requestContext)
 			close(ready)

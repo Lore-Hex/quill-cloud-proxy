@@ -496,12 +496,17 @@ func TestCaptureProviderStreamStderrWaitsForProviderCompletion(t *testing.T) {
 }
 
 func TestServeStreamingDoesNotWriteSuccessHeadBeforeProviderFirstByte(t *testing.T) {
+	onTestClock(testServeStreamingDoesNotWriteSuccessHeadBeforeProviderFirstByte)(t)
+}
+
+func testServeStreamingDoesNotWriteSuccessHeadBeforeProviderFirstByte(t *testing.T) {
 	client := &blockingFirstByteClient{
 		started: make(chan struct{}),
 		release: make(chan struct{}),
 	}
 	out := &synchronizedBuffer{}
 	done := make(chan struct{})
+	begun := time.Now()
 	go func() {
 		defer close(done)
 		serveStreaming(
@@ -519,17 +524,18 @@ func TestServeStreamingDoesNotWriteSuccessHeadBeforeProviderFirstByte(t *testing
 		t.Fatalf("response bytes before provider first byte = %d, want 0", got)
 	}
 	close(client.release)
-	select {
-	case <-done:
-	case <-time.After(hang):
-		t.Fatal("serveStreaming did not finish")
-	}
+	<-done
+	atOnce(t, begun, "serveStreaming finished")
 	if got := out.String(); !strings.Contains(got, "HTTP/1.1 200 OK") || !strings.Contains(got, "data: [DONE]") {
 		t.Fatalf("completed stream = %q, want success head and terminal event", got)
 	}
 }
 
 func TestStageCProviderPipeBlocksFirstByteUntilReserveGate(t *testing.T) {
+	onTestClock(testStageCProviderPipeBlocksFirstByteUntilReserveGate)(t)
+}
+
+func testStageCProviderPipeBlocksFirstByteUntilReserveGate(t *testing.T) {
 	started := make(chan struct{})
 	writeReturned := make(chan struct{})
 	client := &scriptedProviderStreamClient{invoke: func(_ llm.InvokeOptions, out io.Writer) error {
@@ -545,22 +551,23 @@ func TestStageCProviderPipeBlocksFirstByteUntilReserveGate(t *testing.T) {
 	)
 	defer invocation.cancel()
 	<-started
+	synctest.Wait()
 	select {
 	case <-writeReturned:
 		t.Fatal("provider first byte passed the unbuffered gate before reserve resolution")
-	case <-time.After(20 * time.Millisecond):
+	default:
 	}
 	if _, err := io.ReadAll(invocation.reader); err != nil {
 		t.Fatal(err)
 	}
-	select {
-	case <-writeReturned:
-	case <-time.After(hang):
-		t.Fatal("provider did not finish after the gate opened")
-	}
+	<-writeReturned
 }
 
 func TestStageCRejectedReserveCancelsSpeculativeProvider(t *testing.T) {
+	onTestClock(testStageCRejectedReserveCancelsSpeculativeProvider)(t)
+}
+
+func testStageCRejectedReserveCancelsSpeculativeProvider(t *testing.T) {
 	client := &stageCCancelClient{started: make(chan struct{}), done: make(chan struct{})}
 	invocation := startProviderInvocation(
 		context.Background(), client,
@@ -568,20 +575,23 @@ func TestStageCRejectedReserveCancelsSpeculativeProvider(t *testing.T) {
 		[]llm.InvokeOptions{{Model: "model-a", EndpointID: "endpoint-a"}}, true, nil, "stage-c-cancel-test",
 	)
 	<-client.started
+	rejected := time.Now()
 	invocation.abort(errors.New("admission_rejected"))
-	select {
-	case <-client.done:
-	case <-time.After(hang):
-		t.Fatal("speculative provider was not cancelled on reserve rejection")
-	}
+	<-client.done
+	atOnce(t, rejected, "the speculative provider was cancelled")
 }
 
 func TestServeStreamingEmptyProviderDoesNotDeadlockBeforeHead(t *testing.T) {
+	onTestClock(testServeStreamingEmptyProviderDoesNotDeadlockBeforeHead)(t)
+}
+
+func testServeStreamingEmptyProviderDoesNotDeadlockBeforeHead(t *testing.T) {
 	client := &scriptedProviderStreamClient{invoke: func(llm.InvokeOptions, io.Writer) error {
 		return nil
 	}}
 	out := &synchronizedBuffer{}
 	done := make(chan struct{})
+	begun := time.Now()
 	go func() {
 		defer close(done)
 		serveStreaming(
@@ -597,11 +607,8 @@ func TestServeStreamingEmptyProviderDoesNotDeadlockBeforeHead(t *testing.T) {
 		)
 	}()
 
-	select {
-	case <-done:
-	case <-time.After(hang):
-		t.Fatal("serveStreaming deadlocked before reading the provider failure")
-	}
+	<-done
+	atOnce(t, begun, "serveStreaming read the provider's failure")
 	assertJSONFailure(t, out.String(), 502, map[string]any{"error": map[string]any{"message": "provider error", "type": "provider_error", "code": nil, "param": nil, "source": "provider", "status": 502}})
 }
 
@@ -753,7 +760,8 @@ func TestHandlersWaitForProviderCleanup(t *testing.T) {
 	t.Setenv("QUILL_USAGE_HEARTBEAT", "off")
 	for _, route := range []string{"messages", "chat.completions", "responses"} {
 		for _, scenario := range []string{"head-failure", "body-failure", "terminal", "non-streaming"} {
-			t.Run(route+"/"+scenario, func(t *testing.T) {
+			t.Run(route+"/"+scenario, onTestClock(func(t *testing.T) {
+				begun := time.Now()
 				client := &cleanupProviderClient{cancelled: make(chan struct{}), release: make(chan struct{})}
 				var releaseOnce sync.Once
 				release := func() { releaseOnce.Do(func() { close(client.release) }) }
@@ -785,31 +793,29 @@ func TestHandlersWaitForProviderCleanup(t *testing.T) {
 						serveChatNonStreaming(ctx, out, client, req, &types.AnthropicMessagesRequest{}, nil, nil, nil, nil, time.Now(), nil, "cleanup-test", req.Model)
 					}
 				}()
-				select {
-				case <-client.cancelled:
-				case <-time.After(hang):
-					t.Fatal("handler did not cancel provider")
-				}
+				<-client.cancelled
+				synctest.Wait()
 				select {
 				case <-returned:
 					t.Fatal("handler returned before provider cleanup finished")
-				case <-time.After(20 * time.Millisecond):
+				default:
 				}
 				release()
-				select {
-				case <-returned:
-				case <-time.After(hang):
-					t.Fatal("handler did not return after provider cleanup")
-				}
+				<-returned
+				atOnce(t, begun, "the handler cancelled the provider and returned with it")
 				if strings.HasSuffix(scenario, "failure") && len(out.failed) == 0 {
 					t.Fatal("client write did not fail")
 				}
-			})
+			}))
 		}
 	}
 }
 
 func TestProviderInvocationAbortDuringBackoff(t *testing.T) {
+	onTestClock(testProviderInvocationAbortDuringBackoff)(t)
+}
+
+func testProviderInvocationAbortDuringBackoff(t *testing.T) {
 	entered, release := make(chan struct{}), make(chan struct{})
 	var releaseOnce sync.Once
 	unblock := func() { releaseOnce.Do(func() { close(release) }) }
@@ -839,8 +845,7 @@ func TestProviderInvocationAbortDuringBackoff(t *testing.T) {
 		start := time.Now()
 		invocation.abort(errors.New("admission_rejected"))
 		elapsed := time.Since(start)
-		t.Logf("abort during backoff: %s", elapsed)
-		if elapsed >= 50*time.Millisecond {
+		if elapsed != 0 {
 			t.Errorf("abort blocked for %s", elapsed)
 		}
 		select {

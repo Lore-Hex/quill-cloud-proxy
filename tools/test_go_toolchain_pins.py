@@ -298,6 +298,12 @@ class GoToolchainPinsTest(unittest.TestCase):
     def test_required_host_job_runs_the_full_suite_for_each_sidecar(self):
         jobs = self.yaml_document(".github/workflows/ci.yml")["jobs"]
         steps = [s for s in jobs["parent"]["steps"] if s.get("working-directory") == "enclave-go/sidecar"]
+        # The first only downloads, and tries again; nothing that tests is retried.
+        download = steps.pop(0)
+        self.assertEqual(download["run"].splitlines(), [
+            '"$GITHUB_WORKSPACE/tools/ci-fetch.sh" go mod download',
+            '"$GITHUB_WORKSPACE/tools/ci-fetch.sh" go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 -version',
+        ])
         self.assertCountEqual([s["env"]["CLOUD_TAG"] for s in steps], ["cloud_aws", "cloud_gcp"])
         for step in steps:
             self.assertEqual(step["if"], "${{ !cancelled() && steps.sidecar-go.outcome == 'success' }}")

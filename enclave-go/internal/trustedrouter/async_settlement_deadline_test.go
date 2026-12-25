@@ -65,6 +65,7 @@ type syncAttemptPlane struct {
 	auth        *Authorization
 	syncArrived chan struct{}
 	mu          sync.Mutex
+	syncUntil   time.Time // the deadline of the last sync request
 	syncCalls   int
 	legacyCalls int
 }
@@ -105,6 +106,7 @@ func newSyncAttemptPlane(t *testing.T, tc syncAttemptCase) *syncAttemptPlane {
 		if r.Header.Get(asyncSettlementHeader) == "sync" {
 			p.mu.Lock()
 			p.syncCalls++
+			p.syncUntil, _ = r.Context().Deadline()
 			p.mu.Unlock()
 			if tc.transport != nil {
 				return nil, tc.transport(t)
@@ -187,9 +189,7 @@ func TestAsyncSettleReportsAbandonedSnapshotSyncAsItsContextError(t *testing.T) 
 			ctx := p.settleContext(t, tc)
 			var result *SettleResult
 			var err error
-			started := time.Now()
 			logs := captureAsyncLogs(t, func() { result, err = p.client.Settle(ctx, p.auth, fixtureUsage()) })
-			took := time.Since(started)
 			syncCalls, legacyCalls := p.counts()
 			if tc.transport != nil {
 				if err != nil || result == nil || !result.Settled || result.CostMicrodollars != 19 {
@@ -213,8 +213,8 @@ func TestAsyncSettleReportsAbandonedSnapshotSyncAsItsContextError(t *testing.T) 
 			if syncCalls != 1 || legacyCalls != 0 || strings.Contains(logs, "legacy_fallback") {
 				t.Fatalf("sync=%d legacy=%d logs=%s, want the one abandoned sync request and no legacy settle", syncCalls, legacyCalls, logs)
 			}
-			if took > 2*time.Second {
-				t.Fatalf("settle took %s; it should end when its context does", took)
+			if until, _ := ctx.Deadline(); !p.syncUntil.Equal(until) {
+				t.Fatalf("the sync request had until %s; it should end when its context does, at %s", p.syncUntil, until)
 			}
 		})
 	}

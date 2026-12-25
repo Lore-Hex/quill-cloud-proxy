@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -127,6 +128,10 @@ func TestSettleDoesNotReplayAnUnpinnedMultiAuthorityFailure(t *testing.T) {
 }
 
 func TestSettleRetryHonorsCallerDeadline(t *testing.T) {
+	synctest.Test(t, testSettleRetryHonorsCallerDeadline)
+}
+
+func testSettleRetryHonorsCallerDeadline(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
 	attempts := 0
@@ -137,7 +142,7 @@ func TestSettleRetryHonorsCallerDeadline(t *testing.T) {
 	})})
 	started := time.Now()
 	_, err := client.Settle(ctx, &Authorization{AuthorizationID: "auth_once"}, Usage{})
-	if !errors.Is(err, context.DeadlineExceeded) || attempts != 1 || time.Since(started) > time.Second {
+	if !errors.Is(err, context.DeadlineExceeded) || attempts != 1 || time.Since(started) != 20*time.Millisecond {
 		t.Fatalf("attempts=%d elapsed=%v err=%v", attempts, time.Since(started), err)
 	}
 }

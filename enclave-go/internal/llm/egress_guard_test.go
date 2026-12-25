@@ -235,6 +235,10 @@ func TestGuardDisablesTransparentOwnerResponseCompression(t *testing.T) {
 }
 
 func TestGuardBoundsConnect(t *testing.T) {
+	onTestClock(testGuardBoundsConnect)(t)
+}
+
+func testGuardBoundsConnect(t *testing.T) {
 	client, err := NewGuardedHTTPClient("https://timeout.example", EgressGuardOptions{
 		ConnectTimeout: 25 * time.Millisecond,
 		TotalTimeout:   time.Second,
@@ -249,12 +253,16 @@ func TestGuardBoundsConnect(t *testing.T) {
 	}
 	started := time.Now()
 	_, err = client.Get("https://timeout.example/chat/completions")
-	if err == nil || time.Since(started) > 500*time.Millisecond {
+	if err == nil || time.Since(started) != 25*time.Millisecond {
 		t.Fatalf("connect error = %v after %s", err, time.Since(started))
 	}
 }
 
 func TestGuardBoundsDNSWithConnectBudget(t *testing.T) {
+	onTestClock(testGuardBoundsDNSWithConnectBudget)(t)
+}
+
+func testGuardBoundsDNSWithConnectBudget(t *testing.T) {
 	client, err := NewGuardedHTTPClient("https://timeout.example", EgressGuardOptions{
 		ConnectTimeout: 25 * time.Millisecond,
 		TotalTimeout:   time.Second,
@@ -266,7 +274,7 @@ func TestGuardBoundsDNSWithConnectBudget(t *testing.T) {
 	started := time.Now()
 	_, err = client.Get("https://timeout.example/chat/completions")
 	var guardErr *EgressGuardError
-	if !errors.As(err, &guardErr) || time.Since(started) > 500*time.Millisecond {
+	if !errors.As(err, &guardErr) || time.Since(started) != 25*time.Millisecond {
 		t.Fatalf("DNS error = %v after %s", err, time.Since(started))
 	}
 }

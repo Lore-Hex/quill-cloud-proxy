@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/receipt"
@@ -141,6 +142,10 @@ func TestBootRegistrationCancellationLeavesGateClosed(t *testing.T) {
 }
 
 func TestStageDBootRegistrationRecoversAfterInitialMintFailure(t *testing.T) {
+	synctest.Test(t, testStageDBootRegistrationRecoversAfterInitialMintFailure)
+}
+
+func testStageDBootRegistrationRecoversAfterInitialMintFailure(t *testing.T) {
 	signer, err := receipt.NewSigner()
 	if err != nil {
 		t.Fatal(err)
@@ -150,6 +155,7 @@ func TestStageDBootRegistrationRecoversAfterInitialMintFailure(t *testing.T) {
 		registered <- struct{}{}
 		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Request: request, Body: io.NopCloser(strings.NewReader(`{"data":{"verified":true}}`))}, nil
 	})})
+	begun := time.Now()
 	var loads atomic.Int32
 	client.StartStageDBootRegistration(t.Context(), signer, func() BootRegistrationEvidence {
 		if loads.Add(1) == 1 {
@@ -157,9 +163,8 @@ func TestStageDBootRegistrationRecoversAfterInitialMintFailure(t *testing.T) {
 		}
 		return BootRegistrationEvidence{Attestation: "recovered", AttestationKind: "gcp-cs-jwt"}
 	})
-	select {
-	case <-registered:
-	case <-time.After(2 * time.Minute):
-		t.Fatal("initial mint failure permanently disabled boot registration")
+	<-registered
+	if waited := time.Since(begun); waited < bootRegistrationRetryPolicy().baseDelay/2 || waited > bootRegistrationRetryPolicy().baseDelay*2 {
+		t.Fatalf("the registration came back after %s, want about %s", waited, bootRegistrationRetryPolicy().baseDelay)
 	}
 }

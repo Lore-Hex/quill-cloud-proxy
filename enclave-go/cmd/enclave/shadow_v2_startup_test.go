@@ -77,7 +77,8 @@ func testStartupRealServingHandoff(t *testing.T) {
 		})
 		done <- err
 	}()
-	_ = peer.SetDeadline(time.Now().Add(hang))
+	asked := time.Now()
+	_ = peer.SetDeadline(asked.Add(hang))
 	if _, err = io.WriteString(peer, "GET /ready HTTP/1.1\r\nHost: local\r\n\r\n"); err != nil {
 		t.Error("startup held serving", err)
 	} else {
@@ -92,6 +93,7 @@ func testStartupRealServingHandoff(t *testing.T) {
 			}
 		}
 	}
+	atOnce(t, asked, "the startup let the ordinary request be answered")
 	if trustedrouter.EnclaveOptedAdmission() {
 		t.Error("unfinished descriptor made admission available")
 	}

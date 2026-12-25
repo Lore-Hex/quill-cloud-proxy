@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -41,19 +42,21 @@ func TestRefundLeavesEvenWhenTheRequestWasCancelled(t *testing.T) {
 }
 
 func TestRefundStillHasADeadlineOfItsOwn(t *testing.T) {
+	synctest.Test(t, testRefundStillHasADeadlineOfItsOwn)
+}
+
+func testRefundStillHasADeadlineOfItsOwn(t *testing.T) {
 	// Dropping the request's cancellation must not mean waiting forever.
 	if refundDeadline <= 0 || refundDeadline > 30*time.Second {
 		t.Fatalf("refundDeadline = %v", refundDeadline)
 	}
-	release := make(chan struct{})
-	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { <-release }))
-	t.Cleanup(func() { close(release); server.Close() })
-	httpClient := server.Client()
-	httpClient.Timeout = 200 * time.Millisecond // stand in for the deadline: the point is that it returns
-	client := New(server.URL, "internal", httpClient)
+	client := New("https://trustedrouter.com", "internal", &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		<-r.Context().Done() // a control plane that hangs
+		return nil, r.Context().Err()
+	})})
 	started := time.Now()
 	err := client.Refund(context.Background(), &Authorization{AuthorizationID: "auth_1", WorkspaceID: "ws_1", APIKeyHash: "key_1"}, 502, "provider_error", 0.5, nil)
-	if err == nil || time.Since(started) > 5*time.Second {
-		t.Fatalf("err=%v after %v: a hung control plane must not hang the refund", err, time.Since(started))
+	if took := time.Since(started); err == nil || took != refundDeadline {
+		t.Fatalf("err=%v after %v, want the refund given up after %v", err, took, refundDeadline)
 	}
 }

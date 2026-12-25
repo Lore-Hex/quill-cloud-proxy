@@ -39,6 +39,10 @@ func TestAttestationResponseBudgetAnswersBeforeA20SecondClientTimeout(t *testing
 }
 
 func TestAttestationBudgetExpiryIsTheRetryable503(t *testing.T) {
+	onTestClock(testAttestationBudgetExpiryIsTheRetryable503)(t)
+}
+
+func testAttestationBudgetExpiryIsTheRetryable503(t *testing.T) {
 	old, oldBudget := getAttestation, attestationResponseBudget
 	defer func() { getAttestation, attestationResponseBudget = old, oldBudget }()
 	attestationResponseBudget = 20 * time.Millisecond
@@ -60,8 +64,8 @@ func TestAttestationBudgetExpiryIsTheRetryable503(t *testing.T) {
 	if !strings.HasPrefix(response.String(), "HTTP/1.1 503") {
 		t.Fatalf("response: %s", response.String())
 	}
-	if elapsed := time.Since(started); elapsed > 5*time.Second {
-		t.Fatalf("answered after %s; the budget did not bound the wait", elapsed)
+	if elapsed := time.Since(started); elapsed != attestationResponseBudget {
+		t.Fatalf("answered after %s, want the budget of %s", elapsed, attestationResponseBudget)
 	}
 }
 

@@ -3,6 +3,7 @@ package shadowcoord
 import (
 	"context"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unsafe"
 )
@@ -63,6 +64,10 @@ func TestReviewFinishReleasesUnstartedAdmission(t *testing.T) {
 	}
 }
 func TestReviewNoWaitOnRefreshNetwork(t *testing.T) {
+	synctest.Test(t, testReviewNoWaitOnRefreshNetwork)
+}
+
+func testReviewNoWaitOnRefreshNetwork(t *testing.T) {
 	c, _, req, _, f := setup(t)
 	c.ObserveAuthorized(f.Items[0])
 	entered, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
@@ -80,7 +85,7 @@ func TestReviewNoWaitOnRefreshNetwork(t *testing.T) {
 	elapsed := time.Since(start)
 	close(release)
 	<-done
-	if d.Eligible || elapsed > 100*time.Millisecond {
+	if d.Eligible || elapsed != 0 {
 		t.Fatal(d, elapsed)
 	}
 }

@@ -74,12 +74,14 @@ func testSettlementRetryFlushSendsHeldRetry(t *testing.T) {
 	if q.deferred.Load() != 1 || len(arrivals) != 0 {
 		t.Fatalf("deferred=%d sent=%d before shutdown, want one held and none sent", q.deferred.Load(), len(arrivals))
 	}
-	flush, stop := context.WithTimeout(context.Background(), time.Minute)
+	begun := time.Now()
+	flush, stop := context.WithTimeout(context.Background(), 3*time.Second) // as the shutdown has it
 	defer stop()
 	q.Flush(flush)
 	if flush.Err() != nil {
 		t.Fatal("flush did not finish before its deadline")
 	}
+	atOnce(t, begun, "the flush ended")
 	if len(arrivals) != 1 || q.deferred.Load() != 0 || len(q.jobs) != 0 {
 		t.Fatalf("sent=%d deferred=%d queued=%d after flush, want the held retry sent once", len(arrivals), q.deferred.Load(), len(q.jobs))
 	}

@@ -378,18 +378,20 @@ func TestVerifyCustodyListWithSidecarStopsAtItsTimeLimit(t *testing.T) {
 	custodyListSidecarLimit = 100 * time.Millisecond
 	t.Cleanup(func() { custodyListSidecarLimit = 30 * time.Second })
 
-	returned := make(chan error, 1)
-	go func() {
+	// The sidecar is asked over a real socket, so the time is a real one. A
+	// check with any other limit takes that long every time; a machine that
+	// stops for so long does not do it three times in a row.
+	for try := 1; ; try++ {
+		started := time.Now()
 		_, err := VerifyCustodyListWithSidecar(context.Background(), []byte("a"), []byte("b"))
-		returned <- err
-	}()
-	select {
-	case err := <-returned:
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("err = %v, want the time limit", err)
 		}
-	case <-time.After(2 * time.Minute):
-		t.Fatal("the check went on past its time limit")
+		if took := time.Since(started); took < 10*time.Second {
+			return
+		} else if try == 3 {
+			t.Fatalf("the check went on for %s, three times, with a limit of %s", took, custodyListSidecarLimit)
+		}
 	}
 }
 

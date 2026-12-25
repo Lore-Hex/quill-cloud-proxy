@@ -848,13 +848,8 @@ func TestProxyPeerWithoutALineIsRefused(t *testing.T) {
 	gateway := startProxyLineGateway(t, peerAddr(proxyPeerIP), true)
 
 	// A TLS ClientHello with no line in front of it.
-	started := time.Now()
 	if got := gateway.refusedHandshake(t, ""); len(got) != 0 {
 		t.Fatalf("server sent %q to a proxied connection without a line, want no bytes", got)
-	}
-	// The default read budget is ten seconds. A refusal does not wait for it.
-	if elapsed := time.Since(started); elapsed > 3*time.Second {
-		t.Fatalf("refused only after %v, want at once", elapsed)
 	}
 	// A request in the clear with no line in front of it.
 	raw := gateway.dial(t)

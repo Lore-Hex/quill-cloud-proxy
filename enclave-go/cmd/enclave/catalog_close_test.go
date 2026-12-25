@@ -6,11 +6,13 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -25,6 +27,7 @@ type catalogCloseObserver struct {
 	*tls.Conn
 	sentNotify bool
 	waiting    chan struct{}
+	ended      error // what ended the wait for the peer
 }
 
 func (c *catalogCloseObserver) CloseWrite() error {
@@ -34,11 +37,16 @@ func (c *catalogCloseObserver) CloseWrite() error {
 }
 
 func (c *catalogCloseObserver) Read(p []byte) (int, error) {
-	if c.sentNotify {
+	waits := c.sentNotify
+	if waits {
 		c.sentNotify = false
 		close(c.waiting)
 	}
-	return c.Conn.Read(p)
+	n, err := c.Conn.Read(p)
+	if waits {
+		c.ended = err
+	}
+	return n, err
 }
 
 func TestCatalogCloseDeliversBodyBeforeTransportTeardown(t *testing.T) {
@@ -108,6 +116,9 @@ func TestCatalogCloseDeliversBodyBeforeTransportTeardown(t *testing.T) {
 			case <-done:
 			case <-time.After(hang):
 				t.Fatal("gateway retained transport after peer disconnected")
+			}
+			if server.ended == nil || errors.Is(server.ended, os.ErrDeadlineExceeded) {
+				t.Fatalf("the wait for the peer ended with %v, want its disconnection and not the grace", server.ended)
 			}
 		})
 	}

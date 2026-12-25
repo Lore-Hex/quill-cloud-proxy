@@ -31,7 +31,9 @@ func runRetryBudgetTest(t *testing.T, budget time.Duration, provider streamingPr
 			true, nil, "retry-budget-test")
 		defer invocation.reader.Close()
 		body, err = io.ReadAll(invocation.reader)
+		answered := time.Now()
 		invocation.join()
+		atOnce(t, answered, "the provider was done after its answer")
 	})(t)
 	return body, err
 }

@@ -6,6 +6,7 @@ import (
 	"io"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/adapter"
@@ -18,7 +19,8 @@ func TestFusionCallJoinsProviderBeforeValidationAndReturn(t *testing.T) {
 		if reject {
 			name = "validation failure"
 		}
-		t.Run(name, func(t *testing.T) {
+		t.Run(name, onTestClock(func(t *testing.T) {
+			begun := time.Now()
 			gateway, recorder := newFusionBudgetGateway(t)
 			cleanupStarted := make(chan struct{})
 			releaseCleanup := make(chan struct{})
@@ -45,34 +47,27 @@ func TestFusionCallJoinsProviderBeforeValidationAndReturn(t *testing.T) {
 				return nil
 			}
 			req := &types.OpenAIChatRequest{Model: "model/test", Messages: []types.OpenAIChatMessage{{Role: "user", Content: "hello"}}}
-			ctx, cancel := context.WithTimeout(t.Context(), hang)
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 			defer cancel()
 			done := make(chan error, 1)
 			go func() {
 				_, err := runFusionCallValidated(ctx, provider, req, gateway, nil, "bearer", "fusion.panel", "id", "log", nil, false, validate, true)
 				done <- err
 			}()
-			select {
-			case <-cleanupStarted:
-			case <-time.After(hang):
-				close(releaseCleanup)
-				t.Fatal("collector did not cancel the provider after message_stop")
-			}
+			<-cleanupStarted
+			synctest.Wait()
 			var err error
 			returnedEarly := false
 			select {
 			case err = <-done:
 				returnedEarly = true
-			case <-time.After(20 * time.Millisecond):
+			default:
 			}
 			close(releaseCleanup)
 			if !returnedEarly {
-				select {
-				case err = <-done:
-				case <-time.After(hang):
-					t.Fatal("fusion call did not join the released provider")
-				}
+				err = <-done
 			}
+			atOnce(t, begun, "the call cancelled the provider after message_stop and returned with it")
 			if returnedEarly || validatedBeforeCleanup.Load() {
 				t.Error("fusion call validated/returned before provider cleanup finished")
 			}
@@ -88,6 +83,6 @@ func TestFusionCallJoinsProviderBeforeValidationAndReturn(t *testing.T) {
 			if len(recorder.settle) != wantSettled || len(recorder.refund) != wantRefunded {
 				t.Fatalf("settled=%d refunded=%d, want %d/%d", len(recorder.settle), len(recorder.refund), wantSettled, wantRefunded)
 			}
-		})
+		}))
 	}
 }

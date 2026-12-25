@@ -2,6 +2,7 @@ package main
 
 import (
 	"os"
+	"testing"
 	"time"
 )
 
@@ -9,10 +10,30 @@ import (
 // up to the machine: a CI runner may stop it for seconds.
 const hang = 2 * time.Minute
 
+// productionReadTimeout is the time a request's head has outside the tests.
+var productionReadTimeout = requestReadTimeout
+
 // The tests' control planes answer at once, unless the machine stops. A
-// connection that has to close closes long before it is idle for too long. The
-// tests of these two limits set their own.
+// connection that has to close closes long before it is idle, or waits for a
+// request, for too long: with limits this long, neither can be what closed it.
+// The tests of these limits set their own.
 func init() {
+	requestReadTimeout = time.Hour
 	_ = os.Setenv("QUILL_HEARTBEAT_BUDGET_MS", "120000")
 	_ = os.Setenv("QUILL_KEEPALIVE_IDLE_TIMEOUT", "1h")
+}
+
+func TestARequestsHeadHasTenSeconds(t *testing.T) {
+	if productionReadTimeout != 10*time.Second {
+		t.Fatalf("a request's head has %s, want 10s", productionReadTimeout)
+	}
+}
+
+// atOnce fails the test if time went by since then on the test's clock: what
+// it waited for came by itself, and not from a limit that ran out.
+func atOnce(t *testing.T, since time.Time, what string) {
+	t.Helper()
+	if took := time.Since(since); took != 0 {
+		t.Errorf("%s only after %s, want at once", what, took)
+	}
 }

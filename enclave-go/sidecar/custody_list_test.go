@@ -1421,11 +1421,15 @@ func TestCustodyListVerificationDoesNotWaitForARunningFetch(t *testing.T) {
 	<-ended
 }
 
-// awaitDone waits for a context to end.
+// awaitDone waits for a context to be cancelled.
 func awaitDone(t *testing.T, ctx context.Context, otherwise string) {
 	t.Helper()
 	select {
 	case <-ctx.Done():
+		// The fetch's own limit of two minutes ends it too, much later.
+		if !errors.Is(ctx.Err(), context.Canceled) {
+			t.Fatalf("%s: %v", otherwise, ctx.Err())
+		}
 	case <-time.After(2 * time.Minute):
 		t.Fatal(otherwise)
 	}

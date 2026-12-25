@@ -153,7 +153,8 @@ func TestFusionProgressTimeout(t *testing.T) {
 
 func TestFusionTimeoutCancellationAndClose(t *testing.T) {
 	for _, cancelParent := range []bool{false, true} {
-		t.Run(map[bool]string{false: "close", true: "parent cancellation"}[cancelParent], func(t *testing.T) {
+		t.Run(map[bool]string{false: "close", true: "parent cancellation"}[cancelParent], inBubble(func(t *testing.T) {
+			start := time.Now()
 			ctx, cancel := context.WithCancel(WithFusionTimeout(context.Background()))
 			defer cancel()
 			var upstream context.Context
@@ -175,10 +176,9 @@ func TestFusionTimeoutCancellationAndClose(t *testing.T) {
 			} else {
 				_ = resp.Body.Close()
 			}
-			select {
-			case <-upstream.Done():
-			case <-time.After(2 * time.Minute):
-				t.Fatal("upstream context not released")
+			<-upstream.Done()
+			if waited := time.Since(start); waited != 0 {
+				t.Fatalf("upstream context released only after %s", waited)
 			}
 			body := resp.Body.(*progressBody)
 			body.watch.mu.Lock()
@@ -187,7 +187,7 @@ func TestFusionTimeoutCancellationAndClose(t *testing.T) {
 			if !stopped {
 				t.Fatal("idle timer not stopped")
 			}
-		})
+		}))
 	}
 }
 

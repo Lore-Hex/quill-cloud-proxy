@@ -16,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/auth"
@@ -44,6 +45,10 @@ type stageCMarkerlessLeaseHeader struct {
 }
 
 func TestServeOneStageCUnmarkedReserveCancelsBeforeRedispatch(t *testing.T) {
+	onTestClock(testServeOneStageCUnmarkedReserveCancelsBeforeRedispatch)(t)
+}
+
+func testServeOneStageCUnmarkedReserveCancelsBeforeRedispatch(t *testing.T) {
 	provider := &stageCCancelClient{
 		started:             make(chan struct{}),
 		done:                make(chan struct{}),
@@ -103,11 +108,7 @@ func TestServeOneStageCUnmarkedReserveCancelsBeforeRedispatch(t *testing.T) {
 	gateway.StartSpendLeaseBootRegistration(t.Context(), signer, func() trustedrouter.BootRegistrationEvidence {
 		return trustedrouter.BootRegistrationEvidence{Attestation: "test-attestation", AttestationKind: "test"}
 	})
-	select {
-	case <-registerSeen:
-	case <-time.After(hang):
-		t.Fatal("spend-lease boot registration was not attempted")
-	}
+	<-registerSeen
 	stageCPrimeMarkerlessLease(t, gateway)
 
 	rawRequest := fmt.Sprintf(
@@ -130,28 +131,22 @@ func TestServeOneStageCUnmarkedReserveCancelsBeforeRedispatch(t *testing.T) {
 		}
 		return err
 	})
+	begun := time.Now()
 	go func() {
 		defer close(returned)
 		serveOne(context.Background(), conn, auth.New(nil), client, nil, nil, gateway, nil)
 	}()
-	select {
-	case <-replacementStarted:
-	case <-time.After(hang):
-		release()
-		<-returned
-		t.Fatal("rejected provider cleanup blocked replacement invocation")
-	}
+	<-replacementStarted
+	synctest.Wait()
 	select {
 	case <-returned:
 		t.Fatal("handler returned before rejected provider cleanup")
-	case <-time.After(20 * time.Millisecond):
+	default:
 	}
 	release()
-	select {
-	case <-returned:
-	case <-time.After(hang):
-		t.Fatal("handler did not return after rejected provider cleanup")
-	}
+	<-returned
+	<-provider.done
+	atOnce(t, begun, "the rejected provider was cancelled, the replacement begun and the handler done")
 
 	response, err := http.ReadResponse(bufio.NewReader(bytes.NewReader(conn.writes.Bytes())), nil)
 	if err != nil {
@@ -167,11 +162,6 @@ func TestServeOneStageCUnmarkedReserveCancelsBeforeRedispatch(t *testing.T) {
 	}
 	if bytes.Contains(responseBody, []byte("SPECULATIVE-MUST-NOT-RELAY")) {
 		t.Fatalf("speculative provider bytes reached the client: %s", responseBody)
-	}
-	select {
-	case <-provider.done:
-	case <-time.After(hang):
-		t.Fatal("unmarked reserve did not cancel the speculative provider context")
 	}
 	endpoints, speculativeWriteBytes := provider.snapshot()
 	if speculativeWriteBytes != 0 {

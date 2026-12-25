@@ -760,9 +760,9 @@ func TestServeUntilCanceledTreatsRolloutShutdownAsSuccess(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {
-		done <- serveUntilCanceled(ctx, listener, func(_ context.Context, conn net.Conn) {
+		done <- serveWithDrainClock(ctx, listener, func(_ context.Context, conn net.Conn) {
 			_ = conn.Close()
-		})
+		}, requestDrainTimeout, requestCancelTimeout, never, nil)
 	}()
 
 	cancel()
@@ -3814,6 +3814,11 @@ func TestFusionOverthinkingConfigRequiresSynthCode(t *testing.T) {
 }
 
 func TestFusionCodePanelGLMOverthinkingRunsSameModelRescue(t *testing.T) {
+	onTestClock(testFusionCodePanelGLMOverthinkingRunsSameModelRescue)(t)
+}
+
+func testFusionCodePanelGLMOverthinkingRunsSameModelRescue(t *testing.T) {
+	begun := time.Now()
 	trGateway, recorder := newFusionBudgetGateway(t)
 
 	streamer := &fusionEchoLLM{
@@ -3829,6 +3834,7 @@ func TestFusionCodePanelGLMOverthinkingRunsSameModelRescue(t *testing.T) {
 		AnalysisModels:      []string{"z-ai/glm-5.2"},
 		MaxCompletionTokens: 64,
 	}, trGateway, nil, "bearer", "req_overthink_panel", "log_overthink_panel")
+	atOnce(t, begun, "the thinking was cut short and the rescue asked")
 	if err != nil {
 		t.Fatalf("runFusionPanel: %v", err)
 	}
@@ -3870,6 +3876,11 @@ func TestFusionCodePanelGLMOverthinkingRunsSameModelRescue(t *testing.T) {
 }
 
 func TestFusionCodeFinalGLMOverthinkingRunsRescueBeforeModelFallback(t *testing.T) {
+	onTestClock(testFusionCodeFinalGLMOverthinkingRunsRescueBeforeModelFallback)(t)
+}
+
+func testFusionCodeFinalGLMOverthinkingRunsRescueBeforeModelFallback(t *testing.T) {
+	begun := time.Now()
 	trGateway, recorder := newFusionBudgetGateway(t)
 
 	streamer := &fusionEchoLLM{
@@ -3895,6 +3906,7 @@ func TestFusionCodeFinalGLMOverthinkingRunsRescueBeforeModelFallback(t *testing.
 		"log_overthink_final",
 		nil,
 	)
+	atOnce(t, begun, "the thinking was cut short and the rescue asked")
 	if err != nil {
 		t.Fatalf("runFusionFinal: %v", err)
 	}
@@ -5002,8 +5014,11 @@ func TestRunAdvisorWorkerFailureFallsBackToAdvisorFinal(t *testing.T) {
 }
 
 func TestRunAdvisorWorkerTimeoutFallsBackToNextWorker(t *testing.T) {
-	trGateway, recorder, cleanup := newFusionGatewayRecorder(t)
-	defer cleanup()
+	onTestClock(testRunAdvisorWorkerTimeoutFallsBackToNextWorker)(t)
+}
+
+func testRunAdvisorWorkerTimeoutFallsBackToNextWorker(t *testing.T) {
+	trGateway, recorder := newFusionBudgetGateway(t)
 	streamer := &advisorScriptedLLM{delayByModel: map[string]time.Duration{
 		"cerebras/gpt-oss-120b": 100 * time.Millisecond,
 	}}
@@ -5020,8 +5035,8 @@ func TestRunAdvisorWorkerTimeoutFallsBackToNextWorker(t *testing.T) {
 	if err != nil {
 		t.Fatalf("runAdvisor: %v", err)
 	}
-	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
-		t.Fatalf("runAdvisor elapsed = %s, want bounded worker timeout and fallback", elapsed)
+	if elapsed := time.Since(start); elapsed != 20*time.Millisecond {
+		t.Fatalf("runAdvisor took %s, want the first worker's 20ms and the fallback at once", elapsed)
 	}
 	if got := strings.TrimSpace(final.Result.Text); got != "answer from deepseek/deepseek-v4-flash" {
 		t.Fatalf("final text = %q", got)
