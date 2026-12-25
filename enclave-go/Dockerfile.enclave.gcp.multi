@@ -90,7 +90,8 @@ WORKDIR /src
 ENV GOTOOLCHAIN=local CGO_ENABLED=0
 COPY near-transport/go.mod near-transport/go.sum ./
 RUN go mod download && go mod verify
-COPY near-transport/*.go ./
+# The whole module: its tests, run below, read testdata/ too.
+COPY near-transport/ ./
 RUN go test -mod=readonly ./... && go build -mod=readonly -buildvcs=false -trimpath -ldflags="-s -w -buildid=" -o /out/near-transport .
 
 FROM mirror.gcr.io/library/golang:1.26.12-bookworm@sha256:3b99e9aac875be108f84977411858dff8155b1ee26f154a4c025139f7b3353ff AS builder
