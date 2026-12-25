@@ -622,7 +622,10 @@ class WorkflowTests(unittest.TestCase):
     def test_only_the_image_builds_may_run_before_the_tests_have_passed(self):
         jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
         proceeds = "${{ needs.train.outputs.proceed == 'true' }}"
-        # A run that yields must not hold the queue with a build of 20 minutes.
+        # A run that yields must not hold the queue with a build of 20 minutes,
+        # nor with the tests of a commit that a newer run tests and ships.
+        self.assertEqual(jobs["test"]["needs"], "train")
+        self.assertEqual(jobs["test"]["if"], proceeds)
         self.assertEqual(jobs["qualify-image"]["needs"], ["gate-on-ci", "train"])
         self.assertEqual(jobs["qualify-image"]["if"], proceeds)
         self.assertEqual(jobs["qualify-image"]["permissions"], {"contents": "read"})
@@ -643,6 +646,42 @@ class WorkflowTests(unittest.TestCase):
         for name in set(jobs) - early:
             with self.subTest(name):
                 self.assertIn("build-and-release", before(name))
+
+    def test_ci_runs_everything_that_the_deploy_tests(self):
+        # A run that yields skips its tests. Its commit has green CI, so if it
+        # is re-run later it must not fail tests that CI never ran. This is
+        # each command of the deploy, and the one of ci.yml that covers it.
+        in_ci = {
+            "tools/tests/test-stage-d-gates.sh": "tools/tests/test-stage-d-gates.sh",
+            "python3 tools/test_reconcile_enclave_dns.py PersistentDrainTests":
+                "python3 tools/test_reconcile_enclave_dns.py",
+            "tools/tests/test-enclave-rollout-drains.sh": "bash tools/tests/test-enclave-rollout-drains.sh",
+            "python3 -m unittest tools.test_check_gcp_balancer_proxy_header":
+                "python3 -m unittest tools.test_check_gcp_balancer_proxy_header",
+            "python3 tools/test_gcp_gateway_balancer.py": "python3 tools/test_gcp_gateway_balancer.py",
+            "python3 tools/test_reconcile_balancer.py": "python3 tools/test_reconcile_balancer.py",
+            "tools/tests/test-gcp-mig-autoscaler.sh": "bash tools/tests/test-gcp-mig-autoscaler.sh",
+            "python3 tools/test_sync_route53_balancer.py": "python3 tools/test_sync_route53_balancer.py",
+            "uv run --no-project --with 'PyYAML==6.0.3' python3 tools/test_balancer_off_is_today.py":
+                "python3 tools/test_balancer_off_is_today.py",
+            "uv run --no-project --python 3.12 --with 'PyYAML==6.0.3' python3 -m unittest tools.test_release_custody":
+                "python3 -m unittest tools.test_release_custody tools.test_release_possession",
+        }
+        ci = yaml.safe_load((WORKFLOW.parent / "ci.yml").read_text())["jobs"]
+        # An action could run tests too: these three only set up.
+        self.assertEqual([step["uses"].split("@")[0] for step in self.jobs["test"]["steps"] if "uses" in step],
+                         ["actions/checkout", "actions/setup-go", "Lore-Hex/quill-cloud-proxy/.github/actions/setup-uv"])
+        *others, gateway = [step for step in self.jobs["test"]["steps"] if "run" in step]
+        self.assertEqual({step["working-directory"] for step in others}, {"."})
+        self.assertEqual([line for step in others for line in step["run"].strip().splitlines()], list(in_ci))
+        commands = {line.strip() for job in ci.values() for step in job.get("steps", [])
+                    if step.get("working-directory", ".") == "."
+                    for line in str(step.get("run", "")).splitlines()}
+        self.assertEqual(set(in_ci.values()) - commands, set())
+        # The gateway's own tests: the same command, set up in the same way.
+        same = ci["enclave-go-as-deployed"]
+        self.assertEqual(same["defaults"], self.jobs["test"]["defaults"])
+        self.assertEqual(same["steps"], [*self.jobs["test"]["steps"][:2], gateway])
 
     def test_train_job_can_only_read(self):
         self.assertEqual(self.jobs["train"]["permissions"], {"actions": "read", "contents": "read"})
