@@ -704,13 +704,19 @@ func (s *Service) runSealed(ctx context.Context, j job, op *storageOperation, ge
 	work := make(chan int)
 	var wg sync.WaitGroup
 	// tooLate: a worker found too little time left to start an item. It sent
-	// nothing and took no more work; items already sent are let end.
-	var tooLate atomic.Bool
+	// nothing and took no more work; items already sent are let end. left: a
+	// worker left at least one item to another gateway, because a release is
+	// about to replace this one (service_draining.go).
+	var tooLate, left atomic.Bool
 	for range workerCount {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for index := range work {
+				if s.draining() {
+					left.Store(true)
+					return
+				}
 				state, err := s.executeAndCheckpointSealed(workerCtx, j, op, op.job.manifest.Owner, index, payload.Requests[index])
 				if errors.Is(err, errSealedTooLateToStart) {
 					tooLate.Store(true)
@@ -786,6 +792,11 @@ func (s *Service) runSealed(ctx context.Context, j job, op *storageOperation, ge
 	}
 	if processErr != nil {
 		return processErr
+	}
+	if left.Load() {
+		// The items in work have ended and are stored.
+		stopHeartbeat()
+		return lease.release(processCtx)
 	}
 	if len(pending) == 0 {
 		if err := lease.progress(processCtx, progress); err != nil {

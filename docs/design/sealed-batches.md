@@ -172,7 +172,8 @@ answers as an unknown route does.
    signer identity, the trust hosts and the bucket are compiled constants.
    There is no emergency override. The one thing custody reads from the
    platform is the drain attribute (see "Operations"), which can only make
-   an instance do less: it stops the instance from making new epochs.
+   an instance do less: it stops the instance from making new epochs, and
+   for two hours at most its batch workers from taking up most new work.
 2. **One function serializes a seed**, and only the hand-off calls it. A
    source test pins that.
 3. **Bounded, and apart from serving.** The manager runs in its own
@@ -1343,6 +1344,11 @@ Options, which combine:
     state**, by an attribute of the virtual machine that only the project's
     administrators can set and that the instance reads from the platform.
     A draining instance makes no epoch and does not start to advertise one.
+    Its batch workers finish what they have begun and leave the rest to other
+    instances, for two hours at most and with a few exceptions (see
+    [batch-api.md](batch-api.md), "When a release replaces a gateway"). The
+    instance's answer says nothing about the workers: it goes on saying that
+    the instance is draining when those two hours are over.
     Draining is never an input to who may receive a key; whoever can set
     it can delete the instance anyway. An instance's answer says, under
     its identity key, whether it is draining (the state it has applied,
@@ -2323,7 +2329,7 @@ reporting constraints apply.
 | What | What happens by itself |
 | --- | --- |
 | Items that were charged and whose answers can no longer be opened (a finished job, or the finished part of an active one) | Nothing. Not refunded automatically |
-| An item that was charged and not yet stored when the key went, or that a returning holder ran after the marker | Nothing. Today the job would run the first again without a second charge; that is no longer possible |
+| An item that was charged and not yet stored when the key went, or that a returning holder ran after the marker | Nothing. Today the job would ask for the first again without a second charge; that is no longer possible |
 | A Pool order's hold | Released by the cancel |
 | A Pool grant that was on offer | Lapses at the control plane, as after any cancel |
 | A Pool grant that was claimed, with work done under it | Ends with its lease. The gateway cannot send its settlement, so the provider's work stays unpaid until it is settled by hand |

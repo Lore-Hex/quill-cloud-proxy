@@ -55,6 +55,10 @@ var ErrNativeSettlementPending = errors.New("native batch settlement outcome is 
 
 var errNativeSubmitExhausted = errors.New("native batch submission retry budget exhausted")
 
+// errNativeSubmitDisabled: this gateway submits nothing to the provider that
+// the job was prepared for.
+var errNativeSubmitDisabled = errors.New("native batch submission is off for the provider")
+
 var errNativeAuthorizationCheckpoint = errors.New("native batch authorization checkpoint unavailable")
 
 // ErrNativeAuthorizationRetryable marks an authorization whose outcome may

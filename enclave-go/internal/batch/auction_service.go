@@ -855,7 +855,7 @@ func (s *Service) createAuction(ctx context.Context, bearer string, req CreateRe
 			return unknownOutcome("encode_registered")
 		}
 		registeredObj, err := s.putObject(ctx, activeObject.Name, updatedData, PutCondition{Generation: activeObject.Generation})
-		confirmedAJ := aj
+		confirmedAJ, readBack := aj, false
 		if err != nil {
 			// The write may have landed with its answer lost, and a job
 			// stored as registered is worked on. For a caller that has gone
@@ -863,7 +863,7 @@ func (s *Service) createAuction(ctx context.Context, bearer string, req CreateRe
 			// order is canceled.
 			var confirmed bool
 			if ctx.Err() == nil {
-				registeredObj, confirmedAJ, confirmed = s.confirmAuctionRegistered(ctx, id, aj, updatedData, activeObject.Generation)
+				registeredObj, confirmedAJ, readBack, confirmed = s.confirmAuctionRegistered(ctx, id, aj, updatedData, activeObject.Generation)
 			}
 			if !confirmed {
 				cancelRes, cancelErr := cancelOrder()
@@ -881,7 +881,10 @@ func (s *Service) createAuction(ctx context.Context, bearer string, req CreateRe
 		}
 		s.logf("batch.auction_created id=%q order_id=%q endpoint=%q grade=%q request_count=%d", id, orderID, req.Endpoint, aj.Grade, len(req.Requests))
 		publicBatch := aj.publicBatch()
-		if confirmedAJ.Instant && !confirmedAJ.terminal() {
+		// A record that was read back can have been worked on since it was
+		// written: its order may be handled as an ordinary one by now, and a
+		// gateway that is being replaced leaves it to the others.
+		if confirmedAJ.Instant && !confirmedAJ.terminal() && auctionJobDeadlineDue(confirmedAJ, s.now()) && !(readBack && s.draining()) {
 			s.startInstantAuctionDeadline(registeredObj, confirmedAJ)
 		}
 		return &publicBatch, nil
@@ -962,29 +965,30 @@ func repeatUnanswered[T any](ctx context.Context, s *Service, try func(context.C
 // confirmAuctionRegistered reports whether a batch is stored as registered
 // after the write that says so failed. The write is made again, apart from
 // the request's context; where it is refused, the stored job says whether an
-// earlier try landed.
-func (s *Service) confirmAuctionRegistered(ctx context.Context, id string, aj auctionJob, data []byte, generation int64) (StoredObject, auctionJob, bool) {
+// earlier try landed. The job is returned as it is stored, with readBack when
+// it was read: other gateways can have worked on it since it was written.
+func (s *Service) confirmAuctionRegistered(ctx context.Context, id string, aj auctionJob, data []byte, generation int64) (object StoredObject, job auctionJob, readBack, confirmed bool) {
 	ctx = context.WithoutCancel(ctx)
 	stored, err := s.repeatAuctionWrite(ctx, auctionActiveJobName(id), data, PutCondition{Generation: generation})
 	if err == nil {
-		return stored, aj, true
+		return stored, aj, false, true
 	}
 	if !errors.Is(err, ErrPrecondition) {
-		return StoredObject{}, auctionJob{}, false
+		return StoredObject{}, auctionJob{}, false, false
 	}
 	for n := range auctionWriteRepeats {
 		if n > 0 && s.auctionWait(ctx, auctionWriteRepeatPause) != nil {
-			return StoredObject{}, auctionJob{}, false
+			return StoredObject{}, auctionJob{}, false, false
 		}
 		stored, decoded, retry, ok := s.confirmAuctionRegisteredAttempt(ctx, id, aj)
 		if ok {
-			return stored, decoded, true
+			return stored, decoded, true, true
 		}
 		if !retry {
-			return StoredObject{}, auctionJob{}, false
+			return StoredObject{}, auctionJob{}, false, false
 		}
 	}
-	return StoredObject{}, auctionJob{}, false
+	return StoredObject{}, auctionJob{}, false, false
 }
 
 // confirmAuctionRegisteredAttempt runs one bounded read, decode, and bind

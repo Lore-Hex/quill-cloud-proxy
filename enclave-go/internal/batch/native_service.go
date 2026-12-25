@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -174,10 +175,17 @@ func (s *Service) tryNative(
 		return nativeNotHandled, err
 	}
 	if !found {
+		// A job that has results and no native state was begun on the managed
+		// path. It stays there, although what is left of it can be below the
+		// limit when another worker has taken it over.
 		if len(s.nativeSubmitProviders) == 0 || len(pending) > nativeMaxProviderItems ||
-			!nativeRetentionAllowed(job, requests) {
+			len(pending) < len(requests) || !nativeRetentionAllowed(job, requests) {
 			return nativeNotHandled, nil
 		}
+	}
+	if found && state.Stage == nativeStagePreparing && len(s.nativeSubmitProviders) == 0 {
+		// Another gateway began this, and this one could submit it nowhere.
+		return s.disableNative(ctx, job, pending, requests, state, generation, "native_submit_disabled")
 	}
 	if !found || state.Stage == nativeStagePreparing {
 		state, generation, err = s.prepareNative(ctx, job, apiKeyLookupHash, pending, requests)
@@ -255,6 +263,12 @@ func (s *Service) tryNative(
 			if errors.Is(err, errNativeSubmitExhausted) {
 				return s.disableNative(ctx, job, pending, requests, state, generation, "native_submit_retry_exhausted")
 			}
+			if errors.Is(err, errNativeSubmitDisabled) {
+				return s.disableNative(ctx, job, pending, requests, state, generation, "native_submit_disabled")
+			}
+			if errors.Is(err, errItemLeft) {
+				return nativePending, err
+			}
 			if nativeProviderErrorIsTerminal(err) {
 				return s.disableNative(ctx, job, pending, requests, state, generation, "native_submit_rejected")
 			}
@@ -306,6 +320,11 @@ func (s *Service) tryNative(
 		if err := s.finishNativeResults(
 			ctx, job, apiKeyLookupHash, pending, requests, state, provider, true,
 		); err != nil {
+			if errors.Is(err, errItemLeft) {
+				// The state still says that the results are to be read. The
+				// next pass skips every item that has its result by then.
+				return nativePending, err
+			}
 			if nativeProviderObjectGone(err) || errors.Is(err, ErrNativeInvalidResult) {
 				return s.disableNative(
 					ctx, job, pending, requests, state, generation, "native_results_invalid_or_unavailable",
@@ -524,6 +543,10 @@ func (s *Service) prepareNative(
 		}()
 	}
 	workers.Wait()
+	if errors.Is(firstError, errItemLeft) {
+		// The next pass goes on with the authorizations that there are.
+		return state, generation, firstError
+	}
 	if firstError != nil {
 		if errors.Is(firstError, errNativeAuthorizationCheckpoint) ||
 			errors.Is(firstError, ErrNativeAuthorizationRetryable) {
@@ -667,6 +690,13 @@ func (s *Service) ensureNativeSubmitted(
 	if state.Submission.ID == "" {
 		if state.SubmitAttempts >= nativeSubmitMaxAttempts {
 			return state, generation, errNativeSubmitExhausted
+		}
+		if s.draining() {
+			return state, generation, errItemLeft
+		}
+		// The gateway that prepared the job can have had other settings.
+		if _, allowed := s.nativeSubmitProviders[strings.ToLower(state.Provider)]; !allowed {
+			return state, generation, errNativeSubmitDisabled
 		}
 		// Persist intent before the provider create call. A crash after the
 		// provider accepts the request must recover by token rather than submit
@@ -963,6 +993,9 @@ func (s *Service) finishNativeResults(
 	seen := make(map[int]struct{}, job.RequestCounts.Total)
 	var seenMu sync.Mutex
 	var workers sync.WaitGroup
+	// left: at least one item that would have to run as an ordinary request
+	// was left (errItemLeft). The provider's other results are still taken in.
+	var left atomic.Bool
 	var firstError error
 	var errorOnce sync.Once
 	recordError := func(err error) {
@@ -994,6 +1027,10 @@ func (s *Service) finishNativeResults(
 					clear(providerResult.Body)
 					clear(providerResult.Error)
 					byteBudget.release(queued.budgetUnits)
+					if errors.Is(err, errItemLeft) {
+						left.Store(true)
+						continue
+					}
 					if err != nil {
 						recordError(err)
 						return
@@ -1057,6 +1094,9 @@ func (s *Service) finishNativeResults(
 	}
 	if readErr != nil {
 		return readErr
+	}
+	if left.Load() {
+		return errItemLeft
 	}
 	present, err := s.listItemResultPresence(ctx, job.ID, job.RequestCounts.Total)
 	if err != nil {
@@ -1932,6 +1972,9 @@ func (s *Service) loadOrAuthorizeNative(
 	if !errors.Is(err, ErrNotFound) {
 		return NativeAuthorization{}, fmt.Errorf("%w: %v", errNativeAuthorizationCheckpoint, err)
 	}
+	if s.draining() {
+		return NativeAuthorization{}, errItemLeft
+	}
 	authorization, err = s.nativeAuthorizer.Authorize(
 		ctx,
 		apiKeyLookupHash,
@@ -1954,9 +1997,10 @@ func (s *Service) loadOrAuthorizeNative(
 	}
 	if err != nil {
 		// Keep the deterministic authorization live. A retry uses the same
-		// idempotency key, receives the same hold, and checkpoints it once storage
-		// recovers. Refunding here would make that replay terminal and impossible
-		// to settle; the authorization TTL remains the bounded crash fallback.
+		// idempotency key, and checkpoints the hold once storage recovers, if it
+		// is given the hold again: it is another invocation. Refunding here would
+		// make that replay terminal and impossible to settle; the authorization
+		// TTL remains the bounded crash fallback.
 		return NativeAuthorization{}, fmt.Errorf("%w: %v", errNativeAuthorizationCheckpoint, err)
 	}
 	return authorization, nil

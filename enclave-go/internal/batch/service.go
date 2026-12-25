@@ -121,6 +121,7 @@ type Service struct {
 	now                   func() time.Time
 	logf                  func(string, ...any)
 	wake                  chan struct{}
+	drainingSince         atomic.Pointer[time.Time] // service_draining.go
 	scanPageToken         string
 	sealedFanOut          func(string) bool
 	sealedTestWorkspace   func(string) bool
@@ -256,6 +257,15 @@ func (l *jobLease) setBounds(next job, elapsedUntil time.Time) {
 	if l.holds {
 		l.storage.renewLease(next.LeaseUntil, elapsedUntil)
 	}
+}
+
+// paceWrites puts every later write of the record on the managed path
+// (writeManaged): it waits what is left of the gap since the last write, and a
+// throttling answer is retried. No heartbeat of the original path may run.
+func (l *jobLease) paceWrites() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.managed = true
 }
 
 func (s *Service) heartbeatInterval() time.Duration {
@@ -992,6 +1002,9 @@ func (s *Service) writeClaim(ctx context.Context, name string, j job, generation
 }
 
 func (s *Service) claim(ctx context.Context, name string) (claimed job, generation int64, ok bool, err error) {
+	if s.draining() {
+		return job{}, 0, false, nil
+	}
 	stored, err := s.store.Get(ctx, name)
 	if err != nil {
 		// Nothing says yet what the job is: the read of its record keeps
@@ -1267,11 +1280,18 @@ func (s *Service) process(ctx context.Context, job job, generation int64) error 
 	if err != nil {
 		return err
 	}
-	managed := !hasNativeState
+	managed, givenBack := !hasNativeState, false
 	if len(pending) > 0 || hasNativeState {
 		outcome, err := s.tryNative(
 			processCtx, job, payload.APIKeyLookupHash, pending, payload.Requests,
 		)
+		if errors.Is(err, errItemLeft) {
+			// The claim can have been a moment ago, and storage throttles
+			// writes of one object that follow each other so soon.
+			stopHeartbeat()
+			lease.paceWrites()
+			return lease.release(processCtx)
+		}
 		if err != nil {
 			if outcome == nativePending {
 				stopHeartbeat()
@@ -1300,17 +1320,12 @@ func (s *Service) process(ctx context.Context, job job, generation int64) error 
 				return err
 			}
 		} else if outcome == nativeManagedFallback {
-			managed = true
+			managed, givenBack = true, true
 			// Native reconciliation may have checkpointed some provider results
 			// before falling back. Refresh the pending set so managed execution
 			// never repeats a result that was already settled and made durable.
 			states, pending, err = s.loadItemStatesAndPending(processCtx, job)
 			if err != nil {
-				return err
-			}
-			if err := lease.update(processCtx, func(meta *jobMetadata) {
-				meta.RequestCounts = countsForStates(states)
-			}); err != nil {
 				return err
 			}
 		}
@@ -1322,11 +1337,19 @@ func (s *Service) process(ctx context.Context, job job, generation int64) error 
 	// of the gap.
 	if !lease.managed {
 		stopHeartbeat()
-		lease.mu.Lock()
-		lease.managed = true
-		lease.mu.Unlock()
+		lease.paceWrites()
 		stopHeartbeat = lease.maintain(processCtx, cancel)
 		defer stopHeartbeat()
+	}
+	if givenBack {
+		// The way back from a provider's batch takes calls to the control plane
+		// and to storage. This write asks whether the job is still this
+		// worker's before an item is run.
+		if err := lease.update(processCtx, func(meta *jobMetadata) {
+			meta.RequestCounts = countsForStates(states)
+		}); err != nil {
+			return err
+		}
 	}
 
 	type completedItem struct {
@@ -1342,12 +1365,18 @@ func (s *Service) process(ctx context.Context, job job, generation int64) error 
 	completed := make(chan completedItem, managedCompletionCapacity(len(pending), workerCount))
 	work := make(chan int)
 	var wg sync.WaitGroup
+	// left: at least one item was left in this pass (errItemLeft).
+	var left atomic.Bool
 	for range workerCount {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for index := range work {
 				state, err := s.executeAndCheckpoint(workerCtx, job, payload.APIKeyLookupHash, index, payload.Requests[index])
+				if errors.Is(err, errItemLeft) {
+					left.Store(true)
+					return
+				}
 				select {
 				case completed <- completedItem{index: index, state: state, err: err}:
 				case <-workerCtx.Done():
@@ -1412,6 +1441,11 @@ func (s *Service) process(ctx context.Context, job job, generation int64) error 
 	if processErr != nil {
 		return processErr
 	}
+	if left.Load() {
+		// The items in work have ended and are stored.
+		stopHeartbeat()
+		return lease.release(processCtx)
+	}
 	if len(pending) == 0 {
 		// A recovered job can already have every checkpoint.
 		if err := lease.progress(processCtx, progress); err != nil {
@@ -1434,6 +1468,9 @@ func (s *Service) process(ctx context.Context, job job, generation int64) error 
 	return err
 }
 
+// executeAndCheckpoint runs an item as an ordinary request and stores its
+// result. Every such request of a managed job begins here, also one that a
+// provider-native batch did not answer. errItemLeft: it was not begun.
 func (s *Service) executeAndCheckpoint(
 	ctx context.Context,
 	job job,
@@ -1441,6 +1478,9 @@ func (s *Service) executeAndCheckpoint(
 	index int,
 	request Request,
 ) (itemState, error) {
+	if s.draining() {
+		return itemState{}, errItemLeft
+	}
 	result := s.executeItem(ctx, job, apiKeyLookupHash, index, request)
 	err := s.storeItemCheckpoint(ctx, job.ID, index, result)
 	if errors.Is(err, ErrPrecondition) {

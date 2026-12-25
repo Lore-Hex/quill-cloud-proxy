@@ -9,6 +9,9 @@ import (
 	"net/http"
 	"net/url"
 	"time"
+
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/custody/manager"
 )
 
 const (
@@ -21,6 +24,21 @@ const (
 
 type sealingDrainHTTP interface {
 	Do(*http.Request) (*http.Response, error)
+}
+
+// applySealingDrain is what a reading of the drain attribute does here. While
+// a release has the attribute set, because it is about to replace this
+// gateway, the keyring makes no epoch. The batch workers (nil when there are
+// none) leave what they have not begun to other gateways (docs/design/batch-api.md,
+// "When a release replaces a gateway", has the exceptions), but for two hours at
+// most: that the instance's signed answer says it is draining is no word on them.
+func applySealingDrain(keys *manager.Manager, workers *batch.Service) func(bool) {
+	return func(draining bool) {
+		keys.SetDraining(draining)
+		if workers != nil {
+			workers.SetDraining(draining)
+		}
+	}
 }
 
 // runSealingDrain follows only the compiled drain attribute. No response data
