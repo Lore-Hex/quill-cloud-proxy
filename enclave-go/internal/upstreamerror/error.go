@@ -16,13 +16,20 @@ import (
 )
 
 type Error struct {
-	Status int
-	Body   string
+	Status  int
+	Body    string
+	OmitRaw bool
 }
 
 // Error omits provider payloads from logs; response rendering uses UpstreamResponse.
 func (e *Error) Error() string                   { return fmt.Sprintf("llm/upstream: http %d: provider error", e.Status) }
 func (e *Error) UpstreamResponse() (int, string) { return e.Status, e.Body }
+func (e *Error) OmitUpstreamRaw() bool           { return e.OmitRaw }
+
+func omitsUpstreamRaw(err error) bool {
+	var omitter interface{ OmitUpstreamRaw() bool }
+	return err != nil && errors.As(err, &omitter) && omitter.OmitUpstreamRaw()
+}
 
 // Open signals acceptance before reading tokens. Writers without this hook keep
 // the buffered/non-streaming behavior, including pre-output fallback. The return
@@ -313,6 +320,9 @@ func Parse(err error) Detail {
 	}
 	if !d.Parsed && d.Message == "provider error" && d.Raw != "" {
 		d.Message = d.Raw
+	}
+	if omitsUpstreamRaw(err) {
+		d.Raw = ""
 	}
 	return d
 }

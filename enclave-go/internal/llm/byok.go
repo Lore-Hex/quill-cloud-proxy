@@ -453,6 +453,9 @@ func invokeOpenAICompatibleStreamingWithClientOptions(
 		if normalizeDirectProvider(provider) == "privatemode" {
 			return privatemodeResponseError(resp)
 		}
+		if normalizeDirectProvider(provider) == "subquadratic" {
+			return subquadraticResponseError(resp)
+		}
 		errBody, readErr := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		if readErr != nil {
 			return fmt.Errorf("llm/%s: read error body: %w", provider, readErr)

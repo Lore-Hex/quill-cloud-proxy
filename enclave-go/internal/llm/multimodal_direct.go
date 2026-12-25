@@ -63,12 +63,15 @@ func newImageFetchRequest(ctx context.Context, rawURL string) (*http.Request, er
 }
 
 func safeImageHTTPClient() *http.Client {
-	transport := &http.Transport{
+	var base http.RoundTripper = &http.Transport{
 		DialContext: safeImageDialContext,
+	}
+	if imageFetchTransportForTest != nil {
+		base = imageFetchTransportForTest
 	}
 	return &http.Client{
 		Timeout:   imageFetchTimeout,
-		Transport: sendcheck.Transport{Base: transport},
+		Transport: sendcheck.Transport{Base: base},
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= maxImageRedirect {
 				return errors.New("llm/image: too many redirects")

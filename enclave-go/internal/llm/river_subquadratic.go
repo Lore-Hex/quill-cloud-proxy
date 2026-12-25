@@ -1,11 +1,16 @@
 package llm
 
 import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"strings"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/adapter"
 	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/upstreamerror"
 )
 
 func riverChatID(id string) bool {
@@ -27,6 +32,114 @@ func riverChatID(id string) bool {
 
 func subquadraticChatID(id string) bool {
 	return id == "subq-savant-1.4" || id == "subq-savant-1.5"
+}
+
+func isRiverChatEndpoint(option InvokeOptions) bool {
+	return strings.HasSuffix(strings.ToLower(option.EndpointID), "@river/prepaid")
+}
+
+func isSubquadraticChatRoute(req *qtypes.OpenAIChatRequest, option InvokeOptions) bool {
+	if strings.HasSuffix(strings.ToLower(option.EndpointID), "@subquadratic/prepaid") {
+		return true
+	}
+	for _, id := range []string{option.Model, option.UpstreamModel} {
+		if strings.HasPrefix(strings.ToLower(id), "subquadratic/") || subquadraticChatID(id) {
+			return true
+		}
+	}
+	return req != nil && (strings.HasPrefix(strings.ToLower(req.Model), "subquadratic/") || subquadraticChatID(req.Model))
+}
+
+type subquadraticHTTPError struct {
+	*upstreamHTTPError
+}
+
+func (e *subquadraticHTTPError) Unwrap() error         { return e.upstreamHTTPError }
+func (e *subquadraticHTTPError) OmitUpstreamRaw() bool { return true }
+
+func hasSubquadraticEncryptedReasoning(s string) bool {
+	return strings.Contains(strings.ToLower(s), "rt1.")
+}
+
+func subquadraticSafeScalar(v any) any {
+	switch val := v.(type) {
+	case string:
+		if hasSubquadraticEncryptedReasoning(val) {
+			return nil
+		}
+		return val
+	case json.Number:
+		return val
+	default:
+		return nil
+	}
+}
+
+// subquadraticSanitizedError keeps only the useful parsed error fields
+// (status, type, message, code, param) when they carry no encrypted reasoning
+// token ("rt1."), and always drops raw upstream payloads for Savant.
+func subquadraticSanitizedError(status int, rawBody, requestID, fallbackMessage string) error {
+	if status < 100 || status >= 600 {
+		status = http.StatusBadGateway
+	}
+	if hasSubquadraticEncryptedReasoning(requestID) {
+		requestID = ""
+	}
+	errObj := map[string]any{
+		"message": fallbackMessage,
+		"type":    "provider_error",
+	}
+	if strings.TrimSpace(rawBody) != "" {
+		d := upstreamerror.Parse(&upstreamerror.Error{Status: status, Body: rawBody})
+		if d.Type != "" && !hasSubquadraticEncryptedReasoning(d.Type) {
+			errObj["type"] = d.Type
+		}
+		if d.Parsed && strings.TrimSpace(d.Message) != "" && !hasSubquadraticEncryptedReasoning(d.Message) {
+			errObj["message"] = d.Message
+		}
+		if code := subquadraticSafeScalar(d.Code); code != nil {
+			errObj["code"] = code
+		}
+		if param := subquadraticSafeScalar(d.Param); param != nil {
+			errObj["param"] = param
+		}
+	}
+	encoded, err := json.Marshal(map[string]any{"error": errObj})
+	if err != nil {
+		encoded = []byte(`{"error":{"message":"` + fallbackMessage + `","type":"provider_error"}}`)
+	}
+	return &subquadraticHTTPError{
+		upstreamHTTPError: &upstreamHTTPError{
+			status:    status,
+			body:      string(encoded),
+			requestID: requestID,
+		},
+	}
+}
+
+func subquadraticResponseError(resp *http.Response) error {
+	const limit = 4096
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if readErr != nil {
+		clear(body)
+		return fmt.Errorf("llm/subquadratic: read error body: %w", readErr)
+	}
+	raw := ""
+	if len(body) <= limit {
+		raw = string(body)
+	}
+	clear(body)
+	return subquadraticSanitizedError(resp.StatusCode, raw, providerRequestID(resp.Header), "Subquadratic request failed")
+}
+
+func subquadraticSanitizedStreamError(err error) error {
+	status := http.StatusBadGateway
+	raw := ""
+	var resp interface{ UpstreamResponse() (int, string) }
+	if errors.As(err, &resp) {
+		status, raw = resp.UpstreamResponse()
+	}
+	return subquadraticSanitizedError(status, raw, "", "Subquadratic stream failed")
 }
 
 func riverModelRejectsReasoningOff(upstreamID string) bool {
@@ -220,6 +333,9 @@ func validateSubquadraticMessages(req *qtypes.OpenAIChatRequest, body *qtypes.An
 		}
 	}
 	if body != nil {
+		if err := validateSubquadraticSystem(body.SystemRaw); err != nil {
+			return err
+		}
 		for _, msg := range body.Messages {
 			if err := validateSubquadraticContent(msg.Content); err != nil {
 				return err
@@ -232,6 +348,46 @@ func validateSubquadraticMessages(req *qtypes.OpenAIChatRequest, body *qtypes.An
 		}
 	}
 	return nil
+}
+
+func validateSubquadraticSystem(raw any) error {
+	refuse := func() error {
+		return &upstreamHTTPError{status: http.StatusBadRequest, body: "Subquadratic Savant supports text and function tools only; image, file, and audio inputs are not enabled"}
+	}
+	switch value := raw.(type) {
+	case nil, string:
+		return nil
+	case []qtypes.ChatContentPart:
+		for _, part := range value {
+			if part.Type != "text" {
+				return refuse()
+			}
+		}
+		return nil
+	case []map[string]any:
+		for _, block := range value {
+			if stringValue(block["type"]) != "text" {
+				return refuse()
+			}
+			if _, ok := block["text"].(string); !ok {
+				return refuse()
+			}
+		}
+		return nil
+	case []any:
+		for _, item := range value {
+			block, ok := item.(map[string]any)
+			if !ok || stringValue(block["type"]) != "text" {
+				return refuse()
+			}
+			if _, ok := block["text"].(string); !ok {
+				return refuse()
+			}
+		}
+		return nil
+	default:
+		return refuse()
+	}
 }
 
 func validateSubquadraticContent(content any) error {

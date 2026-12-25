@@ -201,6 +201,9 @@ func TestRiverManagedChatDispatchToolsAndImages(t *testing.T) {
 		"wrong endpoint":     func(_ *qtypes.OpenAIChatRequest, o *InvokeOptions) { o.EndpointID = model + "@other/prepaid" },
 		"empty endpoint":     func(_ *qtypes.OpenAIChatRequest, o *InvokeOptions) { o.EndpointID = "" },
 		"wrong provider":     func(_ *qtypes.OpenAIChatRequest, o *InvokeOptions) { o.Provider = "subquadratic" },
+		"req.Model mismatches option.Model": func(r *qtypes.OpenAIChatRequest, _ *InvokeOptions) {
+			r.Model = "wrong/model"
+		},
 		"server web tool": func(r *qtypes.OpenAIChatRequest, _ *InvokeOptions) {
 			r.Tools = []any{map[string]any{"type": "web_search"}}
 		},
@@ -387,5 +390,105 @@ func TestRiverReasoningControls(t *testing.T) {
 	}
 	if wire["reasoning_effort"] != "low" || wire["thinking"] != nil || wire["reasoning"] != nil {
 		t.Fatalf("native Messages River wire = %#v", wire)
+	}
+}
+
+func TestRiverStreamMeteringAndModelIdentity(t *testing.T) {
+	const model = "z-ai/glm-5.3"
+	const native = "GLM-5.3"
+	const first = `data: {"id":"chatcmpl-r-glm","object":"chat.completion.chunk","model":"` + native + `","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"step 1","content":"Half"},"finish_reason":null}]}` + "\n\n"
+	const finish = `data: {"id":"chatcmpl-r-glm","object":"chat.completion.chunk","model":"` + native + `","choices":[{"index":0,"delta":{"content":" done"},"finish_reason":"stop"}]}` + "\n\n"
+	const usage = `data: {"id":"chatcmpl-r-glm","object":"chat.completion.chunk","model":"` + native + `","choices":[],"usage":{"prompt_tokens":26,"completion_tokens":50,"total_tokens":76,"prompt_tokens_details":{"cached_tokens":10},"completion_tokens_details":{"reasoning_tokens":47}}}` + "\n\n"
+	const done = "data: [DONE]\n\n"
+
+	clients := newBootstrapDirectClients(map[string]string{"river": "fixture-river"})
+	client := clients["river"]
+	if !approvedProviderHost("api.river.ai") {
+		if client != nil {
+			t.Fatal("River client compiled outside GCP egress policy")
+		}
+		return
+	}
+	if client == nil {
+		t.Fatal("missing compiled River client on GCP")
+	}
+	m := &multiClient{direct: clients}
+	var stream string
+	var calls int
+	client.httpc = &http.Client{Transport: byokRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		calls++
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"text/event-stream"}},
+			Body:       io.NopCloser(strings.NewReader(stream)),
+		}, nil
+	})}
+	opt := InvokeOptions{
+		Provider:      "river",
+		UsageType:     "Credits",
+		Model:         model,
+		UpstreamModel: native,
+		EndpointID:    model + "@river/prepaid",
+	}
+	body := &qtypes.AnthropicMessagesRequest{
+		MaxTokens:         128,
+		MaxTokensExplicit: true,
+		Messages:          []qtypes.AnthropicMessage{{Role: "user", Content: "ping"}},
+	}
+
+	for _, tc := range []struct {
+		name      string
+		data      string
+		wantOK    bool
+		noContent bool
+	}{
+		{name: "valid_metered_cached", data: first + finish + usage + done, wantOK: true},
+		{name: "truncated_mid_answer_no_finish_no_done", data: first},
+		{name: "truncated_before_done", data: first + finish + usage},
+		{name: "missing_finish_reason", data: first + usage + done},
+		{name: "missing_usage", data: first + finish + done},
+		{name: "zero_prompt_tokens", data: first + finish + strings.Replace(usage, `"prompt_tokens":26,"completion_tokens":50,"total_tokens":76`, `"prompt_tokens":0,"completion_tokens":50,"total_tokens":50`, 1) + done},
+		{name: "negative_prompt_tokens", data: first + finish + strings.Replace(usage, `"prompt_tokens":26,"completion_tokens":50,"total_tokens":76`, `"prompt_tokens":-1,"completion_tokens":50,"total_tokens":49`, 1) + done},
+		{name: "zero_completion_tokens", data: first + finish + strings.Replace(usage, `"prompt_tokens":26,"completion_tokens":50,"total_tokens":76`, `"prompt_tokens":26,"completion_tokens":0,"total_tokens":26`, 1) + done},
+		{name: "negative_completion_tokens", data: first + finish + strings.Replace(usage, `"prompt_tokens":26,"completion_tokens":50,"total_tokens":76`, `"prompt_tokens":26,"completion_tokens":-2,"total_tokens":24`, 1) + done},
+		{name: "total_not_sum", data: first + finish + strings.Replace(usage, `"total_tokens":76`, `"total_tokens":77`, 1) + done},
+		{name: "cached_above_prompt", data: first + finish + strings.Replace(usage, `"cached_tokens":10`, `"cached_tokens":27`, 1) + done},
+		{name: "cached_above_prompt_and_bad_total", data: first + finish + `data: {"id":"chatcmpl-r-glm","object":"chat.completion.chunk","model":"` + native + `","choices":[],"usage":{"prompt_tokens":100,"completion_tokens":10,"total_tokens":999,"prompt_tokens_details":{"cached_tokens":500}}}` + "\n\n" + done},
+		{name: "wrong_model_on_content", data: strings.Replace(first, native, "zai-org/GLM-5.3-Flash", 1) + finish + usage + done, noContent: true},
+		{name: "wrong_model_on_usage", data: first + finish + strings.Replace(usage, native, "zai-org/GLM-5.3-Flash", 1) + done},
+		{name: "missing_model_on_first_chunk", data: strings.Replace(first, `"model":"`+native+`",`, "", 1) + finish + usage + done, noContent: true},
+		{name: "missing_model_on_usage_chunk", data: first + finish + strings.Replace(usage, `"model":"`+native+`",`, "", 1) + done},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, callerStream := range []bool{true, false} {
+				calls, stream = 0, tc.data
+				var out bytes.Buffer
+				err := m.InvokeStreaming(t.Context(), &qtypes.OpenAIChatRequest{Model: model, Stream: callerStream}, body, &out, opt)
+				if calls != 1 || (err == nil) != tc.wantOK || strings.Contains(out.String(), "message_stop") != tc.wantOK {
+					t.Fatalf("stream=%v: calls=%d err=%v out=%s", callerStream, calls, err, out.String())
+				}
+				if tc.wantOK {
+					for _, want := range []string{"step 1", "Half", " done", `"input_tokens":26`, `"output_tokens":50`, `"cache_read_input_tokens":10`, `"reasoning_tokens":47`} {
+						if !strings.Contains(out.String(), want) {
+							t.Fatalf("stream=%v: missing %s in %s", callerStream, want, out.String())
+						}
+					}
+					continue
+				}
+				if status, ok := HTTPStatusFromError(err); !ok || status != http.StatusBadGateway {
+					t.Fatalf("stream=%v: err=%v (status=%d ok=%v), want 502", callerStream, err, status, ok)
+				}
+				if tc.noContent && strings.Contains(out.String(), "Half") {
+					t.Fatalf("stream=%v: forwarded content without valid model identity: %s", callerStream, out.String())
+				}
+			}
+		})
+	}
+
+	// Direct translator rejects missing or unlisted River native model IDs.
+	for _, badNative := range []string{"", "Qwen/Qwen3.5-9B"} {
+		if err := translateChatStreamForModel(strings.NewReader(first+finish+usage+done), io.Discard, "river", standardChatStream, badNative); err == nil {
+			t.Fatalf("translateChatStreamForModel accepted bad River native id %q", badNative)
+		}
 	}
 }
