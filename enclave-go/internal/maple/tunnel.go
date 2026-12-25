@@ -97,7 +97,9 @@ func splice(conn net.Conn, in io.Reader, upstream net.Conn, out io.Writer) {
 		close(done)
 	}()
 	_, _ = io.Copy(aliveWriter{conn, alive}, onlyReader{upstream})
+	// Both: the other copy may be waiting for either.
 	_ = conn.Close()
+	_ = upstream.Close()
 	<-done
 }
 

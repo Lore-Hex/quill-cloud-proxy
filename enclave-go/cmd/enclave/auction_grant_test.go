@@ -18,6 +18,7 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/auth"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/llm"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/maple"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/shadowcoord"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
@@ -174,9 +175,12 @@ func isolateProviderCircuits(t *testing.T) *providerCircuitRegistry {
 		routes:    map[string]providerRouteMemory{},
 		routeTTL:  30 * time.Second,
 	}
-	original, sessions, requests := providerCircuits, mapleSessions, mapleRequests
+	original, sessions, requests, opensOwn := providerCircuits, mapleSessions, mapleRequests, mapleOpensOwnSession
 	providerCircuits, mapleSessions, mapleRequests = reg, maple.NewPace(), maple.NewSharedPace()
-	t.Cleanup(func() { providerCircuits, mapleSessions, mapleRequests = original, sessions, requests })
+	mapleOpensOwnSession = sendcheck.Present // as if there were a shared helper
+	t.Cleanup(func() {
+		providerCircuits, mapleSessions, mapleRequests, mapleOpensOwnSession = original, sessions, requests, opensOwn
+	})
 	return reg
 }
 

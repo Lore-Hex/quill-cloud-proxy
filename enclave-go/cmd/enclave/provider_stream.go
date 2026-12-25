@@ -109,8 +109,10 @@ func providerInvocationFromContext(ctx context.Context) *providerInvocation {
 // mapleRequests those that share this gateway's session.
 var mapleSessions, mapleRequests = maple.NewPace(), maple.NewSharedPace()
 
+var mapleOpensOwnSession = maple.OpensOwnSession
+
 func maplePace(ctx context.Context) *maple.Pace {
-	if maple.OpensOwnSession(ctx) {
+	if mapleOpensOwnSession(ctx) {
 		return mapleSessions
 	}
 	return mapleRequests

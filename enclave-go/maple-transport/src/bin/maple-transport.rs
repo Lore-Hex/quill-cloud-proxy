@@ -23,11 +23,9 @@ use std::future::Future;
 use std::io::{Read, Write};
 use std::os::fd::AsFd;
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{unix::OwnedWriteHalf, UnixListener, UnixStream};
-use tokio::sync::Mutex;
 use tokio::time::{timeout, Duration};
 #[cfg(test)]
 use trustedrouter_maple_pilot::MODEL;
@@ -203,12 +201,9 @@ fn decode(bytes: &[u8]) -> Result<Input> {
 struct Maple {
     client: OpenSecretClient,
     /// How often a request may be sent. A second time only when Maple's marked
-    /// answer says that it did not take the first: it knows the session no more.
+    /// answer says that it did not take the first: it does not know the session,
+    /// or cannot read the request with it.
     sends: usize,
-    /// Held to open a session. The reason why the last try failed, if it did.
-    opening: Mutex<Option<&'static str>>,
-    /// How many tries to open a session have ended.
-    tries: AtomicU64,
 }
 
 impl Maple {
@@ -216,37 +211,10 @@ impl Maple {
         let policy = serving_policy().map_err(|_| "invalid_policy")?;
         let client = OpenSecretClient::new_with_pcr0_trust_policy(BACKEND, policy)
             .map_err(|_| "client_initialization_failed")?;
-        Ok(Self {
-            client,
-            sends,
-            opening: Mutex::new(None),
-            tries: AtomicU64::new(0),
-        })
-    }
-
-    fn has_session(&self) -> bool {
-        self.client.get_session_id().is_ok_and(|id| id.is_some())
-    }
-
-    /// Opens a session if there is none. Requests that wait for the same try
-    /// share its failure: Maple's front limits how many an address may open.
-    async fn ready(&self) -> Result<()> {
-        once_for_all(
-            &self.opening,
-            &self.tries,
-            || self.has_session(),
-            || async {
-                self.client
-                    .perform_attestation_handshake()
-                    .await
-                    .map_err(|error| send_failure(&error))
-            },
-        )
-        .await
+        Ok(Self { client, sends })
     }
 
     async fn send(&self, input: Input) -> Result<maple_sdk::client::InferenceResponse> {
-        self.ready().await?;
         let request = Request::builder()
             .method("POST")
             .uri("/v1/chat/completions")
@@ -303,33 +271,6 @@ impl Maple {
         relay.finish(&mut frames)?;
         to.send(&frames).await
     }
-}
-
-/// Runs OPEN unless READY, one caller at a time. Those that waited while another
-/// caller's OPEN failed get that failure and do not run it again.
-async fn once_for_all<F: Future<Output = Result<()>>>(
-    opening: &Mutex<Option<&'static str>>,
-    tries: &AtomicU64,
-    ready: impl Fn() -> bool,
-    open: impl FnOnce() -> F,
-) -> Result<()> {
-    if ready() {
-        return Ok(());
-    }
-    let before = tries.load(Ordering::SeqCst);
-    let mut failure = opening.lock().await;
-    if ready() {
-        return Ok(());
-    }
-    if tries.load(Ordering::SeqCst) != before {
-        if let Some(reason) = *failure {
-            return Err(reason);
-        }
-    }
-    let opened = open().await;
-    *failure = opened.err();
-    tries.fetch_add(1, Ordering::SeqCst);
-    opened
 }
 
 /// Answers requests. A test has one that does not ask Maple.
@@ -680,28 +621,6 @@ mod tests {
             Ok(()),
             "wrote a reason"
         );
-    }
-
-    #[tokio::test]
-    async fn requests_that_wait_for_a_session_share_one_try() {
-        use std::sync::atomic::{AtomicBool, AtomicUsize};
-        for succeeds in [true, false] {
-            let (opening, tries) = (Mutex::new(None), AtomicU64::new(0));
-            let (ready, opened) = (AtomicBool::new(false), AtomicUsize::new(0));
-            let open = || async {
-                opened.fetch_add(1, Ordering::SeqCst);
-                tokio::task::yield_now().await;
-                ready.store(succeeds, Ordering::SeqCst);
-                succeeds.then_some(()).ok_or("encrypted_request_failed")
-            };
-            let ask = || once_for_all(&opening, &tries, || ready.load(Ordering::SeqCst), open);
-            let all = futures::future::join_all((0..40).map(|_| ask())).await;
-            assert_eq!(opened.load(Ordering::SeqCst), 1);
-            assert!(all.iter().all(|one| one.is_ok() == succeeds));
-            // One that comes after a failure tries again.
-            assert_eq!(ask().await.is_ok(), succeeds);
-            assert_eq!(opened.load(Ordering::SeqCst), if succeeds { 1 } else { 2 });
-        }
     }
 
     /// Answers with what the request says, and notes those that are cut off.

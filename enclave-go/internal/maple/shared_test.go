@@ -10,6 +10,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -253,7 +254,7 @@ func TestWithoutASharedHelperEachRequestHasItsOwn(t *testing.T) {
 		ask()
 		time.Sleep(sharedRetryAfter - time.Second)
 		ask()
-		if started, _ := h.counts(); started != 1 || own != 2 {
+		if started, _ := h.counts(); started != 1 || own != 2 || a.available(t.Context()) {
 			t.Fatalf("tried %d times, %d requests had their own", started, own)
 		}
 		h.broken = false
@@ -281,43 +282,96 @@ func TestSharedHelperThatDoesNotKnowUsIsNotUsed(t *testing.T) {
 			}, nil
 		}}
 		began := time.Now()
-		if a.take() != nil || !stopped || time.Since(began) != sharedCheckTime {
+		// A request that ends does not wait for the start.
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		if helper, err := a.take(ctx); helper != nil || !errors.Is(err, context.DeadlineExceeded) || time.Since(began) != time.Second {
+			t.Fatalf("take = %v, %v after %s, want the end of the request", helper, err, time.Since(began))
+		}
+		if a.available(t.Context()) || !stopped || time.Since(began) != sharedCheckTime {
 			t.Fatalf("a mute helper was taken, or not stopped (%v), after %s", stopped, time.Since(began))
 		}
 	})
 }
 
-// TestStuckSharedHelperIsRetired: when Maple answers nobody, or its front is
-// refused, the next request gets a new helper. The old one ends with its last
-// request.
+// TestSharedHelperThatTakesNoRequestIsReplaced: it answered once, and then reads
+// nothing any more.
+func TestSharedHelperThatTakesNoRequestIsReplaced(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h, wedged := &helpers{answer: says(sharedStream + "\x04")}, atomic.Bool{}
+		a := &sharedAdapter{launch: func() (*sharedHelper, error) {
+			helper, err := h.launch()
+			dial := helper.dial
+			helper.dial = func(ctx context.Context) (net.Conn, error) {
+				if wedged.Load() {
+					ours, _ := net.Pipe()
+					return ours, nil
+				}
+				return dial(ctx)
+			}
+			return helper, err
+		}}
+		if _, _, err := ask(t, a, "scope"); err != nil {
+			t.Fatal(err)
+		}
+		wedged.Store(true)
+		began := time.Now()
+		if _, _, err := ask(t, a, "scope"); !errors.Is(err, ErrAdapterUnavailable) || time.Since(began) != sharedInputTime {
+			t.Fatalf("err = %v after %s", err, time.Since(began))
+		}
+		wedged.Store(false)
+		if _, _, err := ask(t, a, "scope"); err != nil {
+			t.Fatal(err)
+		}
+		if started, stopped := h.counts(); started != 2 || stopped != 1 {
+			t.Fatalf("%d helpers started, %d stopped, want 2 and 1", started, stopped)
+		}
+		h.end()
+	})
+}
+
+// TestStuckSharedHelperIsRetired: when Maple answers nobody, the next request
+// gets a new helper. The old one ends with its last request.
 func TestStuckSharedHelperIsRetired(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		answered time.Duration // after the request began; negative is before
 		err      error
+		gone     bool // the request ended by itself
 		retired  bool
 	}{
-		{"no answer to anyone", -time.Second, ErrResponseStartTimeout, true},
-		{"an answer to another one", time.Second, ErrResponseStartTimeout, false},
-		{"front refused", time.Second, ErrAttestationRejected, true},
-		{"another failure", -time.Second, ErrRequestFailed, false},
-		{"an answer", -time.Second, nil, false},
+		{"no answer to anyone", -time.Second, ErrResponseStartTimeout, false, true},
+		{"an answer to another one", time.Second, ErrResponseStartTimeout, false, false},
+		{"not taken", time.Second, ErrAdapterUnavailable, false, true},
+		{"not taken because it ended", time.Second, ErrAdapterUnavailable, true, false},
+		// The front would refuse a new helper too, which would not know that this
+		// one was refused just before.
+		{"front refused", -time.Second, ErrAttestationRejected, false, false},
+		{"another failure", -time.Second, ErrRequestFailed, false, false},
+		{"an answer", -time.Second, nil, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := &helpers{answer: says(sharedStream + "\x04")}
 			a := &sharedAdapter{launch: h.launch}
-			first, second := a.take(), a.take()
+			take := func() *sharedHelper {
+				helper, err := a.take(t.Context())
+				if err != nil {
+					t.Fatal(err)
+				}
+				return helper
+			}
+			first, second := take(), take()
 			if first == nil || first != second {
 				t.Fatal("control: two requests do not share a helper")
 			}
 			began := time.Now()
 			first.answered = began.Add(tc.answered)
-			a.note(first, began, tc.err)
+			a.note(first, began, tc.err, tc.gone)
 			a.release(first)
 			if _, stopped := h.counts(); stopped != 0 {
 				t.Fatal("stopped while a request uses it")
 			}
-			third := a.take()
+			third := take()
 			if (third != first) != tc.retired {
 				t.Fatalf("a new helper: %v, want %v", third != first, tc.retired)
 			}
@@ -392,6 +446,35 @@ func TestTunnelEndsWhenItIsQuiet(t *testing.T) {
 		<-ended
 		if time.Since(quiet) != tunnelIdle {
 			t.Fatalf("ended after %s, want %s", time.Since(quiet), tunnelIdle)
+		}
+	})
+}
+
+// TestTunnelEndsWithEitherSide: also while a piece cannot get out on the other.
+func TestTunnelEndsWithEitherSide(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for _, closes := range []string{"helper", "front"} {
+			helper, conn := net.Pipe()
+			upstream, front := net.Pipe()
+			ended := make(chan struct{})
+			go func() { splice(conn, conn, upstream, upstream); close(ended) }()
+			if closes == "helper" {
+				_, _ = helper.Write([]byte("nobody reads this"))
+				synctest.Wait()
+				go func() { _, _ = front.Write([]byte("an answer")) }()
+				synctest.Wait()
+				_ = helper.Close()
+			} else {
+				_, _ = front.Write([]byte("nobody reads this"))
+				synctest.Wait()
+				_ = front.Close()
+			}
+			began := time.Now()
+			<-ended
+			if waited := time.Since(began); closes == "helper" && waited != 0 || waited > tunnelIdle {
+				t.Fatalf("%s closed, and the tunnel went on for %s", closes, waited)
+			}
+			_, _, _ = helper.Close(), front.Close(), upstream.Close()
 		}
 	})
 }

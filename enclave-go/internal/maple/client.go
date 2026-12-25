@@ -179,15 +179,18 @@ type processStarter func(context.Context, []byte, uint32) (process, error)
 // its own: the check is asked before everything that the helper sends until
 // Maple's answer begins (sendGuard), and its refusal is returned as it is.
 func Start(ctx context.Context, key, scope string, body []byte) (int, io.ReadCloser, error) {
-	if OpensOwnSession(ctx) {
+	if sendcheck.Present(ctx) {
 		return start(ctx, key, scope, body, startProcess)
 	}
 	return shared.start(ctx, key, scope, body, startProcess)
 }
 
 // OpensOwnSession reports whether Start opens a session with Maple for a request
-// with ctx alone.
-func OpensOwnSession(ctx context.Context) bool { return sendcheck.Present(ctx) }
+// with ctx alone: if it carries a check, or if there is no shared helper and none
+// can be started.
+func OpensOwnSession(ctx context.Context) bool {
+	return sendcheck.Present(ctx) || !shared.available(ctx)
+}
 
 func start(ctx context.Context, key, scope string, body []byte, launch processStarter) (int, io.ReadCloser, error) {
 	return startIn(slots, ctx, key, scope, body, launch)

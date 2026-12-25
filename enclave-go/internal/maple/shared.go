@@ -27,6 +27,7 @@ const sharedRequests = 64
 
 const (
 	sharedCheckTime  = 10 * time.Second // for a new helper to answer
+	sharedInputTime  = 30 * time.Second // for a helper to take a request
 	sharedRetryAfter = time.Minute      // after one that could not be started
 )
 
@@ -55,24 +56,26 @@ type sharedHelper struct {
 type sharedAdapter struct {
 	launch func() (*sharedHelper, error)
 
-	launching sync.Mutex // held to start a helper; taken before mu
-	retryAt   time.Time  // under launching: no other start before this
-
-	mu      sync.Mutex
-	current *sharedHelper
+	mu       sync.Mutex
+	current  *sharedHelper
+	starting chan struct{} // closed when the start that is under way ends
+	retryAt  time.Time     // no other start before this
 }
 
 // start sends a request through the shared helper. If there is none and none can
 // be started, the request gets a helper of its own (alone), as it did before
 // there was a shared one.
 func (a *sharedAdapter) start(ctx context.Context, key, scope string, body []byte, alone processStarter) (int, io.ReadCloser, error) {
-	helper := a.take()
+	helper, err := a.take(ctx)
+	if err != nil {
+		return 0, nil, err
+	}
 	if helper == nil {
 		return start(ctx, key, scope, body, alone)
 	}
 	began := time.Now()
 	status, answer, err := startIn(sharedSlots, ctx, key, scope, body, helper.open)
-	a.note(helper, began, err)
+	a.note(helper, began, err, ctx.Err() != nil)
 	if err != nil {
 		a.release(helper)
 		return 0, nil, err
@@ -90,52 +93,78 @@ func (b *sharedAnswer) Close() error {
 	return b.ReadCloser.Close()
 }
 
-// take returns the helper for one request, which releases it, or nil.
-func (a *sharedAdapter) take() *sharedHelper {
-	if helper := a.running(); helper != nil {
-		return helper
+// available reports whether there is a helper, and starts one if need be.
+func (a *sharedAdapter) available(ctx context.Context) bool {
+	helper, _ := a.take(ctx)
+	if helper == nil {
+		return false
 	}
-	a.launching.Lock()
-	defer a.launching.Unlock()
-	if helper := a.running(); helper != nil {
-		return helper
+	a.release(helper)
+	return true
+}
+
+// take returns the helper for one request, which releases it. It returns nil if
+// there is none and none can be started, and an error only if ctx ends first.
+func (a *sharedAdapter) take(ctx context.Context) (*sharedHelper, error) {
+	for range 2 { // the first one may end before it is taken
+		helper, starting := a.takeOrStart()
+		if helper != nil || starting == nil {
+			return helper, nil
+		}
+		select {
+		case <-starting:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 	}
-	if time.Now().Before(a.retryAt) {
-		return nil
+	helper, _ := a.takeOrStart()
+	return helper, nil
+}
+
+// takeOrStart returns the helper, or what closes when the start of one ends, or
+// neither if it is too early to start another.
+func (a *sharedAdapter) takeOrStart() (*sharedHelper, <-chan struct{}) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.current != nil {
+		select {
+		case <-a.current.ended:
+			a.current = nil
+			logShared("ended")
+		default:
+			a.current.requests++
+			return a.current, nil
+		}
 	}
+	if a.starting == nil {
+		if time.Now().Before(a.retryAt) {
+			return nil, nil
+		}
+		// On its own, so that a request that ends does not wait for it.
+		a.starting = make(chan struct{})
+		go a.startHelper()
+	}
+	return nil, a.starting
+}
+
+func (a *sharedAdapter) startHelper() {
 	helper, err := a.launch()
 	if err == nil {
 		if err = helper.check(); err != nil {
 			helper.stop()
 		}
 	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	close(a.starting)
+	a.starting = nil
 	if err != nil {
 		a.retryAt = time.Now().Add(sharedRetryAfter)
 		logShared("unavailable")
-		return nil
+		return
 	}
+	a.current = helper
 	logShared("started")
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.current, helper.requests = helper, 1
-	return helper
-}
-
-func (a *sharedAdapter) running() *sharedHelper {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.current == nil {
-		return nil
-	}
-	select {
-	case <-a.current.ended:
-		a.current = nil
-		logShared("ended")
-		return nil
-	default:
-		a.current.requests++
-		return a.current
-	}
 }
 
 func (a *sharedAdapter) release(helper *sharedHelper) {
@@ -147,18 +176,20 @@ func (a *sharedAdapter) release(helper *sharedHelper) {
 	}
 }
 
-// note looks at how a request began. The helper is retired when Maple's front
-// was refused, or did not answer this request nor another one since it began: a
-// new helper has nothing left over from before.
-func (a *sharedAdapter) note(helper *sharedHelper, began time.Time, err error) {
+// note looks at how a request began. The helper is retired when it did not take
+// the request, and when Maple answered neither this request nor another one since
+// it began: a new helper has nothing left over from before. gone says that the
+// request ended by itself.
+func (a *sharedAdapter) note(helper *sharedHelper, began time.Time, err error, gone bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if err == nil {
 		helper.answered = time.Now()
 		return
 	}
-	stuck := errors.Is(err, ErrResponseStartTimeout) && helper.answered.Before(began)
-	if a.current == helper && (stuck || errors.Is(err, ErrAttestationRejected)) {
+	stuck := errors.Is(err, ErrResponseStartTimeout) && helper.answered.Before(began) ||
+		errors.Is(err, ErrAdapterUnavailable) && !gone
+	if a.current == helper && stuck {
 		a.current, helper.retired = nil, true
 		logShared("retired")
 	}
@@ -183,11 +214,14 @@ func (h *sharedHelper) check() error {
 
 // open is a processStarter. What it starts is a connection to the helper.
 func (h *sharedHelper) open(ctx context.Context, input []byte, _ uint32) (process, error) {
-	conn, err := h.dial(ctx)
+	dialing, dialed := context.WithTimeout(ctx, sharedCheckTime)
+	defer dialed()
+	conn, err := h.dial(dialing)
 	if err != nil {
 		return process{}, errors.New("maple: shared adapter unreachable")
 	}
 	cut := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	_ = conn.SetWriteDeadline(time.Now().Add(sharedInputTime))
 	size := binary.BigEndian.AppendUint32(nil, uint32(len(input))) // #nosec G115 -- at most requestLimit
 	if _, err = conn.Write(size); err == nil && len(input) > 0 {
 		_, err = conn.Write(input)

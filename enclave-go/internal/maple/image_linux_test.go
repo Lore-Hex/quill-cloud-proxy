@@ -144,6 +144,9 @@ func TestMapleMeasuredHelperSharesOneSession(t *testing.T) {
 		}
 		all.Wait()
 	}
+	if t.Failed() {
+		return // and there may never be a session to wait for
+	}
 	a.mu.Lock()
 	helper := a.current
 	a.mu.Unlock()
@@ -156,6 +159,9 @@ func TestMapleMeasuredHelperSharesOneSession(t *testing.T) {
 	helper.stop()
 	<-helper.ended
 	ask()
+	if t.Failed() {
+		return
+	}
 	if got := []string{<-events, <-events, <-events}; got[0] != "ended" || got[1] != "started" || got[2] != "session" {
 		t.Fatalf("events %q after the helper ended, want another start and session", got)
 	}
