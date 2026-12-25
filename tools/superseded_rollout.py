@@ -48,6 +48,10 @@ LIVE = frozenset({"queued", "pending", "waiting", "requested", "in_progress"})
 # fails. tools/test_superseded_rollout.py pins this step name to the workflow.
 PRIMARY_PROMOTION_STEP = "Restore us-central1 canonical drain state"
 YIELD_MARKER = "train-yielded-to-run="
+# `gh api` of newer versions refuses to write out a job's log that has terminal
+# escape sequences unless this is given, and says so. Older versions do not know
+# the option, so it is used only once gh has named it.
+ALLOW_ESCAPES = "--allow-escape-sequences"
 
 
 class Unknown(RuntimeError):
@@ -77,6 +81,7 @@ def log_read_reason(stderr: str) -> str:
 class GitHub:
     def __init__(self, repo: str) -> None:
         self.repo = repo
+        self.log_options: tuple[str, ...] = ()
 
     def api(self, path: str, method: str = "GET") -> Any:
         try:
@@ -117,14 +122,21 @@ class GitHub:
                 return jobs
             page += 1
 
+    def read_log(self, job_id: int) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(  # noqa: S603 - fixed CLI, repository-scoped read
+            ["gh", "api", f"repos/{self.repo}/actions/jobs/{job_id}/logs", *self.log_options],
+            capture_output=True, text=True, timeout=60, check=False,
+        )
+
     def job_log(self, job_id: int) -> str:
         waits = (20, 40)
         for attempt in range(len(waits) + 1):
             try:
-                result = subprocess.run(  # noqa: S603 - fixed CLI, repository-scoped read
-                    ["gh", "api", f"repos/{self.repo}/actions/jobs/{job_id}/logs"],
-                    capture_output=True, text=True, timeout=60, check=False,
-                )
+                result = self.read_log(job_id)
+                if result.returncode != 0 and ALLOW_ESCAPES in result.stderr and not self.log_options:
+                    # Not a failed try: the log is there. Every later log gets the option at once.
+                    self.log_options = (ALLOW_ESCAPES,)
+                    result = self.read_log(job_id)
             except (OSError, subprocess.SubprocessError) as exc:
                 reason = type(exc).__name__
             else:
