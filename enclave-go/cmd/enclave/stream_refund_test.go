@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -112,5 +113,61 @@ func TestStreamRefundKeepsEarlierTerminalWinner(t *testing.T) {
 	result := refundFailedStream(t.Context(), gateway, stageDStreamingAuthorization(), "rlog_00112233445566778899aabbccddeeff", 503, "heartbeat_unavailable", 1, nil)
 	if !result.HasCost() || result.CostMicrodollars != 256625 || !result.AlreadySettled {
 		t.Fatalf("terminal winner changed: %#v", result)
+	}
+}
+
+// hangUpAfterHeadWriter is a client that reads the response head and leaves.
+type hangUpAfterHeadWriter struct{ sawHead bool }
+
+func (w *hangUpAfterHeadWriter) Write(p []byte) (int, error) {
+	if w.sawHead {
+		return 0, io.ErrClosedPipe
+	}
+	w.sawHead = strings.Contains(string(p), "\r\n\r\n")
+	return len(p), nil
+}
+
+// 2026-12-25: a client that hung up mid-stream was recorded as a 502
+// provider_error, so apps that cancel often made a healthy provider look as if
+// it failed 6-12% of its requests.
+func TestStreamHangUpAfterHeadIsNotAProviderFailure(t *testing.T) {
+	t.Setenv("QUILL_USAGE_HEARTBEAT", "off")
+	failing := &scriptedProviderStreamClient{invoke: func(_ llm.InvokeOptions, out io.Writer) error {
+		upstreamerror.Open(out)
+		return errors.New("upstream returned status 502")
+	}}
+	for _, route := range []string{"chat.completions", "responses", "messages", "fusion"} {
+		for _, tc := range []struct {
+			name       string
+			client     io.Writer
+			provider   llm.Client
+			wantStatus float64
+			wantType   string
+		}{
+			{"client hangs up", &hangUpAfterHeadWriter{}, &fakeStreamingLLM{}, 499, "client_write_failed"},
+			{"provider fails", &synchronizedBuffer{}, failing, 502, "provider_error"},
+		} {
+			t.Run(route+"/"+tc.name, func(t *testing.T) {
+				isolateSettlementRetries(t)
+				ledger := &holdLedger{}
+				ctx := trustedrouter.WithRequestLogID(t.Context(), holdTestRequestLogID)
+				switch route {
+				case "messages":
+					serveMessages(ctx, tc.client, tc.provider, []byte(messagesStreamBody), ledger.gateway(t), nil, "test-key", "", holdTestRequestLogID, requestAttributionHeaders{})
+				case "fusion":
+					req := &types.OpenAIChatRequest{Model: trustedRouterSynthModel, MaxTokens: intPtrMainTest(4096), Stream: true, Messages: []types.OpenAIChatMessage{{Role: "user", Content: "hi"}}}
+					config := fusionConfig{AnalysisModels: []string{"model/a", "model/b"}, SelectionStrategy: defaultFusionSelectionStrategy}
+					_ = serveFusionFinalStreaming(ctx, tc.client, tc.provider, req, config, []string{"model/final"}, "analysis", nil, fusionCallResult{}, ledger.gateway(t), nil, "test-key", "idem-fusion", "rlog_fusion", nil)
+				default:
+					serveStreaming(ctx, tc.client, tc.provider, &types.OpenAIChatRequest{Model: "model", Stream: true}, &types.AnthropicMessagesRequest{}, []llm.InvokeOptions{{Model: "model", EndpointID: "anthropic/test"}}, ledger.gateway(t), stageDStreamingAuthorization(), nil, time.Now(), nil, route, holdTestRequestLogID, "model")
+				}
+				if len(ledger.refunds) != 1 {
+					t.Fatalf("refunds = %#v, want one", ledger.refunds)
+				}
+				if got := ledger.refunds[0]; got["error_status"] != tc.wantStatus || got["error_type"] != tc.wantType {
+					t.Fatalf("refund = %v %v, want %v %s", got["error_status"], got["error_type"], tc.wantStatus, tc.wantType)
+				}
+			})
+		}
 	}
 }
