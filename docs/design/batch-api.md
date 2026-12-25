@@ -436,8 +436,10 @@ differs from the batches described here in these points:
   itself is never answered `402`. A `429` of the type `key_window_limit_exceeded`
   is such a refusal too: the book has rejected the order, for good. After another
   `429`, a `503` or no answer the worker registers again, until one hour after
-  the create, or until the order's life is over if that is earlier. A batch whose
-  order is not registered by then ends as `expired`.
+  the create, or until the order's life is over if that is earlier. From then on
+  the worker tries to expire a batch that still awaits its registration. The batch
+  ends as `expired` if that write is the one that the store takes first. An order's
+  or a refusal's write that was sent before can still land first.
 - The same create sent again is answered `200` with the batch as it is then, as
   long as both constants take its caller. Otherwise it is refused like a new
   one, and the batch can still be read by its id.

@@ -1245,8 +1245,34 @@ it`).
   seen by a pass. Harmless for correctness, less capacity behind the balancer.
 - A set that cannot change the capacity fails before the drain is recorded.
 
-To take a region out of everything by hand: an operator drain
-(`--set-drain-region <region>`). To put it back: `--clear-drain-region`.
+To take a region out of the canonical records and the balancer by hand: an
+operator drain (`--set-drain-region <region>`). The command changes the
+balancer, as above, and records the drain. The canonical records normally
+follow with the next successful pass at or above the floor. Below it, old
+addresses can remain, though with the setting `off` a pass can switch a record
+to a single instance that attests ("Below the floor", above). So read the
+records before you rely on a drain. The region's own name
+(`api-<region>.quillrouter.com`) stays, and a pass at or above the floor goes on
+publishing the region's attested instances under it. To put the region back:
+`--clear-drain-region`.
+
+**Nothing checks that another region still serves.** The command drains the
+last one as readily as any other. The passes that follow are then below the
+floor. A canonical record that is the balancer's address alone, as under `only`,
+stays, while no backend of the balancer takes new connections any more; a record
+of instance addresses can go on naming the drained ones. So first confirm that
+another region is there to carry the traffic:
+
+- it is not drained itself (`--list-drain-regions`), and the last pass did not
+  list it under `reconcile: excluding from canonical`, which also covers pending
+  and explicitly excluded regions;
+- its instances attest (the last pass's log);
+- if the balancer is published, its backend is at a capacity above 0
+  (`gcloud compute backend-services describe tr-gateway-backend --global`), and
+  the balancer reports those instances healthy (`get-health` in place of
+  `describe`). A region that is not drained can still be at capacity 0 (above).
+  At least two such instances have to remain for the balancer to stay
+  publishable.
 
 ## Rollouts
 
