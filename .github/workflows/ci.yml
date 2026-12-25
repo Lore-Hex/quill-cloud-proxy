@@ -83,6 +83,12 @@ jobs:
           go vet -mod=readonly ./...
           go test -mod=readonly -race ./...
           go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
+      # A release builds the image only after the merge. This stage tests the
+      # module with what the image build copies, not with the checkout.
+      - name: Build the image's stage of it
+        working-directory: enclave-go
+        env: *public-docker
+        run: docker build --platform linux/amd64 --target near -f Dockerfile.enclave.gcp.multi .
 
   maple-pilot:
     needs: scope
