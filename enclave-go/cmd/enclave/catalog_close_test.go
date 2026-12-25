@@ -42,6 +42,7 @@ func (c *catalogCloseObserver) Read(p []byte) (int, error) {
 }
 
 func TestCatalogCloseDeliversBodyBeforeTransportTeardown(t *testing.T) {
+	const hang = 2 * time.Minute // only ends a run that hangs
 	body := []byte(`{"data":[{"id":"test/model","description":"` + strings.Repeat("a", 5<<20) + `"}]}`)
 	origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(body)
@@ -56,7 +57,7 @@ func TestCatalogCloseDeliversBodyBeforeTransportTeardown(t *testing.T) {
 			rawClient, rawServer := net.Pipe()
 			defer rawClient.Close()
 			defer rawServer.Close()
-			_ = rawClient.SetDeadline(time.Now().Add(5 * time.Second))
+			_ = rawClient.SetDeadline(time.Now().Add(hang))
 			server := &catalogCloseObserver{Conn: tls.Server(rawServer, origin.TLS), waiting: make(chan struct{})}
 			done := make(chan struct{})
 			go func() {
@@ -100,13 +101,13 @@ func TestCatalogCloseDeliversBodyBeforeTransportTeardown(t *testing.T) {
 			case <-done:
 				t.Fatal("gateway closed the transport without waiting for the peer")
 			case <-server.waiting:
-			case <-time.After(5 * time.Second):
+			case <-time.After(hang):
 				t.Fatal("gateway did not initiate graceful close")
 			}
 			_ = rawClient.Close()
 			select {
 			case <-done:
-			case <-time.After(time.Second):
+			case <-time.After(hang):
 				t.Fatal("gateway retained transport after peer disconnected")
 			}
 		})

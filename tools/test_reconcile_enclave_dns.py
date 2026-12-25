@@ -23,6 +23,7 @@ import time
 import traceback
 import unittest
 import urllib.error
+import warnings
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from types import SimpleNamespace
@@ -54,6 +55,9 @@ class OfflinePopen(REAL_POPEN):
 
 
 def setUpModule() -> None:
+    # An HTTPError nobody closed says so when it is collected, which is during
+    # whichever later test, and some of those compare all of stderr.
+    warnings.filterwarnings("ignore", "Implicitly cleaning up <HTTPError", ResourceWarning)
     # Any missed mock must fail here, never reach credentials or the network.
     def offline_run(command, *args, **kwargs):
         _offline(command)

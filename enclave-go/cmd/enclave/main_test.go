@@ -25,6 +25,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/abuse"
@@ -660,23 +661,43 @@ func TestServeOneNonAttestationStillClosesAfterOneResponse(t *testing.T) {
 
 func TestServeOneAttestationIdleTimeoutClosesConnection(t *testing.T) {
 	stubAttestationBody(t)
-	oldReadTimeout := requestReadTimeout
-	requestReadTimeout = 100 * time.Millisecond
-	t.Cleanup(func() { requestReadTimeout = oldReadTimeout })
-
-	network, addr, clientConfig := startTLSServeOneLoopback(t, auth.New(nil), nil)
-	conn, reader := dialServeOneTLS(t, network, addr, clientConfig)
-	defer conn.Close()
-
-	if _, err := io.WriteString(conn, attestationRequest("aa")); err != nil {
-		t.Fatalf("write attestation: %v", err)
-	}
-	resp, body := readHTTPResponseBody(t, reader)
-	if resp.StatusCode != 200 {
-		t.Fatalf("status = %d body=%s", resp.StatusCode, body)
-	}
-	expectConnectionClosed(t, conn, reader)
+	tlsServer, clientConfig := selfSignedServer(t, "test.quill.local")
+	issued := time.Now()
+	clientConfig.Time = func() time.Time { return issued } // the bubble's clock starts in 2000
+	synctest.Test(t, func(t *testing.T) {
+		client, server := net.Pipe()
+		served, err := tlsServer.Wrap(&singleConnListener{conn: server}).Accept()
+		if err != nil {
+			t.Fatal(err)
+		}
+		go serveOne(context.Background(), served, auth.New(nil), nil, tlsServer, []byte("devices"), nil, nil)
+		conn := tls.Client(client, clientConfig)
+		defer conn.Close()
+		reader := bufio.NewReader(conn)
+		if _, err := io.WriteString(conn, attestationRequest("aa")); err != nil {
+			t.Fatalf("write attestation: %v", err)
+		}
+		resp, body := readHTTPResponseBody(t, reader)
+		if resp.StatusCode != 200 {
+			t.Fatalf("status = %d body=%s", resp.StatusCode, body)
+		}
+		answered := time.Now()
+		if _, err := reader.Peek(1); err == nil {
+			t.Fatal("connection stayed open and produced another byte")
+		}
+		if idle := time.Since(answered); idle != requestReadTimeout {
+			t.Fatalf("an idle connection closed after %v, want %v", idle, requestReadTimeout)
+		}
+	})
 }
+
+// singleConnListener accepts one connection.
+type singleConnListener struct {
+	net.Listener
+	conn net.Conn
+}
+
+func (l *singleConnListener) Accept() (net.Conn, error) { return l.conn, nil }
 
 func TestServeOneAttestationCapClosesConnection(t *testing.T) {
 	stubAttestationBody(t)
@@ -779,10 +800,7 @@ func startTLSServeOneLoopback(t *testing.T, reg *auth.Registry, br llm.Client, h
 	if len(hostnames) == 0 {
 		hostnames = []string{"test.quill.local"}
 	}
-	tlsServer, err := enclavetls.NewSelfSigned(strings.Join(hostnames, ","))
-	if err != nil {
-		t.Fatalf("NewSelfSigned: %v", err)
-	}
+	tlsServer, clientConfig := selfSignedServer(t, hostnames...)
 	network, inner := listenServeOneTestSocket(t)
 	listener := tlsServer.Wrap(inner)
 	done := make(chan struct{})
@@ -805,13 +823,24 @@ func startTLSServeOneLoopback(t *testing.T, reg *auth.Registry, br llm.Client, h
 		}
 	})
 
+	return network, inner.Addr().String(), clientConfig
+}
+
+// selfSignedServer is a server's TLS and the configuration of a client that
+// trusts it.
+func selfSignedServer(t *testing.T, hostnames ...string) (*enclavetls.Server, *tls.Config) {
+	t.Helper()
+	tlsServer, err := enclavetls.NewSelfSigned(strings.Join(hostnames, ","))
+	if err != nil {
+		t.Fatalf("NewSelfSigned: %v", err)
+	}
 	pool := x509.NewCertPool()
 	leaf, err := x509.ParseCertificate(tlsServer.Certificate.Certificate[0])
 	if err != nil {
 		t.Fatalf("parse leaf: %v", err)
 	}
 	pool.AddCert(leaf)
-	return network, inner.Addr().String(), &tls.Config{
+	return tlsServer, &tls.Config{
 		RootCAs:    pool,
 		ServerName: hostnames[0],
 		MinVersion: tls.VersionTLS13,
