@@ -29,3 +29,15 @@ func refundFailedStream(ctx context.Context, gateway *trustedrouter.Client, auth
 	}
 	return result
 }
+
+// streamRefundCause is the status and reason recorded for a stream that failed
+// after its head was sent. A client that hangs up aborts the provider too, so
+// err alone reads as a provider failure and would count against a provider
+// that did nothing wrong. clientErr is the first failed write to the client.
+func streamRefundCause(err, clientErr error) (int, string) {
+	if clientErr != nil {
+		return 499, "client_write_failed"
+	}
+	status, _ := upstreamErrorResponse(err)
+	return status, failureReason(err)
+}

@@ -2888,9 +2888,8 @@ func serveStreaming(
 			failedSide, failedClass = "client", errorClass(clientErr)
 		}
 		fmt.Fprintf(os.Stderr, "enclave.transform_stream_failed request_log_id=%q model=%q side=%s err=%v bytes_to_client=%d\n", requestLogID, req.Model, failedSide, failedClass, statsW.BytesWritten())
-		status, _ := upstreamErrorResponse(err)
 		if trGateway != nil && trGateway.Enabled() && !settledBeforeTerminal {
-			terminalSettlement = refundSelectedStream(status, failureReason(err))
+			terminalSettlement = refundSelectedStream(streamRefundCause(err, clientErr))
 		}
 		if !trGateway.AsyncSettlementNegotiated(authorization) {
 			terminalSettlement = nil
@@ -3241,9 +3240,9 @@ func serveMessages(
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "enclave.messages_relay_failed model=%q err=%v\n", req.Model, errorClass(err))
-		status, _ := upstreamErrorResponse(err)
 		if trEnabled && !settledBeforeTerminal {
-			refundHold(ctx, trGateway, authorization, status, failureReason(err), time.Since(requestStarted).Seconds(), req.Metadata)
+			status, reason := streamRefundCause(err, statsW.ClientWriteErr())
+			refundHold(ctx, trGateway, authorization, status, reason, time.Since(requestStarted).Seconds(), req.Metadata)
 		}
 		if writeErr := writeStreamingProviderErrorAs(statsW, "messages", messageID, responseModel, err, streamErrorVisibility(authorization), nil); writeErr == nil {
 			_ = chunkW.Complete()
