@@ -1163,7 +1163,8 @@ chat body. It permits only the exact uncensored model with streaming enabled;
 TR can aggregate that stream for non-streaming public requests. Backend and
 PCR0 are compiled constants, not environment or request overrides. Caller cache
 fields are removed and usage is mandatory. An SDK send budget of one forbids
-automatic inference replay.
+automatic inference replay. The shared helper reads the same envelope from each
+connection, with a send budget of two (see Sessions).
 
 Output is one JSON status line followed by canonical SSE, or, when the helper
 fails before any status line, one `{"error":"<reason>"}` line from its fixed
@@ -1178,8 +1179,9 @@ One live synthetic adapter call passed with 36 input / 4 output tokens, cached
 input 0 and authenticated completion (1,456 ms, not a latency benchmark).
 All three multi-provider image recipes now source-build the static helper with
 a locked dependency graph, and dispatch enters it before BYOK or generic HTTP.
-These images are **not deployed**. The Go supervisor in `enclave-go/internal/maple`
-adds:
+The Go supervisor in `enclave-go/internal/maple` adds what follows. The user ids,
+the 32 children and the ten minutes are those of helpers that serve one request;
+the one that requests share has user id 65232 and no time limit (see Sessions).
 
 - Credentials and request bodies over bounded stdin pipes, no command-line
   secrets or inherited provider environment; redacted subprocess failures.
