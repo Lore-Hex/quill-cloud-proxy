@@ -90,16 +90,18 @@ func splice(conn net.Conn, in io.Reader, upstream net.Conn, out io.Writer) {
 		_ = upstream.SetDeadline(deadline)
 	}
 	alive()
+	copyAll := func(to io.Writer, from io.Reader) {
+		_, _ = io.Copy(aliveWriter{to, alive}, onlyReader{from})
+		// Both: the other copy may be waiting for either.
+		_ = conn.Close()
+		_ = upstream.Close()
+	}
 	done := make(chan struct{})
 	go func() {
-		_, _ = io.Copy(aliveWriter{out, alive}, onlyReader{in})
-		_ = upstream.Close()
-		close(done)
+		defer close(done)
+		copyAll(out, in)
 	}()
-	_, _ = io.Copy(aliveWriter{conn, alive}, onlyReader{upstream})
-	// Both: the other copy may be waiting for either.
-	_ = conn.Close()
-	_ = upstream.Close()
+	copyAll(conn, upstream)
 	<-done
 }
 

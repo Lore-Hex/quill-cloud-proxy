@@ -254,14 +254,25 @@ func TestWithoutASharedHelperEachRequestHasItsOwn(t *testing.T) {
 		ask()
 		time.Sleep(sharedRetryAfter - time.Second)
 		ask()
-		if started, _ := h.counts(); started != 1 || own != 2 || a.available(t.Context()) {
+		if started, _ := h.counts(); started != 1 || own != 2 {
 			t.Fatalf("tried %d times, %d requests had their own", started, own)
+		}
+		// One that has no turn to open a session opens none.
+		ctx := WithOwnSessionTurn(t.Context(), func() error { return ErrCapacityExhausted })
+		if _, _, err := a.start(ctx, "synthetic-key", "scope", testBody(), noOther(t)); !errors.Is(err, ErrCapacityExhausted) {
+			t.Fatalf("err = %v, want that of the turn", err)
 		}
 		h.broken = false
 		time.Sleep(time.Second)
 		ask()
 		if started, _ := h.counts(); started != 2 || own != 2 {
 			t.Fatalf("tried %d times, %d requests had their own", started, own)
+		}
+		// With a shared helper nobody needs that turn.
+		if status, body, err := a.start(ctx, "synthetic-key", "scope", testBody(), noOther(t)); status != 200 || err != nil {
+			t.Fatalf("start = %d, %v", status, err)
+		} else {
+			_ = body.Close()
 		}
 		h.end()
 	})
@@ -288,7 +299,7 @@ func TestSharedHelperThatDoesNotKnowUsIsNotUsed(t *testing.T) {
 		if helper, err := a.take(ctx); helper != nil || !errors.Is(err, context.DeadlineExceeded) || time.Since(began) != time.Second {
 			t.Fatalf("take = %v, %v after %s, want the end of the request", helper, err, time.Since(began))
 		}
-		if a.available(t.Context()) || !stopped || time.Since(began) != sharedCheckTime {
+		if helper, err := a.take(t.Context()); helper != nil || err != nil || !stopped || time.Since(began) != sharedCheckTime {
 			t.Fatalf("a mute helper was taken, or not stopped (%v), after %s", stopped, time.Since(began))
 		}
 	})
@@ -326,6 +337,20 @@ func TestSharedHelperThatTakesNoRequestIsReplaced(t *testing.T) {
 		if started, stopped := h.counts(); started != 2 || stopped != 1 {
 			t.Fatalf("%d helpers started, %d stopped, want 2 and 1", started, stopped)
 		}
+		// Requests whose own time ends first, one after the other.
+		wedged.Store(true)
+		for i := range 3 {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			_, _, err := a.start(ctx, "synthetic-key", "scope", testBody(), noOther(t))
+			cancel()
+			if _, stopped := h.counts(); err == nil || (stopped == 2) != (i == 2) {
+				t.Fatalf("request %d: err %v, %d helpers stopped", i, err, stopped)
+			}
+		}
+		wedged.Store(false)
+		if _, _, err := ask(t, a, "scope"); err != nil {
+			t.Fatal(err)
+		}
 		h.end()
 	})
 }
@@ -336,51 +361,56 @@ func TestStuckSharedHelperIsRetired(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		answered time.Duration // after the request began; negative is before
+		lasted   time.Duration
 		err      error
 		gone     bool // the request ended by itself
 		retired  bool
 	}{
-		{"no answer to anyone", -time.Second, ErrResponseStartTimeout, false, true},
-		{"an answer to another one", time.Second, ErrResponseStartTimeout, false, false},
-		{"not taken", time.Second, ErrAdapterUnavailable, false, true},
-		{"not taken because it ended", time.Second, ErrAdapterUnavailable, true, false},
+		{"no answer to anyone", -time.Second, sharedSilentTime, ErrResponseStartTimeout, false, true},
+		{"no answer until its time was over", -time.Second, sharedSilentTime, ErrInvalidAdapterStatus, true, true},
+		{"none before its client left", -time.Second, sharedSilentTime - 1, ErrInvalidAdapterStatus, true, false},
+		{"an answer to another one", time.Second, sharedSilentTime, ErrResponseStartTimeout, false, false},
+		{"not taken", time.Second, sharedInputTime, ErrAdapterUnavailable, false, true},
+		{"not taken before it ended", time.Second, time.Minute, ErrAdapterUnavailable, true, false},
 		// The front would refuse a new helper too, which would not know that this
 		// one was refused just before.
-		{"front refused", -time.Second, ErrAttestationRejected, false, false},
-		{"another failure", -time.Second, ErrRequestFailed, false, false},
-		{"an answer", -time.Second, nil, false, false},
+		{"front refused", -time.Second, time.Minute, ErrAttestationRejected, false, false},
+		{"another failure", -time.Second, time.Minute, ErrRequestFailed, false, false},
+		{"an answer", -time.Second, time.Minute, nil, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			h := &helpers{answer: says(sharedStream + "\x04")}
-			a := &sharedAdapter{launch: h.launch}
-			take := func() *sharedHelper {
-				helper, err := a.take(t.Context())
-				if err != nil {
-					t.Fatal(err)
+			synctest.Test(t, func(t *testing.T) {
+				h := &helpers{answer: says(sharedStream + "\x04")}
+				a := &sharedAdapter{launch: h.launch}
+				take := func() *sharedHelper {
+					helper, err := a.take(t.Context())
+					if err != nil {
+						t.Fatal(err)
+					}
+					return helper
 				}
-				return helper
-			}
-			first, second := take(), take()
-			if first == nil || first != second {
-				t.Fatal("control: two requests do not share a helper")
-			}
-			began := time.Now()
-			first.answered = began.Add(tc.answered)
-			a.note(first, began, tc.err, tc.gone)
-			a.release(first)
-			if _, stopped := h.counts(); stopped != 0 {
-				t.Fatal("stopped while a request uses it")
-			}
-			third := take()
-			if (third != first) != tc.retired {
-				t.Fatalf("a new helper: %v, want %v", third != first, tc.retired)
-			}
-			a.release(third)
-			a.release(second)
-			want := map[bool]int{true: 1}[tc.retired]
-			if _, stopped := h.counts(); stopped != want {
-				t.Fatalf("%d helpers stopped, want %d", stopped, want)
-			}
+				first, second := take(), take()
+				if first == nil || first != second {
+					t.Fatal("control: two requests do not share a helper")
+				}
+				began := time.Now().Add(-tc.lasted)
+				first.answered = began.Add(tc.answered)
+				a.note(first, began, tc.err, tc.gone)
+				a.release(first)
+				if _, stopped := h.counts(); stopped != 0 {
+					t.Fatal("stopped while a request uses it")
+				}
+				third := take()
+				if (third != first) != tc.retired {
+					t.Fatalf("a new helper: %v, want %v", third != first, tc.retired)
+				}
+				a.release(third)
+				a.release(second)
+				want := map[bool]int{true: 1}[tc.retired]
+				if _, stopped := h.counts(); stopped != want {
+					t.Fatalf("%d helpers stopped, want %d", stopped, want)
+				}
+			})
 		})
 	}
 }
@@ -453,7 +483,7 @@ func TestTunnelEndsWhenItIsQuiet(t *testing.T) {
 // TestTunnelEndsWithEitherSide: also while a piece cannot get out on the other.
 func TestTunnelEndsWithEitherSide(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		for _, closes := range []string{"helper", "front"} {
+		for _, closes := range []string{"helper", "front", "front, with both stuck"} {
 			helper, conn := net.Pipe()
 			upstream, front := net.Pipe()
 			ended := make(chan struct{})
@@ -466,12 +496,16 @@ func TestTunnelEndsWithEitherSide(t *testing.T) {
 				_ = helper.Close()
 			} else {
 				_, _ = front.Write([]byte("nobody reads this"))
+				if closes != "front" {
+					_, _ = helper.Write([]byte("nor this"))
+				}
 				synctest.Wait()
 				_ = front.Close()
 			}
 			began := time.Now()
 			<-ended
-			if waited := time.Since(began); closes == "helper" && waited != 0 || waited > tunnelIdle {
+			// A front that closes shows only once a copy reads or writes there.
+			if waited := time.Since(began); closes != "front" && waited != 0 || waited > tunnelIdle {
 				t.Fatalf("%s closed, and the tunnel went on for %s", closes, waited)
 			}
 			_, _, _ = helper.Close(), front.Close(), upstream.Close()

@@ -29,6 +29,7 @@ const (
 	sharedCheckTime  = 10 * time.Second // for a new helper to answer
 	sharedInputTime  = 30 * time.Second // for a helper to take a request
 	sharedRetryAfter = time.Minute      // after one that could not be started
+	sharedSilentTime = 15 * time.Second // for a helper in use to give no answer
 )
 
 // answerEnd ends a complete answer: maple-transport's END. An answer without it
@@ -49,6 +50,7 @@ type sharedHelper struct {
 	requests int       // that use it
 	retired  bool      // it gets no new ones, and is stopped after the last
 	answered time.Time // when Maple last answered one
+	silent   time.Time // since when it answered none; zero if none ended without one
 }
 
 // sharedAdapter has the helper that requests share, and starts another when that
@@ -71,6 +73,9 @@ func (a *sharedAdapter) start(ctx context.Context, key, scope string, body []byt
 		return 0, nil, err
 	}
 	if helper == nil {
+		if err := OwnSessionTurn(ctx); err != nil {
+			return 0, nil, err
+		}
 		return start(ctx, key, scope, body, alone)
 	}
 	began := time.Now()
@@ -91,16 +96,6 @@ type sharedAnswer struct {
 func (b *sharedAnswer) Close() error {
 	defer b.release()
 	return b.ReadCloser.Close()
-}
-
-// available reports whether there is a helper, and starts one if need be.
-func (a *sharedAdapter) available(ctx context.Context) bool {
-	helper, _ := a.take(ctx)
-	if helper == nil {
-		return false
-	}
-	a.release(helper)
-	return true
 }
 
 // take returns the helper for one request, which releases it. It returns nil if
@@ -177,18 +172,23 @@ func (a *sharedAdapter) release(helper *sharedHelper) {
 }
 
 // note looks at how a request began. The helper is retired when it did not take
-// the request, and when Maple answered neither this request nor another one since
-// it began: a new helper has nothing left over from before. gone says that the
-// request ended by itself.
+// the request, and when it has given nobody an answer for sharedSilentTime: a new
+// one has nothing left over from before. gone says that the request ended before
+// it had an answer, because its time was over or its client left. That says
+// something only together with the others, so the silence is that of all.
 func (a *sharedAdapter) note(helper *sharedHelper, began time.Time, err error, gone bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if err == nil {
-		helper.answered = time.Now()
+		helper.answered, helper.silent = time.Now(), time.Time{}
 		return
 	}
-	stuck := errors.Is(err, ErrResponseStartTimeout) && helper.answered.Before(began) ||
-		errors.Is(err, ErrAdapterUnavailable) && !gone
+	gone = gone || errors.Is(err, ErrResponseStartTimeout)
+	if gone && !helper.answered.After(began) && (helper.silent.IsZero() || began.Before(helper.silent)) {
+		helper.silent = began
+	}
+	stuck := errors.Is(err, ErrAdapterUnavailable) && !gone ||
+		gone && !helper.silent.IsZero() && time.Since(helper.silent) >= sharedSilentTime
 	if a.current == helper && stuck {
 		a.current, helper.retired = nil, true
 		logShared("retired")

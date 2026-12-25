@@ -153,7 +153,20 @@ func TestMapleMeasuredHelperSharesOneSession(t *testing.T) {
 	if helper == nil {
 		t.Fatal("the shared helper is gone")
 	}
-	if got := []string{<-events, <-events}; got[0] != "started" || got[1] != "session" {
+	// The helper reports a session within about a second, unless it ends first.
+	next := func(count int) (got []string) {
+		late := time.After(20 * time.Second)
+		for range count {
+			select {
+			case event := <-events:
+				got = append(got, event)
+			case <-late:
+				t.Fatalf("only the events %q", got)
+			}
+		}
+		return got
+	}
+	if got := next(2); got[0] != "started" || got[1] != "session" {
 		t.Fatalf("events %q, want one start and one session", got)
 	}
 	helper.stop()
@@ -162,7 +175,7 @@ func TestMapleMeasuredHelperSharesOneSession(t *testing.T) {
 	if t.Failed() {
 		return
 	}
-	if got := []string{<-events, <-events, <-events}; got[0] != "ended" || got[1] != "started" || got[2] != "session" {
+	if got := next(3); got[0] != "ended" || got[1] != "started" || got[2] != "session" {
 		t.Fatalf("events %q after the helper ended, want another start and session", got)
 	}
 	a.current.stop()

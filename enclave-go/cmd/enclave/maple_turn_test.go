@@ -13,6 +13,7 @@ import (
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/auth"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/llm"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/maple"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
@@ -340,4 +341,46 @@ func TestItemWhoseTimeEndsBeforeItsTurnAsksNobody(t *testing.T) {
 			})
 		}
 	}
+}
+
+// TestATryWithoutASharedSessionTakesATurnForItsOwn: when there is no shared
+// helper, items of a batch do not open more sessions than they may, and all
+// other requests are counted.
+func TestATryWithoutASharedSessionTakesATurnForItsOwn(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		isolateProviderCircuits(t)
+		alone := mapleAlone{}
+		ask := func(ctx context.Context) error {
+			_, err := throughTheProviders(ctx, &alone, routesAt("maple"))
+			return err
+		}
+		if err := ask(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if err := ask(itemOfABatch(t.Context())); err != nil {
+			t.Fatal(err)
+		}
+		// Of 18 sessions two are taken, and items may have 12.
+		if left := leaveNoOwnMapleTurn(); left != 11 {
+			t.Fatalf("%d turns left for items, want 11", left)
+		}
+		if err := ask(itemOfABatch(t.Context())); err == nil || alone.opened != 2 {
+			t.Fatalf("err = %v with %d sessions opened, want a refusal and 2", err, alone.opened)
+		}
+		if err := ask(t.Context()); err != nil || alone.opened != 3 {
+			t.Fatalf("err = %v with %d sessions opened, want 3", err, alone.opened)
+		}
+	})
+}
+
+// mapleAlone is Maple without a shared helper.
+type mapleAlone struct{ opened int }
+
+func (m *mapleAlone) InvokeStreaming(ctx context.Context, _ *types.OpenAIChatRequest, _ *types.AnthropicMessagesRequest, out io.Writer, _ ...llm.InvokeOptions) error {
+	if err := maple.OwnSessionTurn(ctx); err != nil {
+		return err
+	}
+	m.opened++
+	_, err := io.WriteString(out, providerStreamTestResponse)
+	return err
 }

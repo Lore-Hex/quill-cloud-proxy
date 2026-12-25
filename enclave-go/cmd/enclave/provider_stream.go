@@ -109,13 +109,21 @@ func providerInvocationFromContext(ctx context.Context) *providerInvocation {
 // mapleRequests those that share this gateway's session.
 var mapleSessions, mapleRequests = maple.NewPace(), maple.NewSharedPace()
 
-var mapleOpensOwnSession = maple.OpensOwnSession
-
 func maplePace(ctx context.Context) *maple.Pace {
-	if mapleOpensOwnSession(ctx) {
+	if maple.OpensOwnSession(ctx) {
 		return mapleSessions
 	}
 	return mapleRequests
+}
+
+// ownMapleSession is the turn of a try that was to share a session and has to
+// open one. It is in its time by then, so an item of a batch does not wait.
+func ownMapleSession(ctx context.Context) error {
+	if isBatchExecutionContext(ctx) {
+		return mapleSessions.Try(ctx)
+	}
+	mapleSessions.Count()
+	return nil
 }
 
 // admitCandidate asks a candidate's circuit for an attempt. An item of a batch
@@ -305,6 +313,9 @@ func invokeProviderStream(
 			// later plain-TLS fallback that actually serves the response.
 			ctx = llm.WithUpstreamVerification(ctx, "", time.Time{}, time.Time{})
 			attemptCtx, cancelAttempt := context.WithCancel(ctx)
+			if option.Provider == "maple" {
+				attemptCtx = maple.WithOwnSessionTurn(attemptCtx, func() error { return ownMapleSession(ctx) })
+			}
 			var ttfbFired atomic.Bool
 			ttfbTimer := time.AfterFunc(attemptBudget, func() {
 				ttfbFired.Store(true)

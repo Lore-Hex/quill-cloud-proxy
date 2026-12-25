@@ -185,11 +185,25 @@ func Start(ctx context.Context, key, scope string, body []byte) (int, io.ReadClo
 	return shared.start(ctx, key, scope, body, startProcess)
 }
 
-// OpensOwnSession reports whether Start opens a session with Maple for a request
-// with ctx alone: if it carries a check, or if there is no shared helper and none
-// can be started.
-func OpensOwnSession(ctx context.Context) bool {
-	return sendcheck.Present(ctx) || !shared.available(ctx)
+// OpensOwnSession reports whether Start always opens a session with Maple for a
+// request with ctx alone: if it carries a check.
+func OpensOwnSession(ctx context.Context) bool { return sendcheck.Present(ctx) }
+
+type ownSessionTurnKey struct{}
+
+// WithOwnSessionTurn has Start call turn before it opens a session for a request
+// alone that was to share one: when there is no shared helper and none can be
+// started. If turn returns an error, so does Start, and no session is opened.
+func WithOwnSessionTurn(ctx context.Context, turn func() error) context.Context {
+	return context.WithValue(ctx, ownSessionTurnKey{}, turn)
+}
+
+// OwnSessionTurn calls the turn that ctx carries, if any.
+func OwnSessionTurn(ctx context.Context) error {
+	if turn, _ := ctx.Value(ownSessionTurnKey{}).(func() error); turn != nil {
+		return turn()
+	}
+	return nil
 }
 
 func start(ctx context.Context, key, scope string, body []byte, launch processStarter) (int, io.ReadCloser, error) {

@@ -243,11 +243,13 @@ What changes and what does not:
   `internal/maple/shared.go`) and holds the session. A session is good for an
   hour and about a million requests. So the front's attestation is verified once
   per session, before anything is sent on it, and no longer once per request.
-  Requests that wait for a new session share one try to open it. If it fails, so
-  do they and those of the next 4 seconds. Every request still brings its own credential and its workspace's
-  provider-cache root, inside the encrypted envelope: workspaces share the
-  session and never a provider cache (`sdk-dependencies.patch` lets the SDK take
-  a root per request; its tests check that).
+  Requests that wait for a new session share one try to open it, which has 20
+  seconds and goes on if the request that began it ends. If it fails, so do they
+  and those of the next 4 seconds. Every request still brings its own credential
+  and its workspace's provider-cache root, inside the encrypted envelope:
+  workspaces share the session and never a provider cache
+  (`sdk-dependencies.patch` lets the SDK take a root per request; its tests check
+  that).
   - Each request has a connection of its own to the helper, over a Unix socket
     that has only a random name and answers only the gateway's user. A complete
     answer ends with a mark. If the helper crashes the mark is missing, and the
@@ -257,9 +259,11 @@ What changes and what does not:
     and sends the request once more. Maple marks an answer so only before it
     hands a request on. Nothing else is sent twice.
   - The helper serves 64 requests at once. It is replaced when it ends, when it
-    does not take a request, and when a request got no answer in time and no other
-    one did since it began. If none can be started, requests get a helper
-    and a session of their own, as before, and it is tried again a minute later.
+    does not take a request, and when requests end without an answer and nobody
+    had one for 15 seconds. If none can be started, requests get a helper and a
+    session of their own, as before, and it is tried again a minute later. Items
+    of a batch then need a turn to open a session; one that has none goes on to
+    another provider or fails.
   - `enclave.maple_shared event="..."` logs `started`, `session` (one was
     opened), `ended`, `retired` and `unavailable`. About one `session` an hour
     for each busy gateway is normal. Many mean that sessions are not reused.
