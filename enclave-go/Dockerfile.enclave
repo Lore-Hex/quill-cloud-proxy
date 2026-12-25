@@ -33,7 +33,7 @@ COPY go.sum ./
 COPY third_party/confidentialai ./third_party/confidentialai
 RUN bash third_party/confidentialai/build.sh /tmp/teerminator.tar.gz /out/confai-attest nitro
 
-FROM mirror.gcr.io/library/rust:1.94.1-alpine@sha256:77237dd363a0b127bb5ef532c2d64c0deb380b738e43a9c4bdac73398d6d0a08 AS maple
+FROM mirror.gcr.io/library/rust:1.100.1-alpine@sha256:1906bb6dd3d6de828a5b0707f06fb35c1f1de4e79c3bceb0193df54e7caa6d32 AS maple
 RUN apk add --no-cache build-base curl patch
 WORKDIR /src
 COPY maple-transport ./
