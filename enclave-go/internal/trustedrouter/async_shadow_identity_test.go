@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"unicode"
 	"unicode/utf16"
@@ -248,7 +249,23 @@ func TestShadowV2IdentityDuplicateSenders(t *testing.T) {
 		t.Fatal(err)
 	}
 	cases := duplicateOracleCases(t)
-	total, want := 0, 0
+	var total atomic.Int64
+	want := 0
+	// The subtests share nothing they write to but this count. They start when
+	// this function has returned, and a cleanup runs when the last has ended.
+	t.Cleanup(func() {
+		ran := int(total.Load())
+		if ran != want {
+			t.Errorf("ran %d scenarios, want %d", ran, want)
+		}
+		if shadowIdentityExhaustive && ran != 74184 {
+			t.Errorf("exhaustive mode ran %d scenarios, want 74184", ran)
+		}
+		if !shadowIdentityExhaustive && ran != 3510 {
+			t.Errorf("bounded mode ran %d scenarios, want 3510", ran)
+		}
+		t.Logf("exhaustive=%t: %d ordered duplicate/seam/value/policy scenarios; %d real terminal sends", shadowIdentityExhaustive, ran, 2*ran)
+	})
 	for member, name := range shadowIdentityNames {
 		kind := "excluded"
 		if member == 2 {
@@ -303,6 +320,7 @@ func TestShadowV2IdentityDuplicateSenders(t *testing.T) {
 			for _, planned := range []bool{false, true} {
 				for _, order := range []string{"identical", "valid-bad", "bad-valid"} {
 					t.Run(fmt.Sprintf("%s/no-policy=%t/plan=%t/%s", name, noPolicy, planned, order), func(t *testing.T) {
+						t.Parallel()
 						cellName := fmt.Sprintf("members/%s/%s/%s/plain/no-policy=%t", kind, name, order, noPolicy)
 						template := cases[cellName].reply
 						value1, value2 := string(projection[name]), string(projection[name])
@@ -394,7 +412,7 @@ func TestShadowV2IdentityDuplicateSenders(t *testing.T) {
 								if settleErr != nil || refundErr != nil {
 									t.Fatalf("send errors %v / %v", settleErr, refundErr)
 								}
-								total++
+								total.Add(1)
 							}
 						}
 					})
@@ -402,14 +420,4 @@ func TestShadowV2IdentityDuplicateSenders(t *testing.T) {
 			}
 		}
 	}
-	if total != want {
-		t.Fatalf("ran %d scenarios, want %d", total, want)
-	}
-	if shadowIdentityExhaustive && total != 74184 {
-		t.Fatalf("exhaustive mode ran %d scenarios, want 74184", total)
-	}
-	if !shadowIdentityExhaustive && total != 3510 {
-		t.Fatalf("bounded mode ran %d scenarios, want 3510", total)
-	}
-	t.Logf("exhaustive=%t: %d ordered duplicate/seam/value/policy scenarios; %d real terminal sends", shadowIdentityExhaustive, total, 2*total)
 }
