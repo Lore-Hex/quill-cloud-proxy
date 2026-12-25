@@ -5569,8 +5569,11 @@ class WiringTests(unittest.TestCase):
         ci = self.workflow("ci.yml")
         command = "          python3 tools/test_reconcile_verifier_contract.py\n"
         self.assertEqual(ci.count(command), 1)
-        install = ci.index("      - name: Install locked attestation dependencies in isolation\n")
-        self.assertIn("--require-hashes -r \"$RUNNER_TEMP/attestation-requirements.txt\"", ci[install:])
+        # The job repeats the step of the job before it.
+        step = ci[ci.index("      - &attestation-dependencies\n"):].split("\n      - ", 1)[0]
+        self.assertIn("\n        name: Install locked attestation dependencies in isolation\n", step + "\n")
+        self.assertIn("--require-hashes -r \"$RUNNER_TEMP/attestation-requirements.txt\"", step)
+        install = ci.index("      - *attestation-dependencies\n")
         self.assertLess(install, ci.index(command))
         jobs = [match.start() for match in re.finditer(r"^  [\w-]+:\n", ci, re.MULTILINE)]
         self.assertEqual(max(job for job in jobs if job < install),

@@ -371,8 +371,8 @@ class RecordOnlyTests(unittest.TestCase):
 
     def test_ci_leaves_out_only_what_does_not_read_the_record(self) -> None:
         jobs = self.ci()
-        required = {name: jobs.pop(name) for name in trust_pr.REQUIRED_CHECKS}
-        scope = jobs.pop("scope")
+        parent, result = (jobs.pop(name) for name in trust_pr.REQUIRED_CHECKS)
+        scope, record = jobs.pop("scope"), jobs.pop("published-record")
         self.assertEqual(scope["outputs"], {"record_only": "${{ steps.scope.outputs.record_only }}"})
         self.assertNotIn("if", scope)
         self.assertGreater(len(jobs), 0)
@@ -389,55 +389,57 @@ class RecordOnlyTests(unittest.TestCase):
             # Each job tests what the question is asked about: the merge with
             # main, never the branch's own last commit.
             checkouts = [s.get("with", {}) for s in job["steps"] if s.get("uses", "").startswith("actions/checkout@")]
-            self.assertEqual(len(checkouts), 1, name)
+            self.assertEqual(len(checkouts), int(name != "trust-page-validation"), name)
+            if not checkouts:
+                continue  # only the results of the others
             self.assertLessEqual(set(checkouts[0]), {"fetch-depth"}, name)
-        for job in (scope, *required.values()):
+        for job in (scope, parent):
             self.assertNotEqual(int(job["steps"][0].get("with", {}).get("fetch-depth", 1)), 1)
             self.assertEqual(job["steps"][1], ask)
             self.assertNotIn("if", ask)
+        # The record's own tests and the tools' look at its history.
+        for job in (record, jobs["trust-tools"]):
+            self.assertEqual(job["steps"][0]["with"], {"fetch-depth": 0})
         sidecar_ready = "${{ !cancelled() && steps.sidecar-go.outcome == 'success' }}"
         legacy_sev_step = "Test offline legacy SEV verifier regressions"
-        always = {}
-        for name, job in required.items():
-            # GitHub counts a required job that is skipped as passed.
-            self.assertFalse({"if", "needs", "continue-on-error"} & set(job), name)
-            always[name] = [s.get("name") or s["uses"].split("@")[0] for s in job["steps"] if "if" not in s]
-            for step in job["steps"]:
-                self.assertNotIn("continue-on-error", step)
-                if step.get("id") == "sidecar-go":
-                    continue
-                if step.get("working-directory") == "enclave-go/sidecar":
-                    self.assertEqual(step.get("if"), sidecar_ready)
-                    continue
-                if (name == "parent" and step.get("name") == legacy_sev_step
-                        and step.get("working-directory") == "enclave-go/third_party/tinfoil-verifier"):
-                    self.assertEqual(step.get("if"), sidecar_ready)
-                    continue
-                self.assertIn(step.get("if", WHOLE), (WHOLE,))
+        # GitHub counts a required job that is skipped as passed.
+        self.assertFalse({"if", "needs", "continue-on-error"} & set(parent))
+        for step in parent["steps"]:
+            self.assertNotIn("continue-on-error", step)
+            if step.get("id") == "sidecar-go":
+                continue
+            if step.get("working-directory") == "enclave-go/sidecar":
+                self.assertEqual(step.get("if"), sidecar_ready)
+                continue
+            if (step.get("name") == legacy_sev_step
+                    and step.get("working-directory") == "enclave-go/third_party/tinfoil-verifier"):
+                self.assertEqual(step.get("if"), sidecar_ready)
+                continue
+            self.assertIn(step.get("if", WHOLE), (WHOLE,))
+        names = lambda job: [s.get("name") or s["uses"].split("@")[0] for s in job["steps"]]  # noqa: E731
         # What every other pull request runs, in this order.
-        self.assertEqual([s.get("name") or s["uses"].split("@")[0] for s in required["parent"]["steps"]], [
+        self.assertEqual(names(parent), [
             "actions/checkout", ask["name"], "Lore-Hex/quill-cloud-proxy/.github/actions/setup-uv", "Sync", "Lint",
             "Format", "Typecheck (mypy --strict, py3.11)", "Test", "actions/setup-go",
             "Build, vet, race-test and scan AWS attestation sidecar",
             "Build, vet, race-test and scan GCP attestation sidecar",
             legacy_sev_step])
-        self.assertEqual([s["name"] for s in required["trust-page-validation"]["steps"] if s.get("if") == WHOLE], [
-            "Validate import and signer policies with mocked AWS",
-            "Test rollout hold, secondary wave and Azure ACI contracts", "Test deploy gate helpers",
-            "Test custody list publisher", "Rehearse replacement decisions offline",
-            "Test the sealed batches load harness", "Verify the offline collector signature policy",
-            "Verify the attestation dependency lock"])
-        go = next(s for s in required["parent"]["steps"] if s.get("id") == "sidecar-go")
+        go = next(s for s in parent["steps"] if s.get("id") == "sidecar-go")
         self.assertEqual(go["if"], "${{ !cancelled() && steps.scope.outcome == 'success' && " + WHOLE + " }}")
-        self.assertEqual(always["parent"], ["actions/checkout", ask["name"]])
-        self.assertEqual(always["trust-page-validation"], [
-            "actions/checkout", ask["name"], "Lore-Hex/quill-cloud-proxy/.github/actions/setup-uv",
+        self.assertEqual([s.get("name") or s["uses"].split("@")[0] for s in parent["steps"] if "if" not in s],
+                         ["actions/checkout", ask["name"]])
+        # The record's checks run for every pull request, whatever it changes.
+        self.assertFalse({"if", "needs", "continue-on-error", "strategy"} & set(record))
+        for step in record["steps"]:
+            self.assertFalse({"if", "continue-on-error"} & set(step))
+        self.assertEqual(names(record), [
+            "actions/checkout", "Lore-Hex/quill-cloud-proxy/.github/actions/setup-uv",
             "Install locked attestation dependencies in isolation", "Check the published record",
             "Test Stage D publication and streaming gates (offline)",
             "Assert trust page contains no <script> tags", "Assert trust page declares its canonical host",
             "Assert trust page contains no third-party fetches"])
-        record = next(s for s in required["trust-page-validation"]["steps"] if s.get("name") == "Check the published record")
-        self.assertEqual(record["run"].splitlines(), [
+        checks = next(s for s in record["steps"] if s.get("name") == "Check the published record")
+        self.assertEqual(checks["run"].splitlines(), [
             "python3 tools/test_write_trust_artifacts.py",
             "python3 tools/test_capture_plane_measurements.py",
             "python3 tools/test_check_trust_copies.py",
@@ -449,7 +451,7 @@ class RecordOnlyTests(unittest.TestCase):
             "python3 tools/test_custody_list_step.py StageTests."
             "test_real_mandatory_checks_plus_stage_never_publish_lone_main_custody_file",
         ])
-        commands = {s.get("name"): s.get("run") for job in required.values() for s in job["steps"]}
+        commands = {s.get("name"): s.get("run") for job in (parent, record) for s in job["steps"]}
         self.assertEqual(commands["Test Stage D publication and streaming gates (offline)"],
                          "tools/tests/test-stage-d-gates.sh")
         # One of these reads the record. They come first in the script, which
@@ -469,13 +471,177 @@ class RecordOnlyTests(unittest.TestCase):
                 'go build -tags "$CLOUD_TAG" ./...', 'go vet -tags "$CLOUD_TAG" ./...',
                 'go test -count=1 -race -tags "$CLOUD_TAG" ./...',
                 'go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 -tags "$CLOUD_TAG" ./...'])
-        legacy_sev = next(s for s in required["parent"]["steps"] if s.get("name") == legacy_sev_step)
+        legacy_sev = next(s for s in parent["steps"] if s.get("name") == legacy_sev_step)
         self.assertEqual(legacy_sev, {
             "name": legacy_sev_step,
             "if": sidecar_ready,
             "working-directory": "enclave-go/third_party/tinfoil-verifier",
             "run": "go test -count=1 -race -run '^TestValidateLegacySev' ./attestation",
         })
+
+    def test_every_step_of_the_tools_job_runs_in_one_of_its_parts(self) -> None:
+        # A step whose part is not in the matrix would run nowhere, and one
+        # that fails quietly would check nothing.
+        job = self.ci()["trust-tools"]
+        self.assertNotIn("continue-on-error", job)
+        self.assertEqual(set(job["strategy"]), {"fail-fast", "matrix"})
+        self.assertIs(job["strategy"]["fail-fast"], False)
+        self.assertEqual(set(job["strategy"]["matrix"]), {"part"})
+        parts = job["strategy"]["matrix"]["part"]
+        self.assertEqual(len(parts), len(set(parts)))
+        setup, suites, last = job["steps"][:3], job["steps"][3:-1], job["steps"][-1]
+        # The required check wants a word from every part.
+        self.assertEqual(last, {"name": "Say that this part passed", "id": "passed",
+                                "run": """echo '${{ matrix.part }}=passed' >> "$GITHUB_OUTPUT\""""})
+        self.assertEqual(job["outputs"], {part: f"${{{{ steps.passed.outputs.{part} }}}}" for part in parts})
+        self.assertEqual([s.get("name") or s["uses"].split("@")[0] for s in setup], [
+            "actions/checkout", "Lore-Hex/quill-cloud-proxy/.github/actions/setup-uv",
+            "Install locked attestation dependencies in isolation"])
+        self.assertEqual(setup[2], next(s for s in self.ci()["published-record"]["steps"]
+                                        if s.get("name") == setup[2]["name"]))
+        self.assertFalse(any("if" in step for step in setup))
+        self.assertFalse(any("continue-on-error" in step for step in job["steps"]))
+        where = {}
+        for step in suites:
+            part = re.fullmatch(r"matrix\.part == '([a-z]+)'", step["if"])
+            self.assertIsNotNone(part, step["if"])
+            where.setdefault(part[1], []).append(step["name"])
+        self.assertEqual(where, {
+            "rollout": ["Validate import and signer policies with mocked AWS",
+                        "Test rollout hold, secondary wave and Azure ACI contracts"],
+            "reconciler": ["Test the DNS reconciler and the balancer's tooling"],
+            "helpers": ["Test deploy gate helpers"],
+            "custody": ["Test custody list publisher"],
+            "replacement": ["Rehearse replacement decisions offline", "Verify the offline collector signature policy",
+                            "Verify the attestation dependency lock"],
+            "continuity": ["Test the deployment interlock and release continuity",
+                           "Test the sealed batches load harness"]})
+        self.assertCountEqual(where, parts)
+
+    def test_the_required_check_passes_only_if_the_record_and_the_tools_did(self) -> None:
+        job = self.ci()["trust-page-validation"]
+        parts = self.ci()["trust-tools"]["strategy"]["matrix"]["part"]
+        # Skipped, it would count as passed.
+        self.assertEqual(job["if"], "${{ always() }}")
+        self.assertEqual(job["needs"], ["scope", "published-record", "trust-tools"])
+        self.assertNotIn("continue-on-error", job)
+        step, = job["steps"]
+        self.assertEqual({key: value for key, value in step.items() if key not in ("name", "run")}, {
+            "shell": "bash", "env": {
+                "SCOPE": "${{ needs.scope.result }}", "RECORD_ONLY": "${{ needs.scope.outputs.record_only }}",
+                "RECORD": "${{ needs.published-record.result }}", "TOOLS": "${{ needs.trust-tools.result }}",
+                "PARTS": " ".join(f"${{{{ needs.trust-tools.outputs.{part} }}}}" for part in parts)}})
+        results = ("success", "failure", "cancelled", "skipped", "")
+        script, env = step["run"], {"PATH": os.environ["PATH"]}
+        # All of them in one shell: a subshell each, as the step would run.
+        every = " ".join(["passed"] * len(parts))
+        cases = [(scope, record, only, tools, every) for scope in results for record in results
+                 for only in ("true", "false", "") for tools in results]
+        # GitHub calls the parts a success, and one of them never ran.
+        some = [" ".join("" if at == gone else "passed" for at in range(len(parts))) for gone in range(len(parts))]
+        cases += [("success", "success", "false", "success", said) for said in (*some, " " * (len(parts) - 1), "")]
+        cases += [("success", "success", "true", "skipped", " " * (len(parts) - 1))]
+        driver = "".join(
+            f"( set -eo pipefail; SCOPE='{a}' RECORD='{b}' RECORD_ONLY='{c}' TOOLS='{d}' PARTS='{e}'\n{script}\n)"
+            " >/dev/null; echo $?\n" for a, b, c, d, e in cases)
+        done = subprocess.run(["bash", "--noprofile", "--norc", "-s"], input=driver, env=env, capture_output=True,
+                              text=True, timeout=60, check=True)
+        passed = [case for case, code in zip(cases, done.stdout.split(), strict=True) if code == "0"]
+        self.assertCountEqual(passed, [("success", "success", "false", "success", every),
+                                       ("success", "success", "true", "skipped", every),
+                                       ("success", "success", "true", "skipped", " " * (len(parts) - 1))])
+
+    def test_every_go_step_runs_in_one_of_the_parts(self) -> None:
+        job = self.ci()["enclave-go"]
+        matrix = job["strategy"]["matrix"]
+        self.assertEqual(set(matrix), {"tags", "part"})
+        self.assertIs(job["strategy"]["fail-fast"], False)
+        self.assertEqual(matrix["part"], ["checks", "packages-1", "packages-2", "gateway-1", "gateway-2", "gateway-3"])
+        self.assertNotIn("continue-on-error", job)
+        self.assertFalse(any("continue-on-error" in step for step in job["steps"]))
+        tags = re.compile(r"matrix\.tags == '([a-z_,]+)' && |contains\(matrix\.tags, 'llm_multi'\) && ")
+        runs = {}
+        for step in job["steps"][4:]:
+            condition = step["if"]
+            if (only := tags.match(condition)):
+                self.assertIn(only[1] or "cloud_gcp,llm_multi", matrix["tags"])
+                condition = condition[only.end():]
+            runs.setdefault(condition, []).append(step)
+        self.assertEqual(set(runs), {
+            "matrix.part == 'checks'", "matrix.part == 'packages-1'", "matrix.part == 'packages-2'",
+            "startsWith(matrix.part, 'packages-')", "startsWith(matrix.part, 'gateway-')"})
+        self.assertFalse(any("if" in step for step in job["steps"][:4]))
+        # Between them: every package, and every test of the gateway's.
+        others, = runs["startsWith(matrix.part, 'packages-')"]
+        gateway, = runs["startsWith(matrix.part, 'gateway-')"]
+        for step in (others, gateway):
+            self.assertEqual(step["shell"], "bash")
+            self.assertEqual(step["env"], {"PART": "${{ matrix.part }}"})
+        self.assertEqual(self.packages_given(others["run"]), {
+            "packages-1": ["m/internal/batch", "m/internal/batch/sealedfmt", "m/internal/custody", "m/internal/shadowcoord"],
+            "packages-2": ["m/cmd/enclave-tool", "m/internal/batchwise", "m/internal/llm"]})
+        self.assertEqual(gateway["run"].splitlines(), [
+            """tests="$(tools/go_test_part.sh "${PART#gateway-}/3" ./cmd/enclave -race -tags '${{ matrix.tags }}')\"""",
+            """go test -race -tags '${{ matrix.tags }}' -run "$tests" ./cmd/enclave"""])
+
+    def packages_given(self, script: str) -> dict[str, list[str]]:
+        """What each part's step gives `go test`, in a module of eight packages."""
+        self.assertEqual(script.count("${{"), script.count("'${{ matrix.tags }}'"))
+        listing = """#!/bin/bash
+all="cmd/enclave cmd/enclave-tool internal/batch internal/batch/sealedfmt internal/batchwise internal/custody
+     internal/llm internal/shadowcoord"
+command="$1"; shift
+[[ "$1" != -race ]] || shift
+[[ "$1 $2" == "-tags t" ]] || exit 3
+shift 2
+if [[ "$command" == test ]]; then printf '%s\\n' "$@"; exit; fi
+for package in $all; do
+  for pattern in "$@"; do
+    pattern="${pattern#./}"
+    if [[ "$pattern" == ... || "$package" == "${pattern%/...}" || ( "$pattern" == */... && "$package" == "${pattern%...}"* ) ]]; then
+      echo "m/$package"; break
+    fi
+  done
+done
+"""
+        tested = {}
+        with tempfile.TemporaryDirectory() as directory:
+            go = Path(directory) / "go"
+            go.write_text(listing)
+            go.chmod(0o755)
+            for part in ("packages-1", "packages-2"):
+                done = subprocess.run(
+                    ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script.replace("${{ matrix.tags }}", "t")],
+                    env={"PATH": f"{directory}:{os.environ['PATH']}", "PART": part}, capture_output=True, text=True,
+                    timeout=60, check=True)
+                tested[part] = done.stdout.splitlines()
+        return tested
+
+    def test_a_failure_shows_in_every_divided_job_and_ends_no_other_part(self) -> None:
+        divided = {name: job for name, job in self.ci().items() if "matrix" in job.get("strategy", {})}
+        self.assertEqual(set(divided), {"near-transport", "confidential-ai-verifier", "maple-pilot", "enclave-go",
+                                        "trust-tools"})
+        for name, job in divided.items():
+            self.assertIs(job["strategy"].get("fail-fast"), False, name)
+            self.assertNotIn("continue-on-error", job, name)
+            for step in job["steps"]:
+                self.assertNotIn("continue-on-error", step, name)
+
+    def test_the_maple_job_runs_every_step_in_one_of_its_parts(self) -> None:
+        job = self.ci()["maple-pilot"]
+        self.assertEqual(job["strategy"], {"fail-fast": False, "matrix": {"part": ["client", "image"]}})
+        self.assertNotIn("continue-on-error", job)
+        checkout, *steps = job["steps"]
+        self.assertNotIn("if", checkout)
+        self.assertFalse(any("continue-on-error" in step for step in job["steps"]))
+        fresh = " && steps.maple-image.outputs.verified_run == ''"
+        main = " && github.event_name == 'push' && github.ref == 'refs/heads/main'"
+        self.assertEqual([(step["name"], step["if"]) for step in steps], [
+            ("Install pinned Rust toolchain", "matrix.part == 'client'"),
+            ("Check pilot client (no credentials or live requests)", "matrix.part == 'client'"),
+            ("Check for an identical successful protected-main build", "matrix.part == 'image'"),
+            ("Build static encrypted helper for the measured image", "matrix.part == 'image'" + fresh),
+            ("Record fresh static build for later runs", "matrix.part == 'image'" + main + fresh)])
 
 
 def steps_of(job: dict) -> list[str]:

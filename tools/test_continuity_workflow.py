@@ -2293,7 +2293,7 @@ bash() {
             self.assertIn(expected, paths)
         self.assertFalse(any(path.startswith("trust-page") for path in paths))
 
-        steps = self.ci["jobs"]["trust-page-validation"]["steps"]
+        steps = self.ci["jobs"]["trust-tools"]["steps"]
         rehearsal = next(s for s in steps if s.get("name") == "Rehearse replacement decisions offline")
         for line in (
             "python3 -m unittest tools.test_replacement_proof",
@@ -2301,9 +2301,12 @@ bash() {
             "python3 -m unittest tools.test_replacement_journal",
             "python3 -m unittest tools.test_replacement_admission",
             "python3 -m unittest tools.test_replacement_action",
-            "python3 -m unittest tools.test_deployment_interlock tools.test_release_continuity tools.test_continuity_workflow",
         ):
             self.assertIn(line, rehearsal["run"])
+        continuity = next(s for s in steps if s.get("name") == "Test the deployment interlock and release continuity")
+        self.assertEqual(continuity["run"].splitlines(), [
+            "python3 -m unittest tools.test_deployment_interlock tools.test_release_continuity tools.test_continuity_workflow",
+        ])
 
     def test_replacement_hold_and_authority_paths_and_ci_coverage(self) -> None:
         paths = self.on["push"]["paths"]
@@ -2333,7 +2336,7 @@ bash() {
             any(("*" in path or "?" in path) and "replacement_" in path for path in paths)
         )
 
-        steps = self.ci["jobs"]["trust-page-validation"]["steps"]
+        steps = self.ci["jobs"]["trust-tools"]["steps"]
         rehearsal = next(s for s in steps if s.get("name") == "Rehearse replacement decisions offline")
         run_lines = [line.strip() for line in rehearsal["run"].splitlines() if line.strip()]
         self.assertIn(
