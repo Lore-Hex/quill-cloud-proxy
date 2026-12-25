@@ -619,6 +619,31 @@ class WorkflowTests(unittest.TestCase):
         first_secondary = next(i for i, name in enumerate(steps) if name and name.startswith("Roll ") and "us-central1" not in name)
         self.assertLess(steps.index(train.PRIMARY_PROMOTION_STEP), first_secondary)
 
+    def test_only_the_image_builds_may_run_before_the_tests_have_passed(self):
+        jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
+        proceeds = "${{ needs.train.outputs.proceed == 'true' }}"
+        # A run that yields must not hold the queue with a build of 20 minutes.
+        self.assertEqual(jobs["qualify-image"]["needs"], ["gate-on-ci", "train"])
+        self.assertEqual(jobs["qualify-image"]["if"], proceeds)
+        self.assertEqual(jobs["qualify-image"]["permissions"], {"contents": "read"})
+        self.assertNotIn("secrets", jobs["qualify-image"])
+        # The first job that pushes, tags, signs or deploys. Its `if` has no status
+        # function, so GitHub runs it only when all of these have succeeded.
+        release = jobs["build-and-release"]
+        self.assertEqual(release["needs"], ["test", "gate-on-ci", "train", "qualify-image"])
+        self.assertEqual(release["if"], proceeds)
+        # Every other job comes after that one.
+        early = {"gate-on-ci", "test", "train", "qualify-image", "build-and-release"}
+
+        def before(name):
+            needs = jobs[name].get("needs", [])
+            needs = [needs] if isinstance(needs, str) else needs
+            return set(needs).union(*(before(need) for need in needs)) if needs else set()
+
+        for name in set(jobs) - early:
+            with self.subTest(name):
+                self.assertIn("build-and-release", before(name))
+
     def test_train_job_can_only_read(self):
         self.assertEqual(self.jobs["train"]["permissions"], {"actions": "read", "contents": "read"})
         self.assertIn("superseded_rollout.py decide", self.jobs["train"]["steps"][-1]["run"])
