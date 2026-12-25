@@ -81,17 +81,24 @@ func tunnelHandler(ctx context.Context, dial func(uint32) (net.Conn, error)) htt
 // connection serves many requests, so it has no limit as a whole.
 const tunnelIdle = 10 * time.Minute
 
+// tunnelStuck is how long one piece may take to get out. A side that closed while
+// a piece for the other was stuck shows only then.
+const tunnelStuck = time.Minute
+
 // splice copies what the helper sends (in) to out, which writes to upstream, and
 // upstream's answers to conn, until one side ends or neither says anything.
 func splice(conn net.Conn, in io.Reader, upstream net.Conn, out io.Writer) {
 	alive := func() {
 		deadline := time.Now().Add(tunnelIdle)
-		_ = conn.SetDeadline(deadline)
-		_ = upstream.SetDeadline(deadline)
+		_ = conn.SetReadDeadline(deadline)
+		_ = upstream.SetReadDeadline(deadline)
 	}
 	alive()
-	copyAll := func(to io.Writer, from io.Reader) {
-		_, _ = io.Copy(aliveWriter{to, alive}, onlyReader{from})
+	copyAll := func(side net.Conn, to io.Writer, from io.Reader) {
+		_, _ = io.Copy(pieceWriter{to, func() {
+			alive()
+			_ = side.SetWriteDeadline(time.Now().Add(tunnelStuck))
+		}}, onlyReader{from})
 		// Both: the other copy may be waiting for either.
 		_ = conn.Close()
 		_ = upstream.Close()
@@ -99,20 +106,20 @@ func splice(conn net.Conn, in io.Reader, upstream net.Conn, out io.Writer) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		copyAll(out, in)
+		copyAll(upstream, out, in)
 	}()
-	copyAll(conn, upstream)
+	copyAll(conn, conn, upstream)
 	<-done
 }
 
-// aliveWriter notes each piece before it goes on.
-type aliveWriter struct {
+// pieceWriter notes each piece before it goes on.
+type pieceWriter struct {
 	io.Writer
-	alive func()
+	note func()
 }
 
-func (w aliveWriter) Write(piece []byte) (int, error) {
-	w.alive()
+func (w pieceWriter) Write(piece []byte) (int, error) {
+	w.note()
 	return w.Writer.Write(piece)
 }
 

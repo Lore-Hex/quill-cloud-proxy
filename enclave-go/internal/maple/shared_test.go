@@ -370,8 +370,9 @@ func TestStuckSharedHelperIsRetired(t *testing.T) {
 		{"no answer until its time was over", -time.Second, sharedSilentTime, ErrInvalidAdapterStatus, true, true},
 		{"none before its client left", -time.Second, sharedSilentTime - 1, ErrInvalidAdapterStatus, true, false},
 		{"an answer to another one", time.Second, sharedSilentTime, ErrResponseStartTimeout, false, false},
+		{"an answer to another one, and then none", time.Second, sharedSilentTime + time.Second, ErrResponseStartTimeout, false, true},
 		{"not taken", time.Second, sharedInputTime, ErrAdapterUnavailable, false, true},
-		{"not taken before it ended", time.Second, time.Minute, ErrAdapterUnavailable, true, false},
+		{"not taken before it ended", time.Second, sharedSilentTime, ErrAdapterUnavailable, true, false},
 		// The front would refuse a new helper too, which would not know that this
 		// one was refused just before.
 		{"front refused", -time.Second, time.Minute, ErrAttestationRejected, false, false},
@@ -483,16 +484,25 @@ func TestTunnelEndsWhenItIsQuiet(t *testing.T) {
 // TestTunnelEndsWithEitherSide: also while a piece cannot get out on the other.
 func TestTunnelEndsWithEitherSide(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		for _, closes := range []string{"helper", "front", "front, with both stuck"} {
+		for closes, want := range map[string]time.Duration{
+			"helper": 0,
+			// A front that closes shows only once a copy reads or writes there, and so
+			// does a helper.
+			"front":                        tunnelStuck,
+			"front, with both stuck":       0,
+			"helper, with its piece stuck": tunnelStuck,
+		} {
 			helper, conn := net.Pipe()
 			upstream, front := net.Pipe()
 			ended := make(chan struct{})
 			go func() { splice(conn, conn, upstream, upstream); close(ended) }()
-			if closes == "helper" {
+			if strings.HasPrefix(closes, "helper") {
 				_, _ = helper.Write([]byte("nobody reads this"))
 				synctest.Wait()
-				go func() { _, _ = front.Write([]byte("an answer")) }()
-				synctest.Wait()
+				if closes == "helper" {
+					go func() { _, _ = front.Write([]byte("an answer")) }()
+					synctest.Wait()
+				}
 				_ = helper.Close()
 			} else {
 				_, _ = front.Write([]byte("nobody reads this"))
@@ -504,9 +514,8 @@ func TestTunnelEndsWithEitherSide(t *testing.T) {
 			}
 			began := time.Now()
 			<-ended
-			// A front that closes shows only once a copy reads or writes there.
-			if waited := time.Since(began); closes != "front" && waited != 0 || waited > tunnelIdle {
-				t.Fatalf("%s closed, and the tunnel went on for %s", closes, waited)
+			if waited := time.Since(began); waited != want {
+				t.Fatalf("%s closed, and the tunnel went on for %s, want %s", closes, waited, want)
 			}
 			_, _, _ = helper.Close(), front.Close(), upstream.Close()
 		}

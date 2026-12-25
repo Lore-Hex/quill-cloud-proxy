@@ -184,11 +184,17 @@ func (a *sharedAdapter) note(helper *sharedHelper, began time.Time, err error, g
 		return
 	}
 	gone = gone || errors.Is(err, ErrResponseStartTimeout)
-	if gone && !helper.answered.After(began) && (helper.silent.IsZero() || began.Before(helper.silent)) {
-		helper.silent = began
+	if gone {
+		since := began
+		if helper.answered.After(began) {
+			since = helper.answered
+		}
+		if helper.silent.IsZero() || since.Before(helper.silent) {
+			helper.silent = since
+		}
 	}
 	stuck := errors.Is(err, ErrAdapterUnavailable) && !gone ||
-		gone && !helper.silent.IsZero() && time.Since(helper.silent) >= sharedSilentTime
+		gone && time.Since(helper.silent) >= sharedSilentTime
 	if a.current == helper && stuck {
 		a.current, helper.retired = nil, true
 		logShared("retired")

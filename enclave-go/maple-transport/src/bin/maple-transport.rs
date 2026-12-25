@@ -318,10 +318,12 @@ async fn serve_one(stream: UnixStream, upstream: &impl Upstream) {
     let answered = async {
         let result = match timeout(Duration::from_secs(30), read_request(&mut from)).await {
             Ok(Ok(request)) => tokio::select! {
-                result = upstream.answer(request, &mut to) => result,
+                biased;
                 // Nothing follows a request. The gateway closed the connection,
-                // and dropping the answer ends the request at Maple.
+                // and dropping the answer ends the request at Maple. This comes
+                // first, so that nothing is sent for one that has ended already.
                 _ = from.read_u8() => return,
+                result = upstream.answer(request, &mut to) => result,
             },
             Ok(Err(reason)) => Err(reason),
             Err(_) => Err("request_read_failed"),
@@ -358,13 +360,12 @@ fn listening() -> Option<(std::os::unix::net::UnixListener, u32)> {
 
 /// Tells the gateway about each new session, for its log.
 async fn report_sessions(maple: Arc<Maple>) {
-    let mut last = None;
+    let mut told = 0;
     loop {
-        if let Ok(Some(id)) = maple.client.get_session_id() {
-            if last.replace(id) != Some(id) {
-                let mut out = std::io::stdout().lock();
-                let _ = out.write_all(b"session\n").and_then(|_| out.flush());
-            }
+        while told < maple.client.sessions_opened() {
+            told += 1;
+            let mut out = std::io::stdout().lock();
+            let _ = out.write_all(b"session\n").and_then(|_| out.flush());
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
@@ -723,6 +724,20 @@ mod tests {
         stream.read_exact(&mut [0; 19]).await.unwrap();
         drop(stream);
         at.cut_off.recv().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_is_closed_already_sends_nothing() {
+        let (sender, mut answered) = tokio::sync::mpsc::unbounded_channel();
+        let echo = Echo { cut_off: sender };
+        for _ in 0..50 {
+            let (mut ours, theirs) = UnixStream::pair().unwrap();
+            ours.write_u32(4).await.unwrap();
+            ours.write_all(b"hang").await.unwrap();
+            drop(ours);
+            serve_one(theirs, &echo).await;
+        }
+        assert!(answered.try_recv().is_err(), "Maple was asked");
     }
 
     #[tokio::test]

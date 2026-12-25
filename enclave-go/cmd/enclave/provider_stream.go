@@ -313,8 +313,13 @@ func invokeProviderStream(
 			// later plain-TLS fallback that actually serves the response.
 			ctx = llm.WithUpstreamVerification(ctx, "", time.Time{}, time.Time{})
 			attemptCtx, cancelAttempt := context.WithCancel(ctx)
+			var noTurn atomic.Bool
 			if option.Provider == "maple" {
-				attemptCtx = maple.WithOwnSessionTurn(attemptCtx, func() error { return ownMapleSession(ctx) })
+				attemptCtx = maple.WithOwnSessionTurn(attemptCtx, func() error {
+					err := ownMapleSession(ctx)
+					noTurn.Store(err != nil)
+					return err
+				})
 			}
 			var ttfbFired atomic.Bool
 			ttfbTimer := time.AfterFunc(attemptBudget, func() {
@@ -374,7 +379,8 @@ func invokeProviderStream(
 				invokeCtx, sends = sendcheck.WithWatch(invokeCtx)
 			}
 			err = redactError(br.InvokeStreaming(invokeCtx, req, anthropicReq, candidateWriter, option))
-			withheld := sends.HeldBack() && candidateWriter.BytesWritten() == 0
+			// Kept back here: Maple was not asked, whatever the adapter noted.
+			withheld := (sends.HeldBack() || noTurn.Load()) && candidateWriter.BytesWritten() == 0
 			if authorization.AuctionGranted() {
 				// ctx and not attemptCtx: the wait for the first output ends
 				// attemptCtx alone, and a provider that sent nothing in that

@@ -245,7 +245,7 @@ What changes and what does not:
   per session, before anything is sent on it, and no longer once per request.
   Requests that wait for a new session share one try to open it, which has 20
   seconds and goes on if the request that began it ends. If it fails, so do they
-  and those of the next 4 seconds. Every request still brings its own credential
+  and those of the next 4 seconds. A helper tries at most 15 times a minute. Every request still brings its own credential
   and its workspace's provider-cache root, inside the encrypted envelope:
   workspaces share the session and never a provider cache
   (`sdk-dependencies.patch` lets the SDK take a root per request; its tests check

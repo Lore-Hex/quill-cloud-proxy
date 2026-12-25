@@ -92,6 +92,7 @@ func TestMapleMeasuredHelperRejectsFakeCredential(t *testing.T) {
 	if os.Getenv("TR_MAPLE_IMAGE_TEST") != "1" {
 		t.Skip("requires isolated image harness and live attestation endpoint")
 	}
+	t.Cleanup(func() { stopShared(shared) })
 	for _, checked := range []bool{false, true} {
 		ctx, cancel := context.WithTimeout(t.Context(), 150*time.Second)
 		defer cancel()
@@ -116,6 +117,17 @@ func TestMapleMeasuredHelperRejectsFakeCredential(t *testing.T) {
 	}
 }
 
+// stopShared ends the helper of a, if any. Nothing of it is logged after that.
+func stopShared(a *sharedAdapter) {
+	a.mu.Lock()
+	helper := a.current
+	a.mu.Unlock()
+	if helper != nil {
+		helper.stop()
+		<-helper.ended
+	}
+}
+
 // TestMapleMeasuredHelperSharesOneSession: like the test above, but many requests
 // at once and one after the other, with one helper that opens one session.
 func TestMapleMeasuredHelperSharesOneSession(t *testing.T) {
@@ -125,6 +137,10 @@ func TestMapleMeasuredHelperSharesOneSession(t *testing.T) {
 	previous, events := logShared, make(chan string, 64)
 	logShared = func(event string) { events <- event }
 	a := &sharedAdapter{launch: startShared}
+	t.Cleanup(func() {
+		stopShared(a)
+		logShared = previous
+	})
 	ask := func() {
 		body := []byte(`{"model":"deepseek-v4-1-flash-1017-uncensored","messages":[{"role":"user","content":"PONG"}],"max_tokens":1,"stream":true}`)
 		status, response, err := a.start(t.Context(), "deliberately-invalid-maple-key", "isolated-image-test", body, noOther(t))
@@ -147,12 +163,6 @@ func TestMapleMeasuredHelperSharesOneSession(t *testing.T) {
 	if t.Failed() {
 		return // and there may never be a session to wait for
 	}
-	a.mu.Lock()
-	helper := a.current
-	a.mu.Unlock()
-	if helper == nil {
-		t.Fatal("the shared helper is gone")
-	}
 	// The helper reports a session within about a second, unless it ends first.
 	next := func(count int) (got []string) {
 		late := time.After(20 * time.Second)
@@ -169,8 +179,7 @@ func TestMapleMeasuredHelperSharesOneSession(t *testing.T) {
 	if got := next(2); got[0] != "started" || got[1] != "session" {
 		t.Fatalf("events %q, want one start and one session", got)
 	}
-	helper.stop()
-	<-helper.ended
+	stopShared(a)
 	ask()
 	if t.Failed() {
 		return
@@ -178,9 +187,7 @@ func TestMapleMeasuredHelperSharesOneSession(t *testing.T) {
 	if got := next(3); got[0] != "ended" || got[1] != "started" || got[2] != "session" {
 		t.Fatalf("events %q after the helper ended, want another start and session", got)
 	}
-	a.current.stop()
-	<-a.current.ended
-	logShared = previous
+	stopShared(a)
 	if len(events) != 0 {
 		t.Fatalf("%d more events, the first is %q", len(events), <-events)
 	}

@@ -364,8 +364,10 @@ func TestATryWithoutASharedSessionTakesATurnForItsOwn(t *testing.T) {
 		if left := leaveNoOwnMapleTurn(); left != 11 {
 			t.Fatalf("%d turns left for items, want 11", left)
 		}
-		if err := ask(itemOfABatch(t.Context())); err == nil || alone.opened != 2 {
-			t.Fatalf("err = %v with %d sessions opened, want a refusal and 2", err, alone.opened)
+		for range 5 { // the last ones only if this opens no circuit
+			if err := ask(itemOfABatch(t.Context())); !errors.Is(err, maple.ErrCapacityExhausted) || alone.opened != 2 {
+				t.Fatalf("err = %v with %d sessions opened, want a refusal and 2", err, alone.opened)
+			}
 		}
 		if err := ask(t.Context()); err != nil || alone.opened != 3 {
 			t.Fatalf("err = %v with %d sessions opened, want 3", err, alone.opened)

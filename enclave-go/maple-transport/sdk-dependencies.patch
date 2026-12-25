@@ -29,14 +29,25 @@
      inference_send_budget: Option<&'a InferenceSendBudget>,
  }
  
-@@ -259,13 +261,22 @@
-         formatter.write_str("TransportV2CacheNamespaceRoot([REDACTED])")
+@@ -260,12 +262,34 @@
      }
  }
-+
-+/// TrustedRouter patch: at most 15 tries to open a session fail in a minute.
-+const SESSION_RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(4);
  
++/// TrustedRouter patch: how long nobody tries again after a failure.
++const SESSION_RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(4);
++
++/// TrustedRouter patch: at most this many tries to open a session in this time.
++const SESSIONS_IN_WINDOW: usize = 15;
++const SESSION_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
++
++/// TrustedRouter patch: the tries to open a session.
++#[derive(Default)]
++struct SessionTries {
++    last: Vec<std::time::Instant>,
++    failed: Option<(std::time::Instant, bool)>, // the last one; whether the front was refused
++    opened: u64,
++}
++
 +/// TrustedRouter patch: for the attestation and its check. Others wait for it.
 +const SESSION_OPEN_TIME: std::time::Duration = std::time::Duration::from_secs(20);
 +
@@ -45,44 +56,47 @@
      refresh_lock: Mutex<()>,
 -    session_gate: Mutex<()>,
 +    session_gate: Arc<Mutex<()>>,
-+    // TrustedRouter patch: see share_session_failure.
-+    session_failure: Arc<std::sync::Mutex<Option<(std::time::Instant, bool)>>>,
++    // TrustedRouter patch: see may_open_session.
++    session_tries: Arc<std::sync::Mutex<SessionTries>>,
 +    session_retry_after: std::time::Duration,
++    session_window: std::time::Duration,
      transport_session: TransportSessionSlot,
 -    transport_v2: TransportV2Client,
 +    transport_v2: Arc<TransportV2Client>,
      cache_namespace_root: TransportV2CacheNamespaceRoot,
  }
  
-@@ -808,9 +819,11 @@
+@@ -808,9 +832,12 @@
          Ok(Self {
              session_manager: SessionManager::new(),
              refresh_lock: Mutex::new(()),
 -            session_gate: Mutex::new(()),
 +            session_gate: Arc::new(Mutex::new(())),
-+            session_failure: Arc::new(std::sync::Mutex::new(None)),
++            session_tries: Arc::default(),
 +            session_retry_after: SESSION_RETRY_AFTER,
++            session_window: SESSION_WINDOW,
              transport_session: Arc::new(RwLock::new(None)),
 -            transport_v2,
 +            transport_v2: Arc::new(transport_v2),
              cache_namespace_root: TransportV2CacheNamespaceRoot::generate()?,
          })
      }
-@@ -844,9 +857,11 @@
+@@ -844,9 +871,12 @@
          Ok(Self {
              session_manager: SessionManager::new_with_api_key(api_key),
              refresh_lock: Mutex::new(()),
 -            session_gate: Mutex::new(()),
 +            session_gate: Arc::new(Mutex::new(())),
-+            session_failure: Arc::new(std::sync::Mutex::new(None)),
++            session_tries: Arc::default(),
 +            session_retry_after: SESSION_RETRY_AFTER,
++            session_window: SESSION_WINDOW,
              transport_session: Arc::new(RwLock::new(None)),
 -            transport_v2,
 +            transport_v2: Arc::new(transport_v2),
              cache_namespace_root: TransportV2CacheNamespaceRoot::generate()?,
          })
      }
-@@ -1053,28 +1068,63 @@
+@@ -1053,28 +1083,84 @@
              self.clear_transport_session_if(&session)?;
          }
  
@@ -94,7 +108,7 @@
              }
              self.clear_transport_session_if(&session)?;
          }
-+        self.share_session_failure()?;
++        self.may_open_session()?;
  
 -        let session = Arc::new(
 -            self.transport_v2
@@ -112,7 +126,7 @@
 +        // session for all can end without the next one opening another.
 +        let transport_v2 = Arc::clone(&self.transport_v2);
 +        let transport_session = Arc::clone(&self.transport_session);
-+        let session_failure = Arc::clone(&self.session_failure);
++        let session_tries = Arc::clone(&self.session_tries);
 +        let opening = tokio::spawn(async move {
 +            let _gate = gate;
 +            let established = tokio::time::timeout(SESSION_OPEN_TIME, async {
@@ -121,11 +135,12 @@
 +            .await
 +            .map_err(|_| Error::Session("no session within the time for it".to_string()))
 +            .and_then(|established| established.map_err(transport_error));
-+            if let Ok(mut failure) = session_failure.lock() {
-+                *failure = established.as_ref().err().map(|error| {
++            if let Ok(mut tries) = session_tries.lock() {
++                tries.failed = established.as_ref().err().map(|error| {
 +                    let refused = matches!(error, Error::AttestationVerificationFailed(_));
 +                    (std::time::Instant::now(), refused)
 +                });
++                tries.opened += u64::from(established.is_ok());
 +            }
 +            let session = Arc::new(established?);
 +            let mut current = transport_session.write().map_err(|_| {
@@ -139,27 +154,47 @@
 +            .map_err(|_| Error::Session("the opening of a session ended".to_string()))?
      }
  
-+    /// TrustedRouter patch: the failure to open a session, for a while after it.
++    /// TrustedRouter patch: takes a turn to try to open a session.
 +    ///
 +    /// The server limits how many sessions an address may open. Requests that
 +    /// waited while one of them failed to open a session, or that come right
-+    /// after it, must not each try again.
-+    fn share_session_failure(&self) -> Result<()> {
-+        let failure = self.session_failure.lock().ok().and_then(|last| *last);
-+        match failure {
-+            Some((at, refused)) if at.elapsed() < self.session_retry_after => Err(if refused {
-+                Error::AttestationVerificationFailed("refused just before".to_string())
-+            } else {
-+                Error::Session("no session could be opened just before".to_string())
-+            }),
-+            _ => Ok(()),
++    /// after it, must not each try again. And if the server takes the handshakes
++    /// and then does not know the sessions, that has a limit as well.
++    fn may_open_session(&self) -> Result<()> {
++        let mut tries = self
++            .session_tries
++            .lock()
++            .map_err(|_| Error::Session("session tries are unavailable".to_string()))?;
++        match tries.failed {
++            Some((at, true)) if at.elapsed() < self.session_retry_after => {
++                return Err(Error::AttestationVerificationFailed(
++                    "refused just before".to_string(),
++                ));
++            }
++            Some((at, false)) if at.elapsed() < self.session_retry_after => {
++                return Err(Error::Session(
++                    "no session could be opened just before".to_string(),
++                ));
++            }
++            _ => {}
 +        }
++        tries.last.retain(|at| at.elapsed() < self.session_window);
++        if tries.last.len() >= SESSIONS_IN_WINDOW {
++            return Err(Error::Session("too many sessions were opened".to_string()));
++        }
++        tries.last.push(std::time::Instant::now());
++        Ok(())
++    }
++
++    /// TrustedRouter patch: how many sessions this client has opened.
++    pub fn sessions_opened(&self) -> u64 {
++        self.session_tries.lock().map_or(0, |tries| tries.opened)
 +    }
 +
      fn current_transport_session(&self) -> Result<Option<Arc<TransportV2Session>>> {
          self.transport_session
              .read()
-@@ -1207,6 +1257,7 @@
+@@ -1207,6 +1293,7 @@
              auth,
              LogicalRequestOptions {
                  include_cache_namespace,
@@ -167,7 +202,7 @@
                  inference_send_budget: None,
              },
          )
-@@ -1233,7 +1284,12 @@
+@@ -1233,7 +1320,12 @@
              .transpose()
              .map_err(transport_error)?;
          let cache_namespace_root = (options.include_cache_namespace && credential.is_some())
@@ -181,12 +216,10 @@
          let request = LogicalRequest::new(
              credential,
              cache_namespace_root,
-@@ -1413,6 +1469,32 @@
-         };
-         self.send_inference_request_with_auth(request, credential, InferenceSendBudget::new(2)?)
+@@ -1415,11 +1507,48 @@
              .await
-+    }
-+
+     }
+ 
 +    /// TrustedRouter patch: sends one inference request with its own API key,
 +    /// provider-cache namespace root and send budget.
 +    ///
@@ -211,28 +244,28 @@
 +            Some(cache_namespace_root),
 +        )
 +        .await
-     }
- 
++    }
++
      async fn send_inference_request_with_auth(
-@@ -1421,6 +1503,17 @@
-         auth: ResolvedAuth,
-         send_budget: InferenceSendBudget,
-     ) -> Result<InferenceResponse> {
++        &self,
++        request: InferenceRequest,
++        auth: ResolvedAuth,
++        send_budget: InferenceSendBudget,
++    ) -> Result<InferenceResponse> {
 +        self.send_inference_request_with_auth_and_root(request, auth, send_budget, None)
 +            .await
 +    }
 +
 +    async fn send_inference_request_with_auth_and_root(
-+        &self,
-+        request: InferenceRequest,
-+        auth: ResolvedAuth,
-+        send_budget: InferenceSendBudget,
+         &self,
+         request: InferenceRequest,
+         auth: ResolvedAuth,
+         send_budget: InferenceSendBudget,
 +        cache_namespace_root: Option<&TransportV2CacheNamespaceRoot>,
-+    ) -> Result<InferenceResponse> {
+     ) -> Result<InferenceResponse> {
          let (parts, body) = request.into_parts();
          if parts.uri.scheme().is_some() || parts.uri.authority().is_some() {
-             return Err(Error::Configuration(
-@@ -1464,6 +1557,7 @@
+@@ -1464,6 +1593,7 @@
                  auth,
                  LogicalRequestOptions {
                      include_cache_namespace: true,
@@ -242,7 +275,7 @@
              )
 --- a/src/client/recovery_tests.rs
 +++ b/src/client/recovery_tests.rs
-@@ -800,4 +800,154 @@
+@@ -800,4 +800,194 @@
          client.get_models().await,
          Err(Error::InvalidResponse(_))
      ));
@@ -396,6 +429,46 @@
 +    answer.send(()).unwrap();
 +    client.ensure_transport_session().await.unwrap();
 +    assert_eq!(opened.load(Ordering::SeqCst), 1);
++}
++
++/// TrustedRouter patch: a server that takes every handshake and then does not
++/// know the session gets a limited number of them.
++#[tokio::test]
++async fn sessions_that_the_server_forgets_are_not_opened_again_and_again() {
++    let server = MockServer::start().await;
++    let opened = std::sync::Arc::new(AtomicUsize::new(0));
++    let calls = std::sync::Arc::clone(&opened);
++    let responder = SessionResponder {
++        server_secret: [0x91; 32],
++        state: Some(TestV2ServerState::new()),
++        delay: None,
++    };
++    Mock::given(method("POST"))
++        .and(path("/v2/session"))
++        .respond_with(move |request: &Request| {
++            calls.fetch_add(1, Ordering::SeqCst);
++            responder.respond(request)
++        })
++        .mount(&server)
++        .await;
++    Mock::given(method("POST"))
++        .and(path("/v2/request"))
++        .respond_with(recovery_response("session_not_found"))
++        .mount(&server)
++        .await;
++    let mut client = OpenSecretClient::new(server.uri()).unwrap();
++    client.session_window = Duration::from_secs(3600);
++    for _ in 0..30 {
++        let request = http::Request::builder()
++            .method("POST")
++            .uri("/v1/chat/completions")
++            .body(Bytes::from_static(b"{}"))
++            .unwrap();
++        let sent = client.send_inference_request_with_api_key(request, "key".to_string());
++        assert!(sent.await.is_err());
++    }
++    assert_eq!(opened.load(Ordering::SeqCst), SESSIONS_IN_WINDOW);
++    assert_eq!(client.sessions_opened(), SESSIONS_IN_WINDOW as u64);
 +}
 --- a/src/transport_v2/client.rs
 +++ b/src/transport_v2/client.rs
