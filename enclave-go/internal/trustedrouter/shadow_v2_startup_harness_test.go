@@ -270,16 +270,17 @@ func TestStartupAdmission(t *testing.T) {
 	}
 }
 func TestStartupDoesNotDelay(t *testing.T) {
-	h, _, _, _ := startupFixture(t)
-	release := make(chan struct{})
-	finished := make(chan struct{})
-	defer close(release)
-	go func() { h.launch(func() { <-release }); close(finished) }()
-	select {
-	case <-finished:
-	case <-time.After(2 * time.Minute):
-		t.Fatal("harness blocked startup")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		h, _, _, _ := startupFixture(t)
+		release := make(chan struct{})
+		time.AfterFunc(time.Hour, func() { close(release) })
+		started := time.Now()
+		h.launch(func() { <-release })
+		if waited := time.Since(started); waited != 0 {
+			t.Fatalf("harness blocked startup for %s", waited)
+		}
+		<-release
+	})
 }
 func TestStartupRace(t *testing.T) {
 	h, d, m, _ := startupFixture(t)

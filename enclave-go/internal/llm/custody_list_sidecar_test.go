@@ -1,12 +1,13 @@
 package llm
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
 	"net/http"
-	"net/http/httptrace"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -74,6 +75,7 @@ func startFakeCustodySidecar(t *testing.T, handler http.HandlerFunc) *fakeCustod
 		fake.mu.Lock()
 		fake.method, fake.path, fake.contentType, fake.body = r.Method, r.URL.Path, r.Header.Get("Content-Type"), string(body)
 		fake.mu.Unlock()
+		r.Body = io.NopCloser(bytes.NewReader(body)) // for a handler that reads it too
 		handler(w, r)
 	})}
 	go func() { _ = server.Serve(countingListener{Listener: listener, accepted: &fake.connections}) }()
@@ -399,9 +401,13 @@ func TestVerifyCustodyListWithSidecarDoesNotWaitForAQuietSidecar(t *testing.T) {
 	for name, begins := range map[string]bool{"before its answer": false, "inside its answer": true} {
 		t.Run(name, func(t *testing.T) {
 			release := make(chan struct{})
-			requests := make(chan struct{}, 16)
+			var asked sync.Map // the documents the sidecar was asked about: one for each try
 			startFakeCustodySidecar(t, func(w http.ResponseWriter, r *http.Request) {
-				requests <- struct{}{}
+				var request custodyListSidecarRequest
+				if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+					t.Error(err)
+				}
+				asked.Store(string(request.Document), true)
 				if begins {
 					_, _ = io.WriteString(w, custodyListTestAnswer[:20])
 					w.(http.Flusher).Flush()
@@ -416,24 +422,23 @@ func TestVerifyCustodyListWithSidecarDoesNotWaitForAQuietSidecar(t *testing.T) {
 				if custodyListSidecarLimit > 2*time.Minute {
 					t.Fatal("the check never got as far as the sidecar")
 				}
-				answers := make(chan struct{}, 1)
-				ctx := httptrace.WithClientTrace(context.Background(), &httptrace.ClientTrace{
-					GotFirstResponseByte: func() { answers <- struct{}{} },
-				})
+				document := "tried for " + custodyListSidecarLimit.String()
 				done := make(chan error, 1)
 				go func() {
-					_, err := VerifyCustodyListWithSidecar(ctx, []byte("a"), []byte("b"))
+					_, err := VerifyCustodyListWithSidecar(context.Background(), []byte(document), []byte("b"))
 					done <- err
 				}()
+				var err error
 				select {
-				case err := <-done:
-					if !errors.Is(err, context.DeadlineExceeded) {
-						t.Fatalf("err = %v, want the time limit", err)
-					}
+				case err = <-done:
 				case <-time.After(custodyListSidecarLimit + 2*time.Minute):
 					t.Fatal("the check goes on without an end")
 				}
-				if (begins && len(answers) == 1) || (!begins && len(requests) > 0) {
+				if !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("err = %v, want the time limit", err)
+				}
+				inAnswer := strings.HasPrefix(err.Error(), "custody list: read sidecar answer: ")
+				if _, taken := asked.Load(document); taken && inAnswer == begins {
 					return
 				}
 			}

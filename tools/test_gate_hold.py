@@ -750,9 +750,10 @@ class Library(unittest.TestCase):
         self.assertIn("rc=124\n", done.stdout, done.stderr)
         self.assertIn("attributed to the gateway", done.stderr)
         self.assertEqual(shape(log)[0], "us")
-        # The cap, and up to a second for each call or gate it stopped: never the 2 x 12 s of hanging.
+        # The cap, and then up to a second for each of the four commands it stops: both
+        # triggers, the lane read and the gate. Never even one trigger's 12 s of hanging.
         self.assertGreaterEqual(self.took, 3)
-        self.assertLessEqual(self.took, 6)
+        self.assertLessEqual(self.took, 3 + 4)
 
     def test_a_trigger_deaf_to_term_is_killed_after_a_short_grace(self) -> None:
         """gcloud has nothing to clean up: 5 s after TERM, not an attempt's 30."""

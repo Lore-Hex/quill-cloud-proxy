@@ -302,6 +302,7 @@ class GoToolchainPinsTest(unittest.TestCase):
         download = steps.pop(0)
         self.assertEqual(download["run"].splitlines(), [
             '"$GITHUB_WORKSPACE/tools/ci-fetch.sh" go mod download',
+            'git ls-files --error-unmatch go.mod go.sum  # a missing one would be made anew, and git diff does not show a new file',
             'git diff --exit-code -- go.mod go.sum  # the download would mend them, and hide that they need it',
             '"$GITHUB_WORKSPACE/tools/ci-fetch.sh" go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 -version',
         ])

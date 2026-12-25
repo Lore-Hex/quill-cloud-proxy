@@ -163,8 +163,8 @@ func testStageDBootRegistrationRecoversAfterInitialMintFailure(t *testing.T) {
 		}
 		return BootRegistrationEvidence{Attestation: "recovered", AttestationKind: "gcp-cs-jwt"}
 	})
-	// The first retry comes at a random moment of the base delay.
-	most := bootRegistrationRetryPolicy().baseDelay
+	// The first retry comes at a random moment of the first five seconds.
+	const most = 5 * time.Second
 	select {
 	case <-registered:
 	case <-time.After(most + time.Nanosecond):
