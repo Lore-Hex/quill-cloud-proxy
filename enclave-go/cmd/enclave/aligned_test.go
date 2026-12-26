@@ -82,6 +82,18 @@ func TestAlignedModelsListsOnlyMarkedRows(t *testing.T) {
 	}
 }
 
+func TestAlignedModelsNamesOnlyAlignedPoolMembers(t *testing.T) {
+	gateway := alignedCatalog(t, `{"data":[`+
+		`{"id":"trustedrouter/eu","name":"EU","trustedrouter":{"aligned":true,"tier":1,"auto_candidates":["lab/good","x/uncensored","x/unlisted"]}},`+
+		`{"id":"lab/good","trustedrouter":{"aligned":true,"auto_candidates":null}},`+
+		`{"id":"x/uncensored","trustedrouter":{"aligned":false}}]}`)
+	const want = `{"data":[{"id":"trustedrouter/eu","name":"EU","trustedrouter":{"aligned":true,"auto_candidates":["lab/good"],"tier":1}},` +
+		`{"id":"lab/good","trustedrouter":{"aligned":true,"auto_candidates":null}}]}`
+	if got := strings.TrimSpace(httpBody(t, getModels(gateway, "/v1/aligned/models"))); got != want {
+		t.Fatalf("got %s", got)
+	}
+}
+
 func TestAlignedModelsFailsWhenTheControlPlaneMarksNone(t *testing.T) {
 	out := getModels(alignedCatalog(t, `{"data":[{"id":"x/unmarked"}]}`), "/v1/aligned/models")
 	if !strings.Contains(out, "503") || strings.Contains(out, "x/unmarked") {

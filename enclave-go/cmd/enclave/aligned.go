@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -35,8 +36,9 @@ func alignedRoute(method, path string) (route string, aligned, ok bool) {
 }
 
 // filterAlignedModels keeps the rows of a public model list that the control
-// plane marks as aligned. A list without one such row is an error, never an
-// empty or a complete list: it comes from a control plane without the mark.
+// plane marks as aligned, and in a routing pool's row the members it marks. A
+// list without one such row is an error, never an empty or a complete list: it
+// comes from a control plane without the mark.
 func filterAlignedModels(body []byte) ([]byte, error) {
 	var envelope map[string]json.RawMessage
 	if err := json.Unmarshal(body, &envelope); err != nil {
@@ -47,8 +49,10 @@ func filterAlignedModels(body []byte) ([]byte, error) {
 		return nil, err
 	}
 	kept := make([]json.RawMessage, 0, len(rows))
+	aligned := make(map[string]bool, len(rows))
 	for _, row := range rows {
 		var model struct {
+			ID            string `json:"id"`
 			TrustedRouter struct {
 				Aligned bool `json:"aligned"`
 			} `json:"trustedrouter"`
@@ -58,10 +62,17 @@ func filterAlignedModels(body []byte) ([]byte, error) {
 		}
 		if model.TrustedRouter.Aligned {
 			kept = append(kept, row)
+			aligned[model.ID] = true
 		}
 	}
 	if len(kept) == 0 {
 		return nil, fmt.Errorf("model list marks no model as aligned")
+	}
+	for i, row := range kept {
+		var err error
+		if kept[i], err = keepAlignedMembers(row, aligned); err != nil {
+			return nil, err
+		}
 	}
 	data, err := json.Marshal(kept)
 	if err != nil {
@@ -69,4 +80,34 @@ func filterAlignedModels(body []byte) ([]byte, error) {
 	}
 	envelope["data"] = data
 	return json.Marshal(envelope)
+}
+
+// keepAlignedMembers drops the pool members that the aligned list does not
+// offer. Requests never reach them, so the list must not name them.
+func keepAlignedMembers(row json.RawMessage, aligned map[string]bool) (json.RawMessage, error) {
+	var model, details map[string]json.RawMessage
+	if err := json.Unmarshal(row, &model); err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(model["trustedrouter"], &details); err != nil {
+		return nil, err
+	}
+	var members []string
+	if raw, ok := details["auto_candidates"]; ok {
+		if err := json.Unmarshal(raw, &members); err != nil {
+			return nil, err
+		}
+	}
+	if len(members) == 0 {
+		return row, nil
+	}
+	members = slices.DeleteFunc(members, func(id string) bool { return !aligned[id] })
+	var err error
+	if details["auto_candidates"], err = json.Marshal(members); err != nil {
+		return nil, err
+	}
+	if model["trustedrouter"], err = json.Marshal(details); err != nil {
+		return nil, err
+	}
+	return json.Marshal(model)
 }
