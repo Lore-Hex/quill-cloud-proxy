@@ -92,12 +92,17 @@ func (w *finishingWriter) Write(p []byte) (int, error) {
 	if w.gone {
 		return len(p), nil
 	}
-	start := w.now()
-	_, err := w.client.Write(p)
-	w.waited += w.now().Sub(start)
-	if err != nil || w.waited >= responseWriteTimeout {
-		w.gone = true
-		w.abort()
+	// Only here, before the next write: a reply that took this long and is
+	// complete stays complete.
+	if w.waited < responseWriteTimeout {
+		start := w.now()
+		_, err := w.client.Write(p)
+		w.waited += w.now().Sub(start)
+		if err == nil {
+			return len(p), nil
+		}
 	}
+	w.gone = true
+	w.abort()
 	return len(p), nil
 }

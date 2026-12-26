@@ -303,6 +303,9 @@ func TestFinishingWriterLimitsTheTimeItWaits(t *testing.T) {
 		if n, err := w.Write([]byte("event")); n != 5 || err != nil {
 			t.Fatalf("write %d = %d, %v", i, n, err)
 		}
+		if i == 2 && aborts != 0 {
+			t.Fatal("a reply that ends here has reached the client, but looks incomplete")
+		}
 		now = now.Add(time.Hour) // the provider's pauses do not count
 	}
 	if client.writes != 3 || aborts != 1 {
