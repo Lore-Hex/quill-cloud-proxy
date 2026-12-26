@@ -440,6 +440,23 @@ func TestAuctionGrantT5ClientSideRequirementsEachAlone(t *testing.T) {
 		cp.assertZeroCalls(t)
 	})
 
+	t.Run("a hosted tool", func(t *testing.T) {
+		cp := newZeroCallControlPlane(t)
+		client := cp.client(true)
+		grant := validTestAuctionGrant()
+		ctx, run := grantedContext(t, grant)
+
+		auth, err := client.AuthorizeWithRoute(ctx, "b", &qtypes.OpenAIChatRequest{Model: grant.Model, AdditionalCostReservationMicrodollars: 1}, "messages")
+		if auth != nil {
+			t.Fatalf("expected nil auth, got %#v", auth)
+		}
+		assertControlPlaneError(t, err, http.StatusBadRequest, "pool_grant_hosted_tool")
+		if o := run.Outcome(); o.Authorized || !o.Failed || o.ErrorType != "pool_grant_hosted_tool" {
+			t.Fatalf("outcome = %#v", o)
+		}
+		cp.assertZeroCalls(t)
+	})
+
 	t.Run("no confidential floor", func(t *testing.T) {
 		cp := newZeroCallControlPlane(t)
 		client := cp.client(true)

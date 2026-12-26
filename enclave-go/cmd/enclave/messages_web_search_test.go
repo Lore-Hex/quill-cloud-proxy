@@ -78,6 +78,12 @@ func (s *claudeSearchLLM) InvokeStreaming(_ context.Context, _ *types.OpenAIChat
 // returns the reply with the bodies of the authorize and settle calls.
 func claudeSearchCall(t *testing.T, fields, stream string) (status int, reply []byte, authorize, settle map[string]any, provider *claudeSearchLLM) {
 	t.Helper()
+	return claudeSearchCallUntil(t, fields, stream, "")
+}
+
+// claudeSearchCallUntil hangs up as soon as the reply holds last, if it is set.
+func claudeSearchCallUntil(t *testing.T, fields, stream, last string) (status int, reply []byte, authorize, settle map[string]any, provider *claudeSearchLLM) {
+	t.Helper()
 	calls := make(chan [2]any, 8)
 	gateway := trustedrouter.New("http://127.0.0.1", "test-token", &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		body := map[string]any{}
@@ -117,8 +123,16 @@ func claudeSearchCall(t *testing.T, fields, stream string) (status int, reply []
 		t.Fatal(err)
 	}
 	defer response.Body.Close()
-	if reply, err = io.ReadAll(response.Body); err != nil {
-		t.Fatal(err)
+	for last == "" || !strings.Contains(string(reply), last) {
+		var part [512]byte
+		n, err := response.Body.Read(part[:])
+		reply = append(reply, part[:n]...)
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
 	_ = client.Close()
 	select {
@@ -198,6 +212,19 @@ func TestMessagesClaudeSearchReservesTheLimitAndSettlesTheCount(t *testing.T) {
 	}
 }
 
+// The results of a search come long before the number of searches. A client
+// that leaves with them pays like one that stays.
+func TestMessagesClaudeSearchIsSettledWhenTheClientHangsUp(t *testing.T) {
+	const search = `"stream":true,"tools":[{"type":"web_search_20250305","name":"web_search"}]`
+	_, reply, _, settle, _ := claudeSearchCallUntil(t, search, claudeSearchStream, `"encrypted_content":"abc"`)
+	if strings.Contains(string(reply), "message_delta") {
+		t.Fatalf("the client read the end of the answer: %s", reply)
+	}
+	if settle["additional_cost_microdollars"] != float64(10_550) || settle["actual_input_tokens"] != float64(9_000) || settle["actual_output_tokens"] != float64(40) {
+		t.Fatalf("settled %v", settle)
+	}
+}
+
 func TestMessagesClaudeSearchLimits(t *testing.T) {
 	const search = `"tools":[{"type":"web_search_20250305","name":"web_search"%s}]`
 	t.Run("a request without max_uses gets one", func(t *testing.T) {
@@ -210,6 +237,12 @@ func TestMessagesClaudeSearchLimits(t *testing.T) {
 	t.Run("never settles more than was reserved", func(t *testing.T) {
 		_, _, _, settle, _ := claudeSearchCall(t, fmt.Sprintf(search, `,"max_uses":1`), strings.Replace(claudeSearchStream, `"web_search_requests":1`, `"web_search_requests":7`, 1))
 		if settle["additional_cost_microdollars"] != float64(10_550) {
+			t.Fatalf("settled %v", settle["additional_cost_microdollars"])
+		}
+	})
+	t.Run("an impossible count is settled as the reservation", func(t *testing.T) {
+		_, _, _, settle, _ := claudeSearchCall(t, fmt.Sprintf(search, ""), strings.Replace(claudeSearchStream, `"web_search_requests":1`, `"web_search_requests":1000000000000000`, 1))
+		if settle["additional_cost_microdollars"] != float64(5*10_550) {
 			t.Fatalf("settled %v", settle["additional_cost_microdollars"])
 		}
 	})
@@ -231,6 +264,7 @@ func TestMessagesClaudeSearchLimits(t *testing.T) {
 		"zero":                {fmt.Sprintf(search, `,"max_uses":0`), uses},
 		"a fraction":          {fmt.Sprintf(search, `,"max_uses":1.5`), uses},
 		"text":                {fmt.Sprintf(search, `,"max_uses":"3"`), uses},
+		"two search tools":    {`"tools":[{"type":"web_search_20250305","name":"web_search"},{"type":"web_search_20250305","name":"again"}]`, "tools.1: a request takes one web search tool"},
 		"no provider has it":  {fmt.Sprintf(search, "") + `,"provider":{"only":["amazon-bedrock"]}`, "Claude's web search is available only from the providers anthropic and azure"},
 		"no data collection":  {fmt.Sprintf(search, "") + `,"provider":{"data_collection":"deny"}`, webSearchPrivacyError().Message},
 		"EU only":             {fmt.Sprintf(search, "") + `,"provider":{"jurisdiction":"eu"}`, webSearchPrivacyError().Message},

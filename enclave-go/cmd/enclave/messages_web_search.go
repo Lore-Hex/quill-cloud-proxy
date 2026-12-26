@@ -1,6 +1,7 @@
 package main
 
 import (
+	"io"
 	"slices"
 	"strings"
 
@@ -48,7 +49,7 @@ func reserveClaudeSearch(req *types.OpenAIChatRequest, searches int) *adapter.Ad
 	}
 	req.Provider = routing
 	req.HostedToolPromptTokens = searches * claudeSearchPromptTokens
-	req.AdditionalCostReservationMicrodollars = searches * webSearchCustomerMicrodollars("anthropic", claudeSearchMicrodollars)
+	req.AdditionalCostReservationMicrodollars = searches * claudeSearchPrice()
 	return nil
 }
 
@@ -58,8 +59,29 @@ func applyClaudeSearch(usage *trustedrouter.Usage, req *types.OpenAIChatRequest,
 	if req.AdditionalCostReservationMicrodollars == 0 || result.Usage == nil {
 		return
 	}
-	usage.AdditionalCostMicrodollars = min(
-		result.Usage.WebSearchRequests*webSearchCustomerMicrodollars("anthropic", claudeSearchMicrodollars),
-		req.AdditionalCostReservationMicrodollars,
-	)
+	reserved := req.AdditionalCostReservationMicrodollars / claudeSearchPrice()
+	usage.AdditionalCostMicrodollars = min(max(result.Usage.WebSearchRequests, 0), reserved) * claudeSearchPrice()
+}
+
+// claudeSearchPrice is what a caller pays for one search.
+func claudeSearchPrice() int {
+	return webSearchCustomerMicrodollars("anthropic", claudeSearchMicrodollars)
+}
+
+// finishingWriter lets a relay read the provider's answer to its end after the
+// client is gone. The provider sends the search results first and the number of
+// searches last, so a client that left in between would have had them for
+// nothing. The request is settled as if it had not been streamed: that one, too,
+// runs to its end whether or not the client waits.
+type finishingWriter struct {
+	client io.Writer
+	gone   bool
+}
+
+func (w *finishingWriter) Write(p []byte) (int, error) {
+	if !w.gone {
+		_, err := w.client.Write(p)
+		w.gone = err != nil
+	}
+	return len(p), nil
 }

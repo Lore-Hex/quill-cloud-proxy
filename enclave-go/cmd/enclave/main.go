@@ -3265,7 +3265,11 @@ func serveMessages(
 	// Private-proxy and custom-model routes hide what serves them, as their
 	// chat, Responses and JSON Messages replies already do: a native
 	// message_start carries the gateway's message ID and public model name.
-	result, err := adapter.RelayAnthropicStreamWithOptions(pr, statsW, messageID, responseModel, adapter.AnthropicRelayOptions{
+	relayW := io.Writer(statsW)
+	if req.AdditionalCostReservationMicrodollars > 0 {
+		relayW = &finishingWriter{client: statsW}
+	}
+	result, err := adapter.RelayAnthropicStreamWithOptions(pr, relayW, messageID, responseModel, adapter.AnthropicRelayOptions{
 		BeforeTerminal:       beforeTerminal,
 		HideUpstreamIdentity: hidesUpstreamIdentity(authorization),
 	})

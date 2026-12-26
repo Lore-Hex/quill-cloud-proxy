@@ -3,6 +3,8 @@ package adapter
 import (
 	"encoding/json"
 	"io"
+	"maps"
+	"slices"
 	"strings"
 )
 
@@ -30,7 +32,6 @@ func CollectAnthropicMessage(r io.Reader) (StreamResult, error) {
 
 type hostedMessageBuilder struct {
 	blocks map[int]*hostedBlock
-	order  []int
 	paused bool
 }
 
@@ -52,7 +53,6 @@ func (m *hostedMessageBuilder) read(event string, data map[string]any) {
 	case "content_block_start":
 		if fields := getMap(data, "content_block"); fields != nil && m.blocks[index] == nil {
 			m.blocks[index] = &hostedBlock{fields: fields}
-			m.order = append(m.order, index)
 		}
 	case "content_block_delta":
 		block, delta := m.blocks[index], getMap(data, "delta")
@@ -69,24 +69,24 @@ func (m *hostedMessageBuilder) read(event string, data map[string]any) {
 		case "input_json_delta":
 			block.input.WriteString(getString(delta, "partial_json"))
 		case "citations_delta":
-			block.citations = append(block.citations, delta["citation"])
+			if citation := delta["citation"]; citation != nil {
+				block.citations = append(block.citations, citation)
+			}
 		}
 	case "message_delta":
-		if getString(getMap(data, "delta"), "stop_reason") == "pause_turn" {
-			m.paused = true
+		if reason := getString(getMap(data, "delta"), "stop_reason"); reason != "" {
+			m.paused = reason == "pause_turn"
 		}
 	}
 }
 
 func (m *hostedMessageBuilder) result() *HostedMessage {
-	out := &HostedMessage{Content: make([]map[string]any, 0, len(m.order)), Paused: m.paused}
-	for _, index := range m.order {
+	out := &HostedMessage{Content: make([]map[string]any, 0, len(m.blocks)), Paused: m.paused}
+	for _, index := range slices.Sorted(maps.Keys(m.blocks)) {
 		block := m.blocks[index]
-		for key, streamed := range map[string]*strings.Builder{"text": &block.text, "thinking": &block.thinking, "signature": &block.signature} {
-			if streamed.Len() > 0 {
-				block.fields[key] = getString(block.fields, key) + streamed.String()
-			}
-		}
+		block.add("text", &block.text)
+		block.add("thinking", &block.thinking)
+		block.add("signature", &block.signature)
 		var input map[string]any
 		if json.Unmarshal([]byte(block.input.String()), &input) == nil && input != nil {
 			block.fields["input"] = input
@@ -98,4 +98,11 @@ func (m *hostedMessageBuilder) result() *HostedMessage {
 		out.Content = append(out.Content, block.fields)
 	}
 	return out
+}
+
+// add appends what was streamed for a field to what the block started with.
+func (b *hostedBlock) add(field string, streamed *strings.Builder) {
+	if streamed.Len() > 0 {
+		b.fields[field] = getString(b.fields, field) + streamed.String()
+	}
 }
