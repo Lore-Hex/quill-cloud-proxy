@@ -25,6 +25,7 @@ func TestStandardRouteIsAnExplicitList(t *testing.T) {
 	}{
 		{"POST", "/v1/chat/completions", "/v1/chat/completions", false, false},
 		{"POST", "/v1/standardchat", "/v1/standardchat", false, false},
+		{"POST", "/v1/alignedchat", "/v1/alignedchat", false, false},
 		{"GET", "/v1/standard/models", "/v1/models", true, true},
 		{"OPTIONS", "/v1/standard/models", "/v1/models", true, true},
 		{"POST", "/v1/standard/chat/completions", "/v1/chat/completions", true, true},
@@ -100,7 +101,7 @@ func TestStandardModelsNamesOnlyStandardPoolMembers(t *testing.T) {
 }
 
 func TestStandardModelsFailsWhenTheControlPlaneMarksNone(t *testing.T) {
-	out := getModels(standardCatalog(t, `{"data":[{"id":"x/unmarked"}]}`), "/v1/standard/models")
+	out := getModels(standardCatalog(t, `{"data":[{"id":"x/unmarked","trustedrouter":{"aligned":true}}]}`), "/v1/standard/models")
 	if !strings.Contains(out, "503") || strings.Contains(out, "x/unmarked") {
 		t.Fatal(out)
 	}
@@ -122,8 +123,9 @@ func TestStandardPathRefusesOtherAPIs(t *testing.T) {
 // on the wire, the request has to fail, and its hold has to be given back.
 func TestStandardRequestsAskTheControlPlane(t *testing.T) {
 	for _, route := range []string{"chat/completions", "messages", "responses"} {
-		for _, standard := range []bool{true, false} {
-			t.Run(fmt.Sprintf("%s standard=%v", route, standard), func(t *testing.T) {
+		for _, base := range []string{standardPathPrefix, oldStandardPathPrefix, "/v1/"} {
+			standard := base != "/v1/"
+			t.Run(base+route, func(t *testing.T) {
 				var mu sync.Mutex
 				var asked []any
 				refunds := 0
@@ -135,7 +137,7 @@ func TestStandardRequestsAskTheControlPlane(t *testing.T) {
 					case strings.HasSuffix(r.URL.Path, "/authorize"):
 						var body map[string]any
 						_ = json.NewDecoder(r.Body).Decode(&body)
-						asked = append(asked, body["standard_only"])
+						asked = append(asked, body["aligned_only"])
 						_, _ = io.WriteString(w, `{"data":{"authorization_id":"a1","model":"lab/good","provider":"openai","endpoint_id":"e1","usage_type":"Credits","request_metadata_version":1}}`)
 					case strings.HasSuffix(r.URL.Path, "/refund"):
 						refunds++
@@ -145,10 +147,6 @@ func TestStandardRequestsAskTheControlPlane(t *testing.T) {
 					}
 				}))
 				defer server.Close()
-				base := "/v1/"
-				if standard {
-					base = standardPathPrefix
-				}
 				body := `{"model":"lab/good","max_tokens":5,"messages":[{"role":"user","content":"hi"}]}`
 				if route == "responses" {
 					body = `{"model":"lab/good","input":"hi"}`
@@ -188,8 +186,8 @@ func TestStandardOnlyReachesSubcalls(t *testing.T) {
 		if strings.HasSuffix(r.URL.Path, "/authorize") {
 			var body map[string]any
 			_ = json.NewDecoder(r.Body).Decode(&body)
-			asked = append(asked, body["standard_only"])
-			_, _ = io.WriteString(w, `{"data":{"authorization_id":"a1","model":"lab/good","provider":"openai","endpoint_id":"e1","usage_type":"Credits","standard_only":true}}`)
+			asked = append(asked, body["aligned_only"])
+			_, _ = io.WriteString(w, `{"data":{"authorization_id":"a1","model":"lab/good","provider":"openai","endpoint_id":"e1","usage_type":"Credits","aligned_only":true}}`)
 			return
 		}
 		_, _ = io.WriteString(w, `{"data":{}}`)

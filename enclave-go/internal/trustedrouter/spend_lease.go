@@ -262,7 +262,7 @@ func (c *Client) authorizeAtDecodeSeamWithAdmission(
 		// member of a caller's request can select the nonce.
 		body["invocation_nonce"] = invocationNonce
 		if StandardOnly(ctx) {
-			body["standard_only"] = true
+			body["aligned_only"] = true // the wire keeps the first name
 		}
 	}
 	if plan == nil && c.spendLease != nil && c.shadow == nil {
