@@ -93,10 +93,10 @@ func maybeServePublicModels(
 		writePublicRetryableError(w, 503, label+" catalog unavailable")
 		return true
 	}
-	if trustedrouter.AlignedOnly(ctx) {
-		body, err = filterAlignedModels(body)
+	if trustedrouter.StandardOnly(ctx) {
+		body, err = filterStandardModels(body)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "enclave.public_models_invalid aligned=true reason=%q\n", err.Error())
+			fmt.Fprintf(os.Stderr, "enclave.public_models_invalid standard=true reason=%q\n", err.Error())
 			writePublicRetryableError(w, 503, "model catalog unavailable")
 			return true
 		}

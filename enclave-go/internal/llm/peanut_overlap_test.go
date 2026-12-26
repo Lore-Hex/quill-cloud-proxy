@@ -80,11 +80,11 @@ func testPeanutOverlap(t *testing.T) {
 	denied := trustedrouter.WithRequestPrivacy(t.Context(), req.Model, nil, pin)
 	_, discard = m.PreparePeanut(denied, req, "a")
 	discard()
-	// Nor before authorize has applied the aligned-only rule.
-	_, discard = m.PreparePeanut(trustedrouter.WithAlignedOnly(t.Context()), req, "a")
+	// Nor before authorize has applied the standard-only rule.
+	_, discard = m.PreparePeanut(trustedrouter.WithStandardOnly(t.Context()), req, "a")
 	discard()
 	if starts.Load() != 1 {
-		t.Fatal("wrong pin or an aligned-only request started local work")
+		t.Fatal("wrong pin or a standard-only request started local work")
 	}
 
 	warm, discard := prepare("a", true)
