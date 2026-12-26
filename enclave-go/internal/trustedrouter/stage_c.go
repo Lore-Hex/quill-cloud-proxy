@@ -69,6 +69,10 @@ func (c *Client) PrepareSpendLeaseAdmission(
 	if c != nil && c.shadow != nil {
 		return nil, nil
 	}
+	// Only the control plane knows which models are aligned.
+	if AlignedOnly(ctx) {
+		return nil, nil
+	}
 	// Confidential requests require the synchronous endpoint privacy filter,
 	// even if a future local routing snapshot supports more provider options.
 	if req != nil {
