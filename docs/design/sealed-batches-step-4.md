@@ -63,9 +63,10 @@ changes in this step.
    an error, never a result.
 7. **The same bytes everywhere.** Each SDK passes the shared vectors for
    the operations and suites that it has, and writes the same bytes for
-   the same job file ("The file's bytes", below). A batch sealed by one can
-   be read by another from its job file; where the result key is an X-Wing
-   key, the other one needs that suite too ("Suites").
+   the same job file ("The file's bytes", below). One SDK can open the
+   answers of a batch that another one sealed, from its job file, if it has
+   the suite of the result key, and the key itself where the caller keeps
+   it outside of the file. "Suites" says what it can do without.
 
 ## The calls
 
@@ -126,7 +127,11 @@ requests fit in that complete envelope.
 
 ## The sealed job file
 
-One JSON file, written with permissions that let only its owner read it.
+One JSON file. On Linux and macOS it and the body file beside it are
+written with permissions that let only their owner read them. Windows keeps
+no such mode: there both take the permissions of their folder, so it has to
+be a folder that only their owner can read, and the SDK's documentation
+says so.
 
     {"v":1,
      "batch_id":"batch_..","endpoint":"..","model":"..","count":2,
@@ -209,6 +214,9 @@ which is what Python's `json.dumps` writes with `ensure_ascii`. No other
 character is escaped: `&`, `<` and `>` stay as they are. A Go writer turns
 off `encoding/json`'s HTML escaping (`SetEscapeHTML(false)`) and escapes
 the characters above U+007E itself, which `encoding/json` writes as UTF-8.
+This holds for texts that are well-formed Unicode. A caller could give half
+of a surrogate pair in a custom id or in the name of a key kept elsewhere;
+some languages keep it, others read it as U+FFFD, and then write that.
 A reader takes the file in any JSON spelling, as the SDK's stock parser
 reads it: of a member given twice the last counts, as in the gateway's
 answers, and the checks below catch a last value that does not fit. It
@@ -225,7 +233,7 @@ says no"); `custom_ids` holds `count` ids; and
 `replaces` names a batch whose id is the hash of its own `header` and
 `enc`, not this one. `v` is how a later format is told apart: a file of
 another `v` is refused (as newer when higher), never read as this one. A
-file that the SDK cannot check here, such as one with an X-Wing result key
+file that the SDK cannot check here, such as one with an X-Wing seed
 where the SDK has no ML-KEM-768 to derive the key pair, is refused for
 every call, `refresh` and `delete` included.
 
@@ -311,17 +319,17 @@ fails. A build of the SDK that is pointed at another API host (a test
 stand, a private deployment) has to be given all of them together, by a
 call whose name says that it leaves production's trust.
 
-**The Sigstore verifier.** Each language but Swift has a maintained
-Sigstore library (`sigstore-go`, `sigstore-python`, `sigstore-js`,
-`sigstore-java`, `sigstore-rust`). They are heavy, so they are not
-dependencies of the SDK's core:
+**The Sigstore verifier.** Five of the SDKs use the Sigstore project's
+library for their language (`sigstore-go`, `sigstore-python`,
+`sigstore-js`, `sigstore-java`, `sigstore-rust`). These libraries are
+heavy, so they are not dependencies of the SDK's core:
 
 | SDK | Sealed batches come with |
 | --- | --- |
 | Python | the extra `trustedrouter[sealed]`, beside today's `[attestation]` |
 | JavaScript | an optional peer dependency that the batch client loads when `create` seals |
 | Go | The Sigstore verifier lives in its own module (`trusted-router-go/sealed`). The protocol code can use a `//go:build go1.26` constraint in the main module, which keeps its lower Go version and its short dependency list. |
-| Java | an optional dependency (`dev.sigstore:sigstore-java`) that the application adds to its own build. One internal class of the SDK uses it, with the class nested in it, and a fresh `create` loads that one by its name before it asks for the sealing key |
+| Java | an optional dependency (`dev.sigstore:sigstore-java`) that the application adds to its own build. Only the internal class `SigstoreLibrary` uses it, with the class nested in it. A fresh `create` loads `SigstoreLibrary` by name before it asks for the sealing key |
 | Rust | the Cargo feature `sealed-batches`, which is off by default |
 | Swift | the SDK itself, with nothing to add (below) |
 
@@ -333,17 +341,19 @@ none of them works on Linux. Java's fresh `create` needs the list of
 certificate authorities where the Java runtime keeps it, and Android has
 none there.
 
-**Swift's own verifier.** Swift has no maintained Sigstore library, so its
-SDK verifies the bundle itself, with CryptoKit's hashes and signatures.
-It takes one form, the one that `custody-list-gcp.yml` publishes, and
+**Swift's own verifier.** The Swift SDK uses no Sigstore library. It
+verifies the bundle itself, with CryptoKit's hashes and signatures. It
+takes one form, the one that `custody-list-gcp.yml` publishes today, and
 refuses every other, also one that another SDK's library would verify:
 
-- a bundle of version 0.3 with one signing certificate, one signature
-  over the list's SHA-256, and one entry of the kind `hashedrekord` 0.0.1
-  in the first version of Sigstore's transparency log;
-- in that entry the log's signed promise, whose time is the log time of
-  check 4, and the proof that the entry is in the tree of a head that the
-  log signed;
+- a bundle of version 0.3 with one signature over the list's SHA-256 and
+  one signing certificate, which has a P-256 key and carries exactly one
+  timestamp of a certificate log;
+- one entry of the kind `hashedrekord` 0.0.1 in the first version of
+  Sigstore's transparency log. In it are the log's signed promise, whose
+  time is the log time of check 4, and the proof that the entry is in the
+  tree of a head that this log signed and nobody else;
+- P-256 keys of both logs;
 - no timestamp of a timestamp authority.
 
 It checks the promise, the proof and the head, that the entry records this
@@ -351,7 +361,7 @@ certificate, signature and digest, the certificate's path to an authority
 of Sigstore's trust root at the log time, the certificate log's timestamp
 in it, the signature over the list, and then the signer and the issuer.
 Sigstore's trust root and the root metadata of Sigstore's update repository
-ship with the SDK, and both are refreshed for each of its releases. The SDK
+ship with the SDK, and a release has to bring the newest of both. The SDK
 updates the trust root itself. Each update starts from the shipped
 metadata, not from the update before it. It checks the signatures and the
 version of each newer root, the expiry of the last one and of the other
@@ -366,8 +376,9 @@ supported SDK. The gateway takes the new form first (`sealed-batches.md`,
 "Verification"). Then every SDK that refuses it gets a release: Swift's for
 any other form, and the others too where something is missing that they ask
 for themselves, such as the log's signed promise. A release does not change
-what is installed already, so the old form has to stay available until no
-supported version needs it.
+what is installed already. So until no supported version needs the old
+form, a current list has to come with it at the address where those
+versions fetch it.
 
 **The trust root of Sigstore** changes over time. The SDK ships the root
 it was released with and lets the library refresh it in the way that
@@ -399,8 +410,8 @@ back to an older list. One that keeps none still makes every check above.
   it, and X25519 otherwise. It says which it used in the job file.
 - Every SDK whose library's HPKE cannot seal the create carries RFC
   9180's base mode, its key schedule and its context (the nonce of each
-  message from its sequence number, the additional data), for both
-  suites, on top of its library's KEM and AEAD, checked against RFC
+  message from its sequence number, the additional data), for each suite
+  that it has, on top of its library's KEM and AEAD, checked against RFC
   9180's vectors, draft-ietf-hpke-pq's and ours; the Go SDK carries it in
   its tests (below).
   A library's own HPKE may limit the length of `info` or seal single
@@ -652,25 +663,28 @@ The vectors' conventions:
 3. When `accept` is on: one batch from each SDK against production, sealed
    by one and read by another from its job file, before the preview label
    comes off (`sealed-batches-rollout.md`).
-4. Java, Rust and Swift, from the same vectors. Each passes item 3's test
-   before its first release with sealed batches: a batch that it sealed,
-   with an X25519 result key, is read by one of the first three SDKs, and
-   it reads one of theirs.
+4. Java, Rust and Swift, from the same vectors. Before its first release
+   with sealed batches, each exchanges batches with the Go, Python or
+   JavaScript SDK in production, one in each direction and both with an
+   X25519 result key: each side verifies the other's batch and opens its
+   answers from the other's job file.
 
 An SDK that is older than this step keeps working: it has no batch client,
 and nothing else changes.
 
 ## Tests for step 4
 
-- **Vectors**: every set, in every SDK, in CI. A vector that an SDK does
-  not run fails the build, with one exception: the accumulated ML-KEM-768
-  vector (`primitives/mlkem768-accumulated.json`) needs ML-KEM with given
+- **Vectors**: every SDK accounts for every vector, in CI. It runs each
+  case of the suites and the operations that it has. A case that it does
+  not run, or not to its end, fails the build unless its tests name the
+  case and the reason: it needs a suite, the command or another operation
+  that this SDK does not have, or it is about the gateway alone. One more
+  has a reason of its own: the accumulated ML-KEM-768 vector
+  (`primitives/mlkem768-accumulated.json`) needs ML-KEM with given
   randomness and an expanded decapsulation key, so an SDK whose ML-KEM is
   its library's does not run it, and draft-ietf-hpke-pq's vector for
   ML-KEM-768 (KEM 0x0041, in `primitives/hpke-pq.json`) is its check of
-  ML-KEM. An SDK without X-Wing or without the command names in its tests
-  what it leaves out for that reason, and a case that it neither runs nor
-  names fails the build.
+  ML-KEM.
 - **Across SDKs**: a batch sealed by each of the Go, Python and JavaScript
   SDKs is read by each other one from its job file, against a stand-in
   gateway made from the reference implementation. For Java, Rust and Swift
@@ -742,7 +756,7 @@ and nothing else changes.
 | Decision | Taken here | The other way |
 | --- | --- | --- |
 | Sealed by default | `create` seals; unsealed is a call of its own | One call with a flag; then one wrong default sends plaintext |
-| The job file | a plain file that only its owner can read, written with the sealed body before the create is sent | Keep it in memory and return it; then a stopped process loses the answers of a batch that was accepted |
+| The job file | a plain file that only its owner can read (on Windows whoever can read its folder), written with the sealed body before the create is sent | Keep it in memory and return it; then a stopped process loses the answers of a batch that was accepted |
 | Sealing again | only on the caller's explicit word, `replaces=` naming the job it replaces, which the new job keeps looking for; never for a job already accepted | By itself after the epoch's signed refusal; a refusal is one instance's word, and whoever holds back an acceptance and passes a refusal on would make a client run and pay for a batch twice |
 | The private half's form | a 32-byte seed for the suite's `DeriveKeyPair` | Each library's own key encoding; then a file written by one SDK does not open in another |
 | Where the private half is | in the job file, or with the caller if they bring their own key | Wrap it under a passphrase by default; adds a prompt to every automated use |
