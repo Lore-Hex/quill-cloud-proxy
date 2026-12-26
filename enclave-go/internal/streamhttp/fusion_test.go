@@ -244,3 +244,53 @@ func TestDirectStreamIdleDeadline(t *testing.T) {
 		}))
 	}
 }
+
+// The end of a long answer is counted from the request, not from the call.
+func TestLongAnswerTotal(t *testing.T) {
+	const usual = 10 * time.Minute
+	long := func(began time.Duration) func(context.Context) context.Context {
+		return func(ctx context.Context) context.Context { return WithLongAnswer(ctx, time.Now().Add(-began)) }
+	}
+	for _, tt := range []struct {
+		name  string
+		with  func(context.Context) context.Context
+		usual time.Duration
+		ends  time.Duration // zero: it goes on
+	}{
+		{"not asked for", func(ctx context.Context) context.Context { return ctx }, usual, usual},
+		{"at the start", long(0), usual, time.Hour},
+		{"twenty minutes in", long(20 * time.Minute), usual, 40 * time.Minute},
+		{"too late for more", long(55 * time.Minute), usual, usual},
+		{"client allows more", long(0), 2 * time.Hour, 2 * time.Hour},
+		{"client has no limit", long(0), 0, 0},
+		{"fusion has its own", func(ctx context.Context) context.Context { return long(0)(WithFusionTimeout(ctx)) }, usual, 30 * time.Minute},
+	} {
+		t.Run(tt.name, inBubble(func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(tt.with(context.Background()), 24*time.Hour)
+			defer cancel()
+			client := &http.Client{Timeout: tt.usual, Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: 200, Header: make(http.Header), Body: &tickingBody{r.Context(), time.NewTicker(time.Second), 3 * 60 * 60}}, nil
+			})}
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://provider.test/chat", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			start := time.Now()
+			resp, err := Do(client, req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			_, err = io.Copy(io.Discard, resp.Body)
+			if tt.ends == 0 {
+				if err != nil || time.Since(start) != 3*time.Hour {
+					t.Fatalf("ended after %s: %v", time.Since(start), err)
+				}
+				return
+			}
+			if took := time.Since(start); took != tt.ends || !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("ended after %s, want %s: %v", took, tt.ends, err)
+			}
+		}))
+	}
+}

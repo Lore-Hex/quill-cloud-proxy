@@ -11,10 +11,14 @@ import (
 	"io"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/streamhttp"
 )
 
 func testBody() []byte {
@@ -408,5 +412,43 @@ func TestErrorStatusCarriesOnlyKnownCodes(t *testing.T) {
 		if string(got) != tc.body {
 			t.Errorf("%q: body %q, want %q", tc.line, got, tc.body)
 		}
+	}
+}
+
+// TestRequestTime: a request has ten minutes, or an hour if its answer may take
+// that long, and the helper does not end it before the gateway does.
+func TestRequestTime(t *testing.T) {
+	for name, tc := range map[string]struct {
+		long bool
+		want time.Duration
+	}{"usual": {false, 10 * time.Minute}, "long answer": {true, time.Hour}} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := t.Context()
+				if tc.long {
+					ctx = streamhttp.WithLongAnswer(ctx, time.Now())
+				}
+				var allowed time.Duration
+				_, _, err := start(ctx, "synthetic", "", testBody(), func(ctx context.Context, _ []byte, _ uint32) (process, error) {
+					end, _ := ctx.Deadline()
+					allowed = time.Until(end)
+					return process{}, errors.New("no such process")
+				})
+				if !errors.Is(err, ErrAdapterUnavailable) || allowed != tc.want {
+					t.Fatalf("a request has %s, want %s: %v", allowed, tc.want, err)
+				}
+			})
+		})
+	}
+	source, err := os.ReadFile("../../maple-transport/src/bin/maple-transport.rs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	match := regexp.MustCompile(`const REQUEST_TIME: Duration = Duration::from_secs\((\d+)\);`).FindSubmatch(source)
+	if match == nil {
+		t.Fatal("the helper has no REQUEST_TIME")
+	}
+	if seconds, err := strconv.Atoi(string(match[1])); err != nil || time.Duration(seconds)*time.Second <= streamhttp.LongAnswer {
+		t.Fatalf("the helper ends a request after %s seconds, before the gateway: %v", match[1], err)
 	}
 }

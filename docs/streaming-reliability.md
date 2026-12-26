@@ -6,6 +6,30 @@ checks. A comment is emitted only between complete SSE events. Comments are
 transport liveness, not model tokens, usage, receipt events, or completion.
 Clients must ignore comments and require the route's real terminal framing.
 
+## How long an answer may take
+
+A streamed answer may take up to 60 minutes from the start of the request
+(`streamhttp.LongAnswer`), as long as the provider is never silent for more than
+5 minutes. The hold on the caller's credit lasts 2 hours, so a request is
+settled or refunded well before its hold ends. A stream that runs into either
+limit ends with an error event and is refunded in full.
+
+A request that is not streamed has the same 60 minutes only while its client is
+still connected. From minute 10 on, the gateway watches the connection. If the
+client closes it, the gateway stops the provider and refunds the request
+(`499 client_closed`), so nobody pays for an answer that came after they had
+given up. Most client libraries stop waiting after 10 minutes unless told
+otherwise, so stream long answers, or raise the library's timeout.
+
+These keep 10 minutes for each provider call: requests whose connection cannot
+be watched (batch items among them), web search requests that are not streamed,
+embeddings, rerank and other calls that do not write an answer. Fusion and
+advisor models keep limits of their own. A gateway that is being replaced gives
+running requests only its normal grace period (see
+[enclave-shutdown.md](runbooks/enclave-shutdown.md)), however long they may take.
+
+## Response headers
+
 HTTP 200 is not sent before authorization, route acceptance and any required
 initial usage heartbeat succeed. This preserves meaningful HTTP failures.
 Legacy upstreams that do not signal acceptance still release headers on their

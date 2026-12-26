@@ -16,6 +16,7 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/adapter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/byokcache"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/llm"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/streamhttp"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/websearch"
@@ -148,6 +149,10 @@ func (runner liveResponsesWebSearchModelRunner) Run(
 		return fusionCallResult{}, refusal
 	}
 	started := time.Now()
+	if streamed {
+		// Each call has a hold of its own, so each has the whole time.
+		ctx = streamhttp.WithLongAnswer(ctx, started)
+	}
 	authz, options, err := authorizeFusionCall(ctx, req, runner.trGateway, runner.secretCache, runner.bearer, routeType, idempotencyKey)
 	if err != nil {
 		return fusionCallResult{}, err

@@ -60,7 +60,7 @@ func TestDisconnectWatcherReachesTheSocketThroughProxyLineConn(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	disconnected := clientDisconnect(ctx, &responseStatsConn{Conn: serverConn})
-	if disconnected == nil {
+	if disconnected == nil || !canWatchClient(&responseStatsConn{Conn: serverConn}) {
 		t.Fatal("the chain with a proxyLineConn did not expose its TCP syscall connection")
 	}
 	if err := peer.Close(); err != nil {

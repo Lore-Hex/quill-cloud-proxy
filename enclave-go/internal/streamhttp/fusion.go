@@ -27,13 +27,39 @@ func WithFusionTimeout(ctx context.Context) context.Context {
 	return context.WithValue(ctx, fusionTimeoutKey{}, timeouts{5 * time.Minute, 30 * time.Minute})
 }
 
+// LongAnswer is how long after its request began an answer may still arrive.
+// The hold on the caller's credit lasts two hours, and the load balancer lets a
+// connection carry nothing for one.
+const LongAnswer = time.Hour
+
+type longAnswerKey struct{}
+
+// WithLongAnswer gives the inference calls of a request that began at began
+// until LongAnswer after that, where their client allows less in all. They keep
+// the idle deadline. Fusion calls keep their own total.
+func WithLongAnswer(ctx context.Context, began time.Time) context.Context {
+	return context.WithValue(ctx, longAnswerKey{}, began.Add(LongAnswer))
+}
+
+// Total is how long one inference call of ctx may take in all. usual is what its
+// client allows, and zero is no limit. The end is counted from the request and
+// not from the call, so several slow calls in a row cannot outlast the hold.
+func Total(ctx context.Context, usual time.Duration) time.Duration {
+	end, ok := ctx.Value(longAnswerKey{}).(time.Time)
+	if !ok || usual <= 0 {
+		return usual
+	}
+	return max(usual, time.Until(end))
+}
+
 // Client adapts Do for SDKs that accept an HTTP client interface.
 type Client struct{ Base *http.Client }
 
 func (c Client) Do(req *http.Request) (*http.Response, error) { return Do(c.Base, req) }
 
 // Do preserves the client's transport (including attestation/vsock), redirects
-// and cookie policy. Only opted-in requests replace its total timeout.
+// and cookie policy. Only opted-in requests replace its total timeout
+// (WithFusionTimeout, WithLongAnswer).
 func Do(client *http.Client, req *http.Request) (*http.Response, error) {
 	for name, values := range req.Header {
 		if upstreamerror.IsCredentialName(name) {
@@ -44,7 +70,7 @@ func Do(client *http.Client, req *http.Request) (*http.Response, error) {
 	}
 	limits, ok := req.Context().Value(fusionTimeoutKey{}).(timeouts)
 	if !ok {
-		limits = timeouts{5 * time.Minute, client.Timeout}
+		limits = timeouts{5 * time.Minute, Total(req.Context(), client.Timeout)}
 		if ms, err := strconv.Atoi(os.Getenv("QUILL_STREAM_IDLE_TIMEOUT_MS")); err == nil && ms > 0 {
 			limits.idle = time.Duration(ms) * time.Millisecond
 		}

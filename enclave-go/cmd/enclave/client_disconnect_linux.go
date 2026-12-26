@@ -83,6 +83,12 @@ func clientDisconnect(ctx context.Context, writer io.Writer) <-chan struct{} {
 	return disconnected
 }
 
+// canWatchClient reports whether clientDisconnect can watch writer.
+func canWatchClient(writer io.Writer) bool {
+	_, ok := clientSyscallConn(writer)
+	return ok
+}
+
 func clientSyscallConn(writer io.Writer) (syscall.Conn, bool) {
 	current := writer
 	for range 8 {

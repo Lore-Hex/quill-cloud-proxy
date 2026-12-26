@@ -1718,6 +1718,7 @@ func serveOneRequest(
 	var authorization *trustedrouter.Authorization
 	var invokeOptions []llm.InvokeOptions
 	requestStarted := time.Now()
+	ctx = allowLongAnswer(ctx, conn, req.Stream, requestStarted)
 	var spendLeasePlan *trustedrouter.SpendLeaseAdmissionPlan
 	var spendLeaseReserveRequest *types.OpenAIChatRequest
 	var routeMemoryKey string
@@ -2176,8 +2177,13 @@ func serveResponsesNonStreaming(
 	defer invocation.join()
 	defer invocation.abort(io.ErrClosedPipe)
 	pr, selectedRoute := invocation.reader, invocation.selectedRoute
+	clientLeft := invocation.stopWhenClientLeaves(ctx, conn, requestStarted)
 	result, err := adapter.CollectAnthropicText(pr)
 	_ = pr.Close()
+	if clientLeft() {
+		refundHold(ctx, trGateway, authorization, 499, "client_closed", time.Since(requestStarted).Seconds(), req.Metadata)
+		return
+	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "enclave.responses_collect_failed model=%q err=%v\n", req.Model, errorClass(err))
 		// Surface the real upstream status+message instead of an opaque 502.
@@ -2320,8 +2326,13 @@ func serveChatNonStreaming(
 	defer invocation.join()
 	defer invocation.abort(io.ErrClosedPipe)
 	pr, selectedRoute := invocation.reader, invocation.selectedRoute
+	clientLeft := invocation.stopWhenClientLeaves(ctx, conn, requestStarted)
 	result, err := adapter.CollectAnthropicText(pr)
 	_ = pr.Close()
+	if clientLeft() {
+		refundHold(ctx, trGateway, authorization, 499, "client_closed", time.Since(requestStarted).Seconds(), req.Metadata)
+		return
+	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "enclave.chat_collect_failed model=%q err=%v\n", req.Model, errorClass(err))
 		// Surface the real upstream status+message (e.g. a 400 "max_tokens is too
@@ -3061,6 +3072,7 @@ func serveMessages(
 	}
 
 	requestStarted := time.Now()
+	ctx = allowLongAnswer(ctx, conn, native.Stream, requestStarted)
 	trEnabled := trGateway != nil && trGateway.Enabled()
 	var authorization *trustedrouter.Authorization
 	var invokeOptions []llm.InvokeOptions
@@ -3103,8 +3115,13 @@ func serveMessages(
 		if req.AdditionalCostReservationMicrodollars > 0 {
 			collect = adapter.CollectAnthropicMessage
 		}
+		clientLeft := invocation.stopWhenClientLeaves(ctx, conn, requestStarted)
 		result, err := collect(pr)
 		_ = pr.Close()
+		if clientLeft() {
+			refundHold(ctx, trGateway, authorization, 499, "client_closed", time.Since(requestStarted).Seconds(), req.Metadata)
+			return
+		}
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "enclave.messages_collect_failed model=%q err=%v\n", req.Model, errorClass(err))
 			status, _ := upstreamErrorResponse(err)

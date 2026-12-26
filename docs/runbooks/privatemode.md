@@ -93,7 +93,7 @@ Decision and realtime APIs remain unsupported.
   proxy until it has zero in-flight requests for 6 minutes (above the 300-second first-byte budget and the 15-second
   pre-send image fetch limit; canceled request contexts release their in-flight
   count immediately while still observing the 6-minute idle window, capped at
-  35 minutes to cover 30-minute Fusion streams). Rollback to a live draining
+  65 minutes to cover answers that take an hour). Rollback to a live draining
   release swaps roles immediately without starting a third proxy; superseded or
   dead replacements never displace an active proxy; failed starts keep the old
   proxy running; a third distinct release during a drain waits; crashes restart

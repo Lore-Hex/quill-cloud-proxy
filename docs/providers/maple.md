@@ -1201,7 +1201,8 @@ the one that requests share has user id 65232 and no time limit (see Sessions).
 - An explicit child-launch flag, dropped per-request UID/GID (65200-65231),
   cleared supplementary groups, no privilege gains and disabled core dumps.
   Ordinary startup never probes or closes inherited descriptors.
-- At most 32 live children, a ten-minute request bound, cancellation/reaping and
+- At most 32 live children, a ten-minute request bound (an hour for an answer
+  that may take that long), cancellation/reaping and
   release of capacity only after the child exits. No automatic replay.
 - Domain-separated cache roots from the server-authorized workspace scope;
   missing scopes use fresh independent roots.

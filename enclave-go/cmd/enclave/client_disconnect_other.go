@@ -15,3 +15,5 @@ func init() {
 }
 
 func clientDisconnect(context.Context, io.Writer) <-chan struct{} { return nil }
+
+func canWatchClient(io.Writer) bool { return false }

@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"os"
 	"time"
+
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/streamhttp"
 )
 
 // DefaultDrainIdleDuration is how long a retiring proxy stays alive after its
@@ -18,8 +20,9 @@ import (
 const DefaultDrainIdleDuration = 6 * time.Minute
 
 const (
-	defaultDrainIdleDuration   = DefaultDrainIdleDuration
-	defaultDrainMaxDuration    = 35 * time.Minute
+	defaultDrainIdleDuration = DefaultDrainIdleDuration
+	// An answer that began just before a switch may take streamhttp.LongAnswer.
+	defaultDrainMaxDuration    = streamhttp.LongAnswer + 5*time.Minute
 	defaultInitialRestartDelay = time.Second
 	defaultMaxRestartDelay     = time.Minute
 	defaultSwitchRetryDelay    = time.Minute

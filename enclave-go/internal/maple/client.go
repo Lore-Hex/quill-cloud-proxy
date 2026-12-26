@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/streamhttp"
 )
 
 const (
@@ -154,6 +155,10 @@ func StartFailureClass(err error) string {
 // startBudget bounds attestation plus encrypted response headers.
 var startBudget = 125 * time.Second
 
+// requestBudget is how long a request may take in all, unless its answer may
+// take longer (streamhttp.WithLongAnswer).
+const requestBudget = 10 * time.Minute
+
 func init() {
 	for i := range uint32(concurrency) {
 		slots <- childUID + i
@@ -224,7 +229,7 @@ func startIn(slots chan uint32, ctx context.Context, key, scope string, body []b
 	default:
 		return 0, nil, ErrCapacityExhausted
 	}
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+	ctx, cancel := context.WithTimeout(ctx, streamhttp.Total(ctx, requestBudget))
 	ctx, guard := withSendGuard(ctx, cancel)
 	if err := sendcheck.Check(ctx); err != nil {
 		cancel()
