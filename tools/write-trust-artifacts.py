@@ -296,7 +296,7 @@ def trust_html(release: dict[str, Any]) -> str:
       <div class="panel">
         <h2>Client Verification</h2>
         <ul class="checks">
-          <li><span class="check">OK</span><span>Fetch <code>https://api.trustedrouter.com/attestation</code> over normal public TLS.</span></li>
+          <li><span class="check">OK</span><span>Fetch <code>https://api.trustedrouter.com/attestation</code> over TLS 1.3. The gateway also accepts TLS 1.2 (forward-secret, authenticated ciphers only) from programs that cannot use 1.3. Those connections are encrypted and still end inside the enclave, but they cannot be tied to an attestation, so <code>/attestation</code> refuses them. Use TLS 1.3 to verify your own connection.</span></li>
           <li><span class="check">OK</span><span>Verify the JWT issuer is <code>https://confidentialcomputing.googleapis.com</code>.</span></li>
           <li><span class="check">OK</span><span>Verify the audience is <code>quill-cloud</code>.</span></li>
           <li><span class="check">OK</span><span>Compare the attested image digest with the accepted measured digests on this page.</span></li>
