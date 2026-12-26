@@ -1524,3 +1524,61 @@ func TestWaferZDRHeaderContract(t *testing.T) {
 		})
 	}
 }
+
+func TestPhalaDirectRoutesAreExactAndPinnedToPhalaMachines(t *testing.T) {
+	prepare := func(provider, model, upstream string) (map[string]json.RawMessage, error) {
+		req := &qtypes.OpenAIChatRequest{Model: model,
+			Messages: []qtypes.OpenAIChatMessage{{Role: "user", Content: "test"}}}
+		body, err := adapter.ToAnthropic(req, req.Model)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, err := PrepareChatRequest(provider, upstream, req, body, []ChatMessage{{Role: "user", Content: "test"}}, ChatPreparationOptions{})
+		if err != nil {
+			return nil, err
+		}
+		var wire map[string]json.RawMessage
+		if err := json.Unmarshal(p.Bytes, &wire); err != nil {
+			t.Fatal(err)
+		}
+		return wire, nil
+	}
+	if len(phalaDirectRoutes) != 16 {
+		t.Fatalf("phalaDirectRoutes has %d rows", len(phalaDirectRoutes))
+	}
+	for model, native := range phalaDirectRoutes {
+		wire, err := prepare("phala", model, native)
+		if err != nil {
+			t.Fatalf("%s: %v", model, err)
+		}
+		if string(wire["model"]) != `"`+native+`"` || string(wire["provider"]) != `{"only":["phala"],"aci_verified":true}` {
+			t.Errorf("%s: model=%s provider=%s", model, wire["model"], wire["provider"])
+		}
+		// Another upstream ID for the same model is not this route.
+		if wire, err := prepare("phala", model, "phala/unreviewed"); err == nil && wire["provider"] != nil {
+			t.Errorf("%s: pinned an unreviewed upstream ID", model)
+		}
+	}
+	// An existing Phala route that names no upstream keeps its old mapping.
+	if got := directModelID("phala", "qwen/qwen-2.5-7b-instruct", ""); got != "phala/qwen-2.5-7b-instruct" {
+		t.Errorf("qwen/qwen-2.5-7b-instruct without upstream mapped to %q", got)
+	}
+	if got := directModelID("phala", "z-ai/glm-5.3", "phala/glm-5.3"); got != "" {
+		t.Errorf("z-ai/glm-5.3 accepted upstream %q", got)
+	}
+	// Only Phala direct routes carry the constraint.
+	for _, other := range [][3]string{
+		{"phala", "openai/gpt-oss-120b", "phala/gpt-oss-120b"},
+		{"phala", "z-ai/glm-5.2", "z-ai/glm-5.2"},
+		{"near-ai", "z-ai/glm-5.3-flash", ""},
+		{"tinfoil", "z-ai/glm-5.3", "glm-5-3"},
+	} {
+		wire, err := prepare(other[0], other[1], other[2])
+		if err != nil {
+			t.Fatalf("%v: %v", other, err)
+		}
+		if _, set := wire["provider"]; set {
+			t.Errorf("%v carries a provider constraint", other)
+		}
+	}
+}
