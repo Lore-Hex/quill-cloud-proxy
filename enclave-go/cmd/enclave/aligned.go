@@ -20,11 +20,16 @@ func alignedRoute(method, path string) (route string, aligned, ok bool) {
 	if !aligned {
 		return path, path == strings.TrimSuffix(alignedPathPrefix, "/"), false
 	}
+	serves := "POST"
 	switch route = "/v1/" + rest; route {
 	case "/v1/models":
-		return route, true, method == "GET" || method == "OPTIONS"
+		serves = "GET"
 	case "/v1/chat/completions", "/v1/responses", "/v1/messages":
-		return route, true, method == "POST" || method == "OPTIONS"
+	default:
+		return path, true, false
+	}
+	if method == serves || method == "OPTIONS" {
+		return route, true, true
 	}
 	return path, true, false
 }

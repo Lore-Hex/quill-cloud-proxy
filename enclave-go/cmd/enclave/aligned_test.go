@@ -39,7 +39,7 @@ func TestAlignedRouteIsAnExplicitList(t *testing.T) {
 		{"GET", "/v1/aligned", "/v1/aligned", true, false},
 	} {
 		route, aligned, ok := alignedRoute(tc.method, tc.path)
-		if aligned != tc.aligned || ok != tc.ok || (ok && route != tc.route) {
+		if aligned != tc.aligned || ok != tc.ok || route != tc.route {
 			t.Errorf("%s %s = %q %v %v", tc.method, tc.path, route, aligned, ok)
 		}
 	}
@@ -185,5 +185,54 @@ func TestAlignedOnlyReachesSubcalls(t *testing.T) {
 	}
 	if len(asked) != 1 || asked[0] != true {
 		t.Fatalf("subcall asked %v", asked)
+	}
+}
+
+// An aligned-only request is offered fewer routes, so what it met must not
+// decide for an ordinary request with the same key and body.
+func TestAlignedRequestsRememberRoutesApart(t *testing.T) {
+	req := &types.OpenAIChatRequest{Model: "trustedrouter/eu"}
+	key := func(ctx context.Context) string {
+		return providerRouteMemoryKey(ctx, "sk-test", "chat.completions", req)
+	}
+	ordinary, aligned := key(context.Background()), key(trustedrouter.WithAlignedOnly(context.Background()))
+	if ordinary == "" || aligned == "" || ordinary == aligned {
+		t.Fatalf("ordinary %q, aligned %q", ordinary, aligned)
+	}
+}
+
+func TestAlignedPolyphemusDoesNotChargeForAnUnalignedPick(t *testing.T) {
+	const row = `{"id":%q,"trustedrouter":{"supports_chat":true,"prepaid_available":true,"aligned":%t}}`
+	catalog := fmt.Sprintf(`{"data":[`+row+`,`+row+`]}`, "lab/good", true, "x/uncensored", false)
+	for _, tc := range []struct {
+		pick, final       string
+		settled, refunded int
+	}{
+		{"lab/good", "lab/good", 1, 0},
+		{"x/uncensored", "trustedrouter/auto", 0, 1},
+	} {
+		selector := selectionStub(func(context.Context, string, llm.SelectionControls, string) (*llm.ModelSelection, error) {
+			return &llm.ModelSelection{Model: tc.pick}, nil
+		})
+		gateway, req := &selectionGatewayStub{catalog: catalog}, selectionTestRequest()
+		if _, err := preparePolyphemus(trustedrouter.WithAlignedOnly(context.Background()), req, gateway, selector, "key", "test"); err != nil {
+			t.Fatal(err)
+		}
+		if req.Model != tc.final || gateway.settled != tc.settled || gateway.refunded != tc.refunded {
+			t.Errorf("%s: model %s, settled %d, refunded %d", tc.pick, req.Model, gateway.settled, gateway.refunded)
+		}
+	}
+	// A conversation pinned to a model that is not aligned chooses again.
+	calls := 0
+	selector := selectionStub(func(context.Context, string, llm.SelectionControls, string) (*llm.ModelSelection, error) {
+		calls++
+		return &llm.ModelSelection{Model: "lab/good"}, nil
+	})
+	req := pinnedHistoryRequest("x/uncensored")
+	if _, err := preparePolyphemus(trustedrouter.WithAlignedOnly(context.Background()), req, &selectionGatewayStub{catalog: catalog}, selector, "key", "test"); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 || req.Model != "lab/good" {
+		t.Fatalf("pinned: calls %d, model %s", calls, req.Model)
 	}
 }
