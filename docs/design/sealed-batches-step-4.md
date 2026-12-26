@@ -5,11 +5,12 @@ Where the two disagree, that document is right until this text is corrected.
 
 Status: the batch library is built, first in the Go, Python and JavaScript
 SDKs and after them in the Java, Rust and Swift SDKs. The first launch left
-deleting and partial results out, and no client offers them. This document
-stands on step 3 (`sealed-batches-step-3.md`), whose Appendix C fixes every
-byte a client produces and checks, and on `sealed-batches.md` for the
-sealing key and the custody list. `sealed-batches-rollout.md` says when it
-ships.
+deleting and partial results out, and no client offers them. The JavaScript
+SDK has the X25519 suite alone and no batch commands; what is said below
+about its X-Wing suite and its commands is design. This document stands on
+step 3 (`sealed-batches-step-3.md`), whose Appendix C fixes every byte a
+client produces and checks, and on `sealed-batches.md` for the sealing key
+and the custody list. `sealed-batches-rollout.md` says when it ships.
 
 ## What this step adds
 
@@ -46,10 +47,12 @@ changes in this step.
 3. **The result key's private half never leaves the customer's machine.**
    It is not sent, not logged, not put into an error, and not kept by the
    SDK anywhere but in the sealed job file the caller chose.
-4. **The sealed job file is the job.** Everything needed to fetch, verify
-   and open the answers is in it, and nothing on our side can replace it.
-   The SDK writes it, and the sealed body beside it, before it sends the
-   create, and tells the caller where they are.
+4. **The sealed job file is the job.** It holds what names the batch and
+   what its answers are checked with. Fetching them also takes the owner's
+   API key, and opening them the result key: its seed is in the file, or
+   the file names a key that the caller keeps elsewhere. Nothing on our
+   side can replace the file. The SDK writes it, and the sealed body beside
+   it, before it sends the create, and tells the caller where they are.
 5. **Never seal twice by itself.** A create whose outcome is not known is
    sent again byte for byte, from the stored body. An answer over TLS is
    not evidence: whoever has the gateway's TLS key can make any status
@@ -343,8 +346,9 @@ none there.
 
 **Swift's own verifier.** The Swift SDK uses no Sigstore library. It
 verifies the bundle itself, with CryptoKit's hashes and signatures. It
-takes one form, the one that `custody-list-gcp.yml` publishes today, and
-refuses every other, also one that another SDK's library would verify:
+takes one form and refuses every other, also one that another SDK's library
+would verify. So `custody-list-gcp.yml` has to go on publishing this form
+while a supported version needs it:
 
 - a bundle of version 0.3 with one signature over the list's SHA-256 and
   one signing certificate, which has a P-256 key and carries exactly one
@@ -696,8 +700,10 @@ and nothing else changes.
   no option, environment variable or host setting makes it seal after a
   failed check; the unsealed call never writes a job file and never sends
   a `seal` block.
-- **The private half**: it is in the job file and nowhere else. It is in no
-  log line, no error text, no request, at any log level.
+- **The private half**: a seed that the SDK made is in the job file and
+  nowhere else. Of a key that the caller keeps elsewhere, the file has the
+  suite, the public key and the name, and nothing more. No private half is
+  in a log line, an error text or a request, at any log level.
 - **Sending again**: at each point where a create can be interrupted, the
   process stopped and a new one started on the same job file, the bytes
   that go to the gateway are the stored body's; with the body file gone
