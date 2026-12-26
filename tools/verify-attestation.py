@@ -1029,9 +1029,9 @@ def _new_pyopenssl_context(*, ca_trust: bool = True) -> SSL.Context:
     # line would have silently downgraded every check. assert_tls13() below
     # makes it explicit and load-bearing.
     #
-    # The enclave independently refuses TLS 1.2 (alert 70), so advertising it
-    # cannot produce a weaker session; it only makes this hello look like the
-    # ones real clients send.
+    # Advertising 1.2 cannot produce a weaker session: the enclave uses 1.2 only
+    # for a hello that does not offer 1.3, and /attestation refuses it there. It
+    # only makes this hello look like the ones real clients send.
     if hasattr(ctx, "set_min_proto_version") and hasattr(SSL, "TLS1_2_VERSION"):
         ctx.set_min_proto_version(SSL.TLS1_2_VERSION)
     else:

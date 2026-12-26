@@ -195,3 +195,29 @@ func TestWebSearchRejectsExplicitPrivacy(t *testing.T) {
 		t.Fatal("search bypasses ZDR")
 	}
 }
+
+type tls12Conn struct {
+	*scriptedConn
+	version uint16
+}
+
+func (c *tls12Conn) ConnectionState() tls.ConnectionState {
+	return tls.ConnectionState{ServerName: "api.trustedrouter.com", Version: c.version}
+}
+
+// The handshake keeps TLS 1.2 off the confidential and trusted hosts by SNI.
+// A client can still name one of them in the Host header.
+func TestStricterHostsRefuseTLS12ByHostHeader(t *testing.T) {
+	const body = `{"provider":{"min_privacy":"trusted"}}`
+	for _, host := range []string{"api.confidential.trustedrouter.com", "API.TRUSTED.quillrouter.com.:443", "api.trustedrouter.com"} {
+		for _, version := range []uint16{tls.VersionTLS12, tls.VersionTLS13} {
+			raw := fmt.Sprintf("POST /v1/chat/completions HTTP/1.1\r\nHost: %s\r\nContent-Length: %d\r\n\r\n%s", host, len(body), body)
+			conn := &tls12Conn{newScriptedConn(raw, nil), version}
+			serveOne(context.Background(), conn, auth.New(nil), nil, nil, nil, nil, nil)
+			want := version == tls.VersionTLS12 && host != "api.trustedrouter.com"
+			if got := conn.writes.String(); strings.Contains(got, `"code":"tls13_required"`) != want || strings.HasPrefix(got, "HTTP/1.1 421 Misdirected Request") != want {
+				t.Errorf("host %s over %x: %s", host, version, got)
+			}
+		}
+	}
+}

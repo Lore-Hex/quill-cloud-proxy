@@ -127,13 +127,14 @@ program built on Apple's Secure Transport, such as Rust's `native-tls`.
 
 | | TLS 1.3 client | TLS 1.2-only client |
 |---|---|---|
-| Settings | Unchanged | ECDHE-ECDSA with AES-GCM or ChaCha20-Poly1305 only |
+| Settings | Unchanged | ECDHE-ECDSA with AES-GCM or ChaCha20-Poly1305, SHA-2 signatures, extended master secret |
 | Session tickets | Yes | No, they would weaken forward secrecy |
-| `/attestation` | Works | 503: this connection cannot be verified |
-| `api.confidential.*`, `api.trusted.*` | Works | Refused |
+| `/attestation` | Works | 503 `exporter channel binding unavailable` |
+| `api.confidential.*`, `api.trusted.*` | Works | Refused, by SNI and by `Host` (421) |
 | Strict post-quantum | Works | Refused |
 
 A 1.3 client cannot be pushed down to 1.2 unnoticed: the ServerHello carries
 the RFC 8446 downgrade marker, and the handshake transcript covers the hello.
 The self-signed server stays on 1.3 only. `QUILL_TLS_RESUMPTION=off` also turns
-the 1.2 exception off.
+the 1.2 exception off, but it is a build-time setting: production images are
+measured with their environment, so changing it needs a new release.

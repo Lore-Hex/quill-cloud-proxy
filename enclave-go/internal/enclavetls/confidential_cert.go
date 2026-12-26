@@ -28,6 +28,9 @@ func confidentialCertificateGetter(names []string, cache autocert.Cache, next fu
 	var mu sync.Mutex
 	certificates := make(map[string]entry)
 	return func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+		if !asciiName(hello.ServerName) {
+			return nil, fmt.Errorf("enclavetls: server name is not ASCII")
+		}
 		name := strings.ToLower(strings.TrimSuffix(hello.ServerName, "."))
 		if !apihosts.Confidential(name) && !apihosts.Trusted(name) && name != "api.nytokenexchange.com" {
 			return next(hello)

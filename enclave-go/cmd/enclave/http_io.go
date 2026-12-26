@@ -1228,6 +1228,8 @@ func statusText(status int) string {
 		return "Conflict"
 	case 410:
 		return "Gone"
+	case 421:
+		return "Misdirected Request"
 	case 429:
 		return "Too Many Requests"
 	case 501:

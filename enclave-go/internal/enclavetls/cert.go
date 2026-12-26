@@ -584,8 +584,8 @@ func (c *memoryACMECache) Delete(_ context.Context, key string) error {
 // perfectly happy with the ECDSA leaf the server already serves everyone else.
 //
 // That heuristic predates TLS 1.3, where the certificate's key type is governed
-// by signature_algorithms and NOT by key-exchange groups. This server requires
-// 1.3 (it rejects 1.2 outright), so the retry is sound.
+// by signature_algorithms and NOT by key-exchange groups. The retry only ever
+// adds P-256 for 1.3 clients: allowsTLS12 admits no 1.2 client without it.
 //
 // It stopped being theoretical: OpenSSL 3.5+ leads with post-quantum/X25519
 // groups and can omit P-256 entirely. Reproduced live 2026-08-07 against both
