@@ -39,17 +39,17 @@ func TestSealedItemClosedRouteIsAnsweredBeforeTheKeysLenienceIsAsked(t *testing.
 	}{
 		{"chat", "/v1/chat/completions",
 			`{"model":"test/model","stream":false,"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"web_search"}],"safety_settings":[]}`,
-			`{"model":"test/model","stream":false,"messages":[{"role":"user","content":"hi"}],"safety_settings":[]}`},
+			`{"model":"test/model","stream":false,"messages":[{"role":"user","content":"hi"}],"safety_settings":[],"provider":{"min_privacy":"open"}}`},
 		{"responses", "/v1/responses",
 			`{"model":"test/model","stream":false,"input":"hi","tools":[{"type":"web_search"}],"safety_settings":[{"category":"any"}]}`,
-			`{"model":"test/model","stream":false,"input":"hi","safety_settings":[{"category":"any"}]}`},
+			`{"model":"test/model","stream":false,"input":"hi","safety_settings":[{"category":"any"}],"provider":{"min_privacy":"open"}}`},
 		// Serial selection under another spelling of its name, and as the
 		// one model of a list without fallbacks: the decision reads the names
 		// as the handler normalizes them. (The second has the chat body's
 		// parameter, which the chat case's open route shows needs lenience.)
 		{"chat, serial selection by another name", "/v1/chat/completions",
 			`{"model":"nyte/polyphemus-1.0","stream":false,"messages":[{"role":"user","content":"hi"}],"safety_settings":[]}`,
-			`{"model":"nyte/model","stream":false,"messages":[{"role":"user","content":"hi"}],"safety_settings":[]}`},
+			`{"model":"nyte/model","stream":false,"messages":[{"role":"user","content":"hi"}],"safety_settings":[],"provider":{"min_privacy":"open"}}`},
 		{"chat, serial selection as the only model", "/v1/chat/completions",
 			`{"models":["trustedrouter/polyphemus-1.0"],"allow_fallbacks":false,"stream":false,"messages":[{"role":"user","content":"hi"}],"safety_settings":[]}`,
 			""},
@@ -167,7 +167,7 @@ func TestSealedItemResponseTooLargeToReturnKeepsItsCharge(t *testing.T) {
 		executor := &batchEnclaveExecutor{registry: auth.New(nil), backend: backend, gateway: cp.gateway()}
 		marked := trustedrouter.WithSealedItem(context.Background(), "batch_large", 4)
 		status, _, body, err := executor.Execute(marked, lookupHash, "/v1/chat/completions",
-			[]byte(`{"model":"test/model","stream":false,"messages":[{"role":"user","content":"hello"}],"max_tokens":32}`), itemKey)
+			[]byte(`{"model":"test/model","stream":false,"messages":[{"role":"user","content":"hello"}],"max_tokens":32,"provider":{"min_privacy":"open"}}`), itemKey)
 		return cp, marked, status, body, err
 	}
 	settlements := func(cp *sealedRecordingControlPlane) int {
@@ -223,10 +223,10 @@ func TestSealedItemSettlementFailureLogsNoControlPlaneText(t *testing.T) {
 	)
 	lookupHash := trustedrouter.LookupHash("sealed-refused-bearer")
 	cases := []struct{ name, endpoint, body string }{
-		{"chat", "/v1/chat/completions", `{"model":"test/model","stream":false,"messages":[{"role":"user","content":"hello"}],"max_tokens":32}`},
-		{"responses", "/v1/responses", `{"model":"test/model","stream":false,"input":"hello","max_output_tokens":32}`},
-		{"messages", "/v1/messages", `{"model":"test/model","stream":false,"max_tokens":32,"messages":[{"role":"user","content":"hello"}]}`},
-		{"embeddings", "/v1/embeddings", `{"model":"test/model","input":"hello world"}`},
+		{"chat", "/v1/chat/completions", `{"model":"test/model","stream":false,"messages":[{"role":"user","content":"hello"}],"max_tokens":32,"provider":{"min_privacy":"open"}}`},
+		{"responses", "/v1/responses", `{"model":"test/model","stream":false,"input":"hello","max_output_tokens":32,"provider":{"min_privacy":"open"}}`},
+		{"messages", "/v1/messages", `{"model":"test/model","stream":false,"max_tokens":32,"messages":[{"role":"user","content":"hello"}],"provider":{"min_privacy":"open"}}`},
+		{"embeddings", "/v1/embeddings", `{"model":"test/model","input":"hello world","provider":{"min_privacy":"open"}}`},
 	}
 	serve := func(t *testing.T, ctx context.Context, endpoint, body string) string {
 		t.Helper()

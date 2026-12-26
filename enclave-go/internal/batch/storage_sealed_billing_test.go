@@ -126,12 +126,14 @@ func settleSealedItem(ctx context.Context, client *trustedrouter.Client, route s
 		return errors.New("the request carries no sealed item")
 	}
 	key := fmt.Sprintf("tr-batch:%s:%d", id, index)
+	// The control plane here names no provider at all.
+	anyProvider := &qtypes.ProviderRouting{MinPrivacy: "open"}
 	var authorization *trustedrouter.Authorization
 	var err error
 	if route == "embeddings" {
-		authorization, err = client.AuthorizeEmbeddingsWithRouteSync(ctx, "owner", &qtypes.EmbeddingRequest{Model: "openai/text-embedding-3-small", IdempotencyKey: key}, usage.InputTokens, route)
+		authorization, err = client.AuthorizeEmbeddingsWithRouteSync(ctx, "owner", &qtypes.EmbeddingRequest{Model: "openai/text-embedding-3-small", IdempotencyKey: key, Provider: anyProvider}, usage.InputTokens, route)
 	} else {
-		authorization, err = client.AuthorizeWithRoute(ctx, "owner", &qtypes.OpenAIChatRequest{Model: "openai/gpt-4o-mini", IdempotencyKey: key}, route)
+		authorization, err = client.AuthorizeWithRoute(ctx, "owner", &qtypes.OpenAIChatRequest{Model: "openai/gpt-4o-mini", IdempotencyKey: key, Provider: anyProvider}, route)
 	}
 	if err != nil {
 		return err

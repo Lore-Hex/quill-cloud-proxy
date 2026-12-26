@@ -32,7 +32,18 @@ type sealedItem struct {
 	nonce string
 	// stopped reports whether the run that the item was marked in was stopped.
 	stopped func() bool
+	// earlier says that the item's batch was created before sealedLevelFrom.
+	earlier bool
 }
+
+// sealedLevelFrom is 2026-12-27T00:00:00Z in Unix seconds. From then on the
+// requests of a new managed batch have a privacy level when they name none
+// (SealedItemRouting). A gateway without that rule can have authorized an item
+// of an earlier batch. The gateway that runs the item again has to ask with the
+// same request: the control plane refuses another one under the item's key, and
+// the item would lose the charge that it had. A managed batch is over 25 hours
+// after its create, so the constant and sealedItem.earlier can go after that.
+const sealedLevelFrom = 1_798_329_600
 
 // WithSealedItem marks ctx as carrying the request of item index of the
 // sealed batch batchID (first launch design, "The idempotency key"). The
@@ -48,13 +59,16 @@ func WithSealedItem(ctx context.Context, batchID string, index int64) context.Co
 
 // WithSealedItemJob names the job of ctx's item by the digest of the job's
 // manifest, so that every attempt of the item is one invocation to the
-// control plane (sealedItemNonce).
-func WithSealedItemJob(ctx context.Context, manifest [sha256.Size]byte) context.Context {
+// control plane (sealedItemNonce). createdAt is the job's create in Unix
+// seconds, which decides whether the item's request has a privacy level when it
+// names none (sealedLevelFrom).
+func WithSealedItemJob(ctx context.Context, manifest [sha256.Size]byte, createdAt int64) context.Context {
 	item, ok := ctx.Value(sealedItemKey{}).(sealedItem)
 	if !ok {
 		return ctx
 	}
 	item.nonce = sealedItemNonce(manifest, item.index)
+	item.earlier = createdAt < sealedLevelFrom
 	return context.WithValue(ctx, sealedItemKey{}, item)
 }
 
@@ -289,6 +303,75 @@ func SealedItem(ctx context.Context) (batchID string, index int64, ok bool) {
 	return item.batchID, item.index, ok
 }
 
+// SealedItemRouting is the routing preferences under which the request that ctx
+// carries is authorized and sent. An item of a sealed batch goes to a
+// confidential provider unless its request asks for another privacy level
+// (docs/design/sealed-batches-first-launch.md). So one that names no
+// provider.min_privacy asks for "confidential". A level that the request names
+// stands, a lower one too, and so does every other preference. provider itself
+// is not changed.
+//
+// An item that runs under a grant has its level from the grant
+// (sealedItemGrantAllowed), and an ordinary request has what it came with. So
+// has an item of a batch that was created before the rule (sealedLevelFrom).
+func SealedItemRouting(ctx context.Context, provider *qtypes.ProviderRouting) *qtypes.ProviderRouting {
+	if !lacksSealedLevel(ctx, provider) {
+		return provider
+	}
+	var routing qtypes.ProviderRouting
+	if provider != nil {
+		routing = *provider
+	}
+	routing.MinPrivacy = "confidential"
+	return &routing
+}
+
+// sealedLevelApplies reports whether the request that ctx carries has a privacy
+// level when it names none.
+func sealedLevelApplies(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	item, sealed := ctx.Value(sealedItemKey{}).(sealedItem)
+	return sealed && !item.earlier && auctionGrantRunFromContext(ctx) == nil
+}
+
+// lacksSealedLevel reports whether that request, with provider as its routing
+// preferences, names none.
+func lacksSealedLevel(ctx context.Context, provider *qtypes.ProviderRouting) bool {
+	return sealedLevelApplies(ctx) && (provider == nil || strings.TrimSpace(provider.MinPrivacy) == "")
+}
+
+// ExplainSealedLevel is message, the text of a refusal that a request can get
+// because it asks for confidential providers. For an item that asks for them when
+// it names no level (SealedItemRouting) it also says that: the customer may not
+// have named one. A trusted level is always the request's own.
+func ExplainSealedLevel(ctx context.Context, message string) string {
+	if !sealedLevelApplies(ctx) || !ConfidentialOnly(ctx) || TrustedOnly(ctx) {
+		return message
+	}
+	const level = "A request of a sealed batch goes to confidential providers alone unless it names another provider.min_privacy."
+	if message = strings.TrimRight(strings.TrimSpace(message), "."); message == "" {
+		return level
+	}
+	return message + ". " + level
+}
+
+// explainSealedRefusal is err, the control plane's answer to an authorization,
+// with the message of ExplainSealedLevel when it refuses the model under the
+// request's routing preferences.
+func explainSealedRefusal(ctx context.Context, err error) error {
+	var refused *ControlPlaneError
+	if !errors.As(err, &refused) || refused.StatusCode != http.StatusBadRequest || refused.Type != "model_not_supported" {
+		return err
+	}
+	explained := *refused
+	if explained.Message = ExplainSealedLevel(ctx, refused.Message); explained.Message == refused.Message {
+		return err
+	}
+	return &explained
+}
+
 func sealedRouteUnavailableError(path string) *ControlPlaneError {
 	return &ControlPlaneError{
 		Path:       path,
@@ -389,6 +472,10 @@ func sealedItemGrantAllowed(batchID string, run *AuctionGrantRun) bool {
 		confidential && grant.UpstreamModel == upstream && !HelperProvider(grant.Provider)
 }
 
+// validateSealedChatAuthorization refuses a sealed item's request that must not
+// be authorized. One of a managed batch has to name its privacy level by now
+// (SealedItemRouting): without one the control plane could choose any provider,
+// and nobody would have asked for that.
 func validateSealedChatAuthorization(ctx context.Context, req *qtypes.OpenAIChatRequest, routeType, path string) (bool, error) {
 	batchID, index, sealed := SealedItem(ctx)
 	if !sealed {
@@ -398,7 +485,8 @@ func validateSealedChatAuthorization(ctx context.Context, req *qtypes.OpenAIChat
 		return true, sealedRouteUnavailableError(path)
 	}
 	run := auctionGrantRunFromContext(ctx)
-	if req != nil && sealedItemIdempotencyKeyAllowed(batchID, index, req.IdempotencyKey) && sealedItemGrantAllowed(batchID, run) {
+	if req != nil && sealedItemIdempotencyKeyAllowed(batchID, index, req.IdempotencyKey) && sealedItemGrantAllowed(batchID, run) &&
+		!lacksSealedLevel(ctx, req.Provider) {
 		return true, nil
 	}
 	refused := sealedRouteUnavailableError(path)
@@ -420,7 +508,8 @@ func validateSealedEmbeddingsAuthorization(ctx context.Context, req *qtypes.Embe
 	// No grant is one for embeddings, so an item of a Pool batch, which runs
 	// under a grant alone, has no embeddings request.
 	if auctionGrantRunFromContext(ctx) != nil || !sealedItemGrantAllowed(batchID, nil) ||
-		req == nil || !sealedEmbeddingsRouteAllowed(routeType) || !sealedItemIdempotencyKeyAllowed(batchID, index, req.IdempotencyKey) {
+		req == nil || !sealedEmbeddingsRouteAllowed(routeType) || !sealedItemIdempotencyKeyAllowed(batchID, index, req.IdempotencyKey) ||
+		lacksSealedLevel(ctx, req.Provider) {
 		return true, sealedRouteUnavailableError(path)
 	}
 	return true, nil
@@ -493,7 +582,7 @@ func keepUsableRoutes(ctx context.Context, auth *Authorization, fallbacks bool, 
 			Path:          path,
 			StatusCode:    http.StatusBadRequest,
 			Type:          "sealed_route_unavailable",
-			Message:       "no provider that takes sealed batch items offers this model under the request's routing preferences",
+			Message:       ExplainSealedLevel(ctx, "no provider that takes sealed batch items offers this model under the request's routing preferences"),
 			noSealedRoute: true,
 		}
 	}

@@ -901,6 +901,13 @@ release that does it. Beside it, every time: the model provider sees the
 request unless the customer asks for confidential routes; what stays
 visible; what happens when a key is lost.
 
+Once a request that names no privacy level goes to confidential providers
+alone (`sealed-batches-first-launch.md` has the rule and the time from
+which it holds), public text calls a sealed batch end-to-end encrypted,
+with no qualification beside it. The three points above are then stated
+where the documentation describes them; the first is about a request that
+asks for a lower level.
+
 ### 4. SDK batch clients and the tool
 
 1. The vectors and the reference client, with 3a.

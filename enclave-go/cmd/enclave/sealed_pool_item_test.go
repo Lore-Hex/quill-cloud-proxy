@@ -892,7 +892,7 @@ func startSealedManagedItems(t *testing.T, provider llm.Client) func(context.Con
 	executor := &batchEnclaveExecutor{registry: auth.New(nil), backend: provider, gateway: cp.gateway()}
 	return func(ctx context.Context) (int, trustedrouter.AuctionGrantOutcome) {
 		status, _, _, err := executor.Execute(trustedrouter.WithSealedItem(ctx, "batch_managed", 0), trustedrouter.LookupHash("sealed-managed-bearer"), "/v1/chat/completions",
-			[]byte(`{"model":"test/model","stream":false,"messages":[{"role":"user","content":"hello"}],"max_tokens":32}`), "tr-batch:batch_managed:0")
+			[]byte(`{"model":"test/model","stream":false,"messages":[{"role":"user","content":"hello"}],"max_tokens":32,"provider":{"min_privacy":"open"}}`), "tr-batch:batch_managed:0")
 		if err != nil {
 			t.Fatalf("Execute: %v", err)
 		}

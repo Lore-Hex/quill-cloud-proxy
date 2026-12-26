@@ -607,6 +607,7 @@ func (s *Service) createSealedPermitted(
 		Model:    create.Model,
 		Requests: items,
 		pool:     pool,
+		sealed:   true,
 	}
 	defer func() {
 		for i := range req.Requests {

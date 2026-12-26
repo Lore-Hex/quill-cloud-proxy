@@ -35,7 +35,7 @@ func billingClient(reply string, code int, calls *int) *Client {
 func markedHold(t *testing.T, client *Client) (context.Context, *Authorization) {
 	t.Helper()
 	ctx := WithSealedItem(context.Background(), "batch_0123456789abcdef0123456789abcdef", 0)
-	req := &qtypes.OpenAIChatRequest{Model: "example", IdempotencyKey: "tr-batch:batch_0123456789abcdef0123456789abcdef:0"}
+	req := &qtypes.OpenAIChatRequest{Model: "example", IdempotencyKey: "tr-batch:batch_0123456789abcdef0123456789abcdef:0", Provider: anyProvider()}
 	auth, err := client.AuthorizeWithRoute(ctx, "fixture", req, "chat.completions")
 	if err != nil || !auth.ForSealedItem() || auth.AuthorizationID != "a" {
 		t.Fatalf("marked authorization failed: %v", err)
@@ -192,13 +192,13 @@ func TestSealedGrantAndPolicyBoundaries(t *testing.T) {
 	c := billingClient(settledReply, 200, &calls)
 	ctx, auth := markedHold(t, c)
 	mixed := context.WithValue(ctx, auctionGrantRunContextKey{}, &AuctionGrantRun{})
-	req := &qtypes.OpenAIChatRequest{Model: "example", IdempotencyKey: "tr-batch:batch_0123456789abcdef0123456789abcdef:0"}
+	req := &qtypes.OpenAIChatRequest{Model: "example", IdempotencyKey: "tr-batch:batch_0123456789abcdef0123456789abcdef:0", Provider: anyProvider()}
 	for _, tc := range []struct {
 		context context.Context
 		deny    bool
 	}{{ctx, false}, {mixed, true}} {
 		chat, chatErr := validateSealedChatAuthorization(tc.context, req, "chat.completions", "/internal/gateway/authorize")
-		emb := &qtypes.EmbeddingRequest{Model: req.Model, IdempotencyKey: req.IdempotencyKey}
+		emb := &qtypes.EmbeddingRequest{Model: req.Model, IdempotencyKey: req.IdempotencyKey, Provider: anyProvider()}
 		embed, embedErr := validateSealedEmbeddingsAuthorization(tc.context, emb, "embeddings", "/internal/gateway/authorize")
 		if !chat || !embed || (chatErr != nil) != tc.deny || (embedErr != nil) != tc.deny {
 			t.Fatal("unexpected grant validation")

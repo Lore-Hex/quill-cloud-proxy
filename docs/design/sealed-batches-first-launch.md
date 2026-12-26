@@ -194,6 +194,41 @@ Consequences, each of which S or R said otherwise:
   confidential or trusted providers alone, a route that the gateway's list
   does not admit is taken out for it in the same way, unless it allows no
   fallbacks: then its list is judged as it came.
+- **An item goes to a confidential provider unless its request asks for
+  another level.** A request of a managed job that names no
+  `provider.min_privacy` is handled as if it named `confidential`. The
+  handlers of the four batch endpoints do that to the parsed request,
+  before anything reads its level, so the body is not read a second time in
+  another way. A level that the request names stands, a lower one too; every
+  other preference is kept, and none of them counts as a level
+  (`zdr` does not). For a marked request without a grant the client refuses
+  to ask the control plane when no level is named, so a handler that left
+  this out could not reach a provider. An item of a Pool job has its level
+  from its grant, and an ordinary batch is as it was.
+  - A create does not judge whether a model has a confidential provider: the
+    control plane knows which models a name stands for. An item for which
+    there is none ends as a failed item that is not charged, with the refusal
+    that any request for confidential providers gets
+    (`400 model_not_supported`, or `503 confidential_route_unavailable` when
+    the gateway's own list admits none of the routes offered). Its message
+    adds that the request can name another level. So does the refusal of a
+    chat or responses request that asks for `deidentify`, which is not
+    offered together with that level.
+  - A sealed create for embeddings takes a `provider` that has `min_privacy`
+    and nothing else, so that a level can be named there too. It refuses the
+    member under another spelling (`Provider`), because the reader of the
+    running request would take it. An ordinary create for embeddings still
+    takes no `provider`.
+  - The rule holds for the jobs that were created from 2026-12-27T00:00:00Z
+    on, by the create time in the job's manifest. A gateway without the rule
+    can have authorized an item of an earlier job, for any provider. The
+    control plane refuses another request under the same item's key. So a
+    gateway with the rule could not go on with that authorization: the item
+    would end as failed and uncharged, although it may have been charged. An
+    item of an earlier job therefore asks for what its request says, whenever
+    it runs. That ends with the job's hard end, 25 hours after its create.
+  - So every gateway has to have the rule before that time, and from then on
+    no gateway without it may serve sealed batches.
 - **A sealed create never selects another path.** It has an entry point
   of its own. A missing keyring, a failed storage setup, a missing
   permission or a malformed sealed request ends in a refusal, never in

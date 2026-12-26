@@ -137,6 +137,9 @@ func newSealedRecordingControlPlane(t *testing.T, authorizeProvider, authorizeMo
 			if rawReserve, ok := body["additional_cost_reservation_microdollars"]; ok {
 				resp["additional_cost_reservation_microdollars"] = rawReserve
 			}
+			if body["rampart_applied"] == true { // the fee for de-identification
+				resp["rampart_fee_basis_points"] = 550
+			}
 			encoded, _ := json.Marshal(map[string]any{"data": resp})
 			_, _ = w.Write(encoded)
 		case "/internal/gateway/settle":
@@ -401,7 +404,7 @@ func TestSealedItemOpenPathsIdempotencyAndAllowlistedBodies(t *testing.T) {
 		{
 			name:          "chat completions",
 			endpoint:      "/v1/chat/completions",
-			body:          `{"model":"test/model","stream":false,"messages":[{"role":"user","content":"hello"}],"max_tokens":32,"user":"u1","session_id":"s1","metadata":{"k":"v"}}`,
+			body:          `{"model":"test/model","stream":false,"messages":[{"role":"user","content":"hello"}],"max_tokens":32,"user":"u1","session_id":"s1","metadata":{"k":"v"},"provider":{"min_privacy":"open"}}`,
 			wantAuthCount: 1,
 			wantKeys:      []string{itemKey},
 			authAllowlist: allowedChatAuth,
@@ -409,7 +412,7 @@ func TestSealedItemOpenPathsIdempotencyAndAllowlistedBodies(t *testing.T) {
 		{
 			name:          "chat completions with a safety identifier",
 			endpoint:      "/v1/chat/completions",
-			body:          `{"model":"test/model","stream":false,"messages":[{"role":"user","content":"hello"}],"max_tokens":32,"safety_identifier":"marker_safety_id"}`,
+			body:          `{"model":"test/model","stream":false,"messages":[{"role":"user","content":"hello"}],"max_tokens":32,"safety_identifier":"marker_safety_id","provider":{"min_privacy":"open"}}`,
 			wantAuthCount: 1,
 			wantKeys:      []string{itemKey},
 			authAllowlist: allowedChatAuth,
@@ -417,7 +420,7 @@ func TestSealedItemOpenPathsIdempotencyAndAllowlistedBodies(t *testing.T) {
 		{
 			name:          "responses",
 			endpoint:      "/v1/responses",
-			body:          `{"model":"test/model","stream":false,"input":"hello","max_output_tokens":32,"user":"u1","metadata":{"k":"v"}}`,
+			body:          `{"model":"test/model","stream":false,"input":"hello","max_output_tokens":32,"user":"u1","metadata":{"k":"v"},"provider":{"min_privacy":"open"}}`,
 			wantAuthCount: 1,
 			wantKeys:      []string{itemKey},
 			authAllowlist: allowedChatAuth,
@@ -425,7 +428,7 @@ func TestSealedItemOpenPathsIdempotencyAndAllowlistedBodies(t *testing.T) {
 		{
 			name:          "messages",
 			endpoint:      "/v1/messages",
-			body:          `{"model":"test/model","stream":false,"max_tokens":32,"messages":[{"role":"user","content":"hello"}],"metadata":{"user_id":"u1"}}`,
+			body:          `{"model":"test/model","stream":false,"max_tokens":32,"messages":[{"role":"user","content":"hello"}],"metadata":{"user_id":"u1"},"provider":{"min_privacy":"open"}}`,
 			wantAuthCount: 1,
 			wantKeys:      []string{itemKey},
 			authAllowlist: allowedChatAuth,
@@ -433,7 +436,7 @@ func TestSealedItemOpenPathsIdempotencyAndAllowlistedBodies(t *testing.T) {
 		{
 			name:          "embeddings",
 			endpoint:      "/v1/embeddings",
-			body:          `{"model":"test/model","input":"hello world","user":"u1","session_id":"s1","metadata":{"k":"v"}}`,
+			body:          `{"model":"test/model","input":"hello world","user":"u1","session_id":"s1","metadata":{"k":"v"},"provider":{"min_privacy":"open"}}`,
 			wantAuthCount: 1,
 			wantKeys:      []string{itemKey},
 			authAllowlist: allowedEmbAuth,
@@ -525,7 +528,7 @@ func TestSealedItemVisibilityNoMarkersLeakAndUnmarkedParity(t *testing.T) {
 		`"session_id":"marker_session_3a7b",` +
 		`"trace":{"trace_id":"marker_trace_2b6c"},` +
 		`"tags":{"env":"marker_tag_1c5d"},` +
-		`"provider":{"only":["test"],"ignore":["other-provider"]}` +
+		`"provider":{"only":["test"],"ignore":["other-provider"],"min_privacy":"open"}` +
 		`}`)
 
 	// Marked run: the routing wishes name provider "test", which the control
@@ -622,7 +625,7 @@ func TestSealedItemVisibilityNoMarkersLeakAndUnmarkedParity(t *testing.T) {
 		mismatchExec := &batchEnclaveExecutor{registry: auth.New(nil), backend: &auctionFakeLLM{}, gateway: mismatchCP.gateway()}
 		// The check holds an authorization to the request's model when
 		// fallbacks are off; a sealed item's routing wishes are held to.
-		body := []byte(`{"model":"test/model","stream":false,"messages":[{"role":"user","content":"hi"}],"provider":{"allow_fallbacks":false}}`)
+		body := []byte(`{"model":"test/model","stream":false,"messages":[{"role":"user","content":"hi"}],"provider":{"allow_fallbacks":false,"min_privacy":"open"}}`)
 		var status int
 		logs := captureStderr(t, func() {
 			var err error
@@ -688,7 +691,7 @@ func TestSealedItemVisibilityNoMarkersLeakAndUnmarkedParity(t *testing.T) {
 	// retry's compacted copy.
 	t.Run("queued retry keeps the sealed mark through its authorization", func(t *testing.T) {
 		retryGateway := markedCP.gateway()
-		sealedAuth, err := retryGateway.AuthorizeWithRoute(markedCtx, "bearer", &types.OpenAIChatRequest{Model: "test/model", IdempotencyKey: itemKey}, "chat.completions")
+		sealedAuth, err := retryGateway.AuthorizeWithRoute(markedCtx, "bearer", &types.OpenAIChatRequest{Model: "test/model", IdempotencyKey: itemKey, Provider: &types.ProviderRouting{MinPrivacy: "open"}}, "chat.completions")
 		if err != nil {
 			t.Fatalf("marked AuthorizeWithRoute: %v", err)
 		}
@@ -861,8 +864,9 @@ func TestSealedItemAuthorizeCallSitesPinned(t *testing.T) {
 // TestSealedItemMarkReferencesPinned: WithSealedItem and WithSealedItemJob
 // appear outside tests only in their declarations and the batch worker's sealed run,
 // SealedItem appears outside tests only in its declaration and the pinned list
-// of readers, and what a settlement under the mark charged is read only by
-// the sealed run and the batch executor's size failure.
+// of readers, what a settlement under the mark charged is read only by the
+// sealed run and the batch executor's size failure, and an item gets its privacy
+// level in the handlers of the batch endpoints alone.
 func TestSealedItemMarkReferencesPinned(t *testing.T) {
 	const (
 		sealedFile     = "internal/trustedrouter/sealed_item.go"
@@ -916,9 +920,16 @@ func TestSealedItemMarkReferencesPinned(t *testing.T) {
 		{name: "SealedItemSettledUsage", file: sealedRunFile, function: "SealedItemSettledUsage"},
 		{name: "SealedItemSettledUsage", file: sealedRunFile, function: "executeAndCheckpointSealed"},
 		{name: "SealedItemSettledUsage", file: executorFile, function: "execute"},
+		// SealedItemRouting, which gives an item its privacy level when its
+		// request names none: its declaration and the handlers of the four batch
+		// endpoints.
+		{name: "SealedItemRouting", file: sealedFile, function: "SealedItemRouting"},
+		{name: "SealedItemRouting", file: mainFile, function: "serveOneRequest"},
+		{name: "SealedItemRouting", file: mainFile, function: "serveMessages"},
+		{name: "SealedItemRouting", file: "cmd/enclave/embeddings.go", function: "serveEmbeddings"},
 	}
 
-	requireAuctionGrantReferences(t, want, "WithSealedItem", "WithSealedItemJob", "SealedItem", "SealedItemSettlement", "SealedItemSettledUsage")
+	requireAuctionGrantReferences(t, want, "WithSealedItem", "WithSealedItemJob", "SealedItem", "SealedItemSettlement", "SealedItemSettledUsage", "SealedItemRouting")
 }
 
 // TestSealedItemTakesNoSpeculativeDecision: with speculation configured, a
@@ -928,7 +939,7 @@ func TestSealedItemMarkReferencesPinned(t *testing.T) {
 func TestSealedItemTakesNoSpeculativeDecision(t *testing.T) {
 	lookupHash := trustedrouter.LookupHash("sealed-spec-bearer")
 	const itemKey = "tr-batch:batch_spec:4"
-	body := []byte(`{"model":"test/model","stream":false,"messages":[{"role":"user","content":"` + strings.Repeat("x", 9000) + `"}],"max_tokens":32}`)
+	body := []byte(`{"model":"test/model","stream":false,"messages":[{"role":"user","content":"` + strings.Repeat("x", 9000) + `"}],"max_tokens":32,"provider":{"min_privacy":"open"}}`)
 
 	decisions := func(t *testing.T, ctx context.Context) []string {
 		t.Helper()
@@ -977,7 +988,7 @@ func TestSealedItemTakesNoSpeculativeDecision(t *testing.T) {
 func TestSealedItemStructuredOutputFailureLogsFixedWords(t *testing.T) {
 	lookupHash := trustedrouter.LookupHash("sealed-format-bearer")
 	const itemKey = "tr-batch:batch_format:1"
-	body := []byte(`{"model":"test/model","stream":false,"input":"answer in json","text":{"format":{"type":"json_object"}}}`)
+	body := []byte(`{"model":"test/model","stream":false,"input":"answer in json","text":{"format":{"type":"json_object"}},"provider":{"min_privacy":"open"}}`)
 
 	run := func(t *testing.T, ctx context.Context) string {
 		t.Helper()

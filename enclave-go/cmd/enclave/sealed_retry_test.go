@@ -25,7 +25,7 @@ func TestSealedRetryKeepsRestrictions(t *testing.T) {
 	defer server.Close()
 	c := trustedrouter.New(server.URL, "fixture", server.Client())
 	ctx := trustedrouter.WithSealedItem(context.Background(), "batch_0123456789abcdef0123456789abcdef", 0)
-	req := &qtypes.OpenAIChatRequest{Model: "example", IdempotencyKey: "tr-batch:batch_0123456789abcdef0123456789abcdef:0"}
+	req := &qtypes.OpenAIChatRequest{Model: "example", IdempotencyKey: "tr-batch:batch_0123456789abcdef0123456789abcdef:0", Provider: &qtypes.ProviderRouting{MinPrivacy: "open"}}
 	a, err := c.AuthorizeWithRoute(ctx, "fixture", req, "chat.completions")
 	if err != nil {
 		t.Fatal(err)

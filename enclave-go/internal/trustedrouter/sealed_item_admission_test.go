@@ -91,13 +91,13 @@ var authorizeForItem = map[string]func(context.Context, *Client) (*Authorization
 	"responses": authorizeChatRoute("responses"),
 	"messages":  authorizeChatRoute("messages"),
 	"embeddings": func(ctx context.Context, c *Client) (*Authorization, error) {
-		return c.AuthorizeEmbeddings(ctx, "sk-test", &qtypes.EmbeddingRequest{Model: "test/embed", IdempotencyKey: admissionKey}, 10)
+		return c.AuthorizeEmbeddings(ctx, "sk-test", &qtypes.EmbeddingRequest{Model: "test/embed", IdempotencyKey: admissionKey, Provider: anyProvider()}, 10)
 	},
 }
 
 func authorizeChatRoute(route string) func(context.Context, *Client) (*Authorization, error) {
 	return func(ctx context.Context, c *Client) (*Authorization, error) {
-		return c.AuthorizeWithRoute(ctx, "sk-test", &qtypes.OpenAIChatRequest{Model: "test/model", IdempotencyKey: admissionKey}, route)
+		return c.AuthorizeWithRoute(ctx, "sk-test", &qtypes.OpenAIChatRequest{Model: "test/model", IdempotencyKey: admissionKey, Provider: anyProvider()}, route)
 	}
 }
 

@@ -338,10 +338,13 @@ func TestSealedPoolItemHasNoOtherAuthorization(t *testing.T) {
 	var auth *Authorization
 	var err error
 	for _, route := range []string{"chat.completions", "responses", "messages", "embeddings"} {
+		confidential := &qtypes.ProviderRouting{MinPrivacy: "confidential"}
 		if route == "embeddings" {
-			auth, err = client.AuthorizeEmbeddingsWithRoute(marked, "b", &qtypes.EmbeddingRequest{Model: grant.Model, IdempotencyKey: sealedPoolTestKey}, 3, route)
+			auth, err = client.AuthorizeEmbeddingsWithRoute(marked, "b", &qtypes.EmbeddingRequest{Model: grant.Model, IdempotencyKey: sealedPoolTestKey, Provider: confidential}, 3, route)
 		} else {
-			auth, err = client.AuthorizeWithRoute(marked, "b", sealedPoolRequest(grant), route)
+			request := sealedPoolRequest(grant)
+			request.Provider = confidential
+			auth, err = client.AuthorizeWithRoute(marked, "b", request, route)
 		}
 		if auth != nil {
 			t.Fatalf("%s: authorized without a grant: %+v", route, auth)

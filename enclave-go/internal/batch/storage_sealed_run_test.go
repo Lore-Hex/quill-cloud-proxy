@@ -178,13 +178,21 @@ func newSealedRunFixture(t *testing.T) *sealedRunFixture {
 
 func newSealedRunFixtureWith(t *testing.T, requests []Request, concurrency int) *sealedRunFixture {
 	t.Helper()
+	return newSealedRunFixtureFrom(t, requests, concurrency, newFakeClocks().custody)
+}
+
+// newSealedRunFixtureFrom has a job that was created at that time, which is the
+// time of its clocks and its store as well.
+func newSealedRunFixtureFrom(t *testing.T, requests []Request, concurrency int, created time.Time) *sealedRunFixture {
+	t.Helper()
 	resultKey, err := hpke.DHKEM(ecdh.X25519()).GenerateKey()
 	if err != nil {
 		t.Fatal(err)
 	}
-	clocks := newFakeClocks()
+	clocks, store := newFakeClocks(), newFakeTimedStore()
+	clocks.custody, store.now = created, created
 	f := &sealedRunFixture{
-		store:        newFakeTimedStore(),
+		store:        store,
 		clocks:       clocks,
 		keys:         newFakeKeyring(heldTestEpoch),
 		sealed:       newFakeSealedKeyring(t, clocks.clocks().Custody().Unix()),

@@ -2022,7 +2022,7 @@ func TestSealedCreateValidationStaysSealed(t *testing.T) {
 			requests:    [][]byte{[]byte(`{"custom_id":"id-` + marker + `","body":{"input":"` + marker + `","provider":{"order":["` + marker + `"]}}}`)},
 			wantIndex:   0,
 			wantRule:    "unsupported_parameter",
-			wantMessage: "provider preferences are not supported for batch embeddings",
+			wantMessage: "min_privacy is the only provider preference supported for sealed batch embeddings",
 		},
 		{
 			name:        "embeddings input_type set",
@@ -2638,6 +2638,52 @@ func TestSealedCreateStoredInputDecodesAtEveryDepth(t *testing.T) {
 	}
 	if accepted == 0 || rejected == 0 {
 		t.Fatalf("accepted %d, rejected %d: want both in the range", accepted, rejected)
+	}
+}
+
+// An embeddings request may name the privacy level of its provider, and the
+// stored request, which is the one that runs, keeps it. To one that names none
+// the create adds nothing: it gets its level when it runs.
+func TestSealedCreateKeepsTheLevelOfAnEmbeddingsRequest(t *testing.T) {
+	f := newSealedFixture(t)
+	body, batchInfo, _ := makeSealedCreate(t, f.sealed, "/v1/embeddings", "embed/model", nil, nil, [][]byte{
+		[]byte(`{"custom_id":"named","body":{"input":"one","provider":{"min_privacy":"open"}}}`),
+		[]byte(`{"custom_id":"not named","body":{"input":"two"}}`),
+	}, nil)
+	status, answer, apiErr := f.service.CreateSealed(t.Context(), "owner", body)
+	if apiErr != nil || status != http.StatusAccepted {
+		t.Fatalf("CreateSealed = (%d, %q, %#v), want 202", status, answer, apiErr)
+	}
+	record, err := f.store.Get(t.Context(), activeJobName(batchInfo.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := f.service.loadSealedJob(t.Context(), record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	input, err := f.store.Get(t.Context(), inputObjectName(batchInfo.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain, err := f.service.storage.protector.open(t.Context(), loaded.storage.job, inputObjectName(batchInfo.ID), input.Data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stored encryptedPayload
+	if err := json.Unmarshal(plain, &stored); err != nil {
+		t.Fatal(err)
+	}
+	var bodies []string
+	for _, request := range stored.Requests {
+		bodies = append(bodies, string(request.Body))
+	}
+	want := []string{
+		`{"input":"one","model":"embed/model","provider":{"min_privacy":"open"}}`,
+		`{"input":"two","model":"embed/model"}`,
+	}
+	if !slices.Equal(bodies, want) {
+		t.Fatalf("stored requests = %q, want %q", bodies, want)
 	}
 }
 

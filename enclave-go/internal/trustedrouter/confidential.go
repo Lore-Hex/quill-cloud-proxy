@@ -117,7 +117,7 @@ func validateConfidentialAuthorization(ctx context.Context, authorization *Autho
 		}
 	}
 	if ConfidentialOnly(ctx) {
-		deny := &ControlPlaneError{StatusCode: 503, Type: "confidential_route_unavailable", Message: "No verified Confidential route is available."}
+		deny := &ControlPlaneError{StatusCode: 503, Type: "confidential_route_unavailable", Message: ExplainSealedLevel(ctx, "No verified Confidential route is available.")}
 		if TrustedOnly(ctx) {
 			deny = &ControlPlaneError{StatusCode: 503, Type: "trusted_route_unavailable", Message: "No verified Trusted route is available."}
 		}
