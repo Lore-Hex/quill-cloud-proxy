@@ -101,12 +101,19 @@ func ManagedDecision(model string) (host, native string) {
 	return "", ""
 }
 
-// System1 models are discovered from a priced, canaried catalog. Recognizing
-// their namespace does not authorize them: the control plane must still issue
-// an exact model/provider endpoint before any paid inference can happen.
+// Decision Models (formerly System1 Models) serves nothing but decision models,
+// so its whole namespace is hosted: s1-*, reax-*, and whatever it adds next.
+// Recognizing the namespace does not authorize a model: the control plane lists
+// each one from a priced, canaried catalog and must still issue an exact
+// model/provider endpoint before any paid inference can happen. Listing only
+// some name prefixes here made every new family wait for a gateway release.
 func IsSystem1Model(model string) bool {
-	return strings.HasPrefix(model, "decisionmodelsio/s1-") || strings.HasPrefix(model, "decisionmodelsio-eu/s1-") ||
-		strings.HasPrefix(model, "system1models/s1-") || strings.HasPrefix(model, "system1models-eu/s1-")
+	provider, native, _ := strings.Cut(model, "/")
+	switch provider {
+	case "decisionmodelsio", "decisionmodelsio-eu", "system1models", "system1models-eu":
+		return native != ""
+	}
+	return false
 }
 
 func IsHostedModel(model string) bool {

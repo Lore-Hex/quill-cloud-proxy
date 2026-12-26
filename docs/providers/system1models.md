@@ -11,8 +11,13 @@ authorization, reservation, verification, settlement, and refund path.
 | System1 Global | `system1models/` | `S1-Region: global` | `SYSTEM1MODELS_GLOBAL_API_KEY` |
 | System1 EU | `system1models-eu/` | `S1-Region: eu` | `SYSTEM1MODELS_EU_API_KEY` |
 
-Each tier supports `s1-fast`, `s1-pro`, and `s1-vision`. There is no cross-tier
-fallback and no BYOK route. System1's response model, tier header/body, and
+The provider is called Decision Models since October 2026, and the public
+prefixes are `decisionmodelsio/` and `decisionmodelsio-eu/`; the old ones remain
+aliases. The gateway takes every model under these prefixes as a hosted decision
+model. Which ones are on sale is the control plane's decision: it lists a model
+once it is priced, its contract is supported, and a test request succeeds. Only
+`s1-vision` accepts an image, because it is the only one priced for them. There
+is no cross-tier fallback and no BYOK route. System1's response model, tier header/body, and
 integer usage must match the authorized contract before settlement. The
 provider does not qualify for confidential/E2EE routing.
 

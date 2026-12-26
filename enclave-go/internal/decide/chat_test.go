@@ -27,3 +27,23 @@ func TestSubquadraticSnapManagedDecision(t *testing.T) {
 		}
 	}
 }
+
+func TestDecisionModelsNamespaceIsHosted(t *testing.T) {
+	for model, want := range map[string]bool{
+		"decisionmodelsio-eu/reax-1.5":            true,
+		"decisionmodelsio-eu/s1-fast":             true,
+		"decisionmodelsio/another-lab/model-4b":   true,
+		"system1models/s1-fast":                   true,
+		"system1models-eu/s1-pro":                 true,
+		"decisionmodelsio-eu/":                    false,
+		"decisionmodelsio-eu":                     false,
+		"decisionmodelsio-us/reax-1.5":            false,
+		"other/decisionmodelsio-eu/reax-1.5":      false,
+		"reax-1.5":                                false,
+		"decision-models/baseten-joey-2b-latest-": false,
+	} {
+		if IsSystem1Model(model) != want || (want && !IsHostedModel(model)) {
+			t.Errorf("IsSystem1Model(%q) = %v, want %v", model, !want, want)
+		}
+	}
+}
