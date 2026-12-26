@@ -834,6 +834,9 @@ func TestDirectModelIDResolvesMixedCaseUpstreamID(t *testing.T) {
 // Without an authorized ID the control plane's own model name takes its place
 // (cmd/enclave/settlement.go), and nobody priced what the provider makes of it.
 func TestDirectModelIDSendsNoGuessedInklingSmall(t *testing.T) {
+	if id, ok := thinkingMachinesModelMap["thinkingmachines/inkling-small"]; ok {
+		t.Errorf("Inkling Small has a fixed ID again: %q", id)
+	}
 	for _, upstream := range []string{"", "  ", "thinkingmachines/inkling-small", "inkling-small", "thinkingmachines/Inkling:peft:262144"} {
 		if got := directModelID("thinkingmachines", "thinkingmachines/inkling-small", upstream); got != "" {
 			t.Errorf("directModelID with upstream %q = %q, want none", upstream, got)
@@ -851,7 +854,8 @@ func TestDirectModelIDUsesNewlyDiscoveredAuthorizedUpstreamID(t *testing.T) {
 		{"deepinfra", "minimax/minimax-m3", "MiniMaxAI/MiniMax-M3"},
 		{"lightning", "qwen/future-model", "Qwen/Future-Model"},
 		{"cerebras", "google/gemma-4-31b-it", "gemma-4-31b"},
-		// Two precisions of one model, each with its own price.
+		// Precisions of one model, each with its own price, sent as they are.
+		{"thinkingmachines", "thinkingmachines/inkling-small", "thinkingmachines/Inkling-Small:peft:262144:extended"},
 		{"thinkingmachines", "thinkingmachines/inkling-small", "thinkingmachines/Inkling-Small:peft:262144:sampling-nvfp4"},
 		{"thinkingmachines", "thinkingmachines/inkling-small", "thinkingmachines/Inkling-Small:peft:262144"},
 	}

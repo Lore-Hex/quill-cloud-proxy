@@ -1486,16 +1486,17 @@ func directModelID(provider, model, upstreamModel string) string {
 		// opaque. Only use the authorized endpoint_model_id, never an alias.
 		return strings.TrimSpace(upstreamModel)
 	}
-	model = stripOpenRouterModelVariant(model)
-	upstreamModel = stripOpenRouterModelVariant(strings.TrimSpace(upstreamModel))
-	if provider == "thinkingmachines" && model == "thinkingmachines/inkling-small" {
+	if provider == "thinkingmachines" && stripOpenRouterModelVariant(strings.TrimSpace(model)) == "thinkingmachines/inkling-small" {
 		// Its ID carries its precision, and each precision has a price. Only the
-		// authorized endpoint names the one that was priced: guess none.
-		if strings.HasPrefix(upstreamModel, "thinkingmachines/Inkling-Small:") {
-			return upstreamModel
+		// authorized endpoint names the one that was priced: send that, whole, and
+		// guess none.
+		if id := strings.TrimSpace(upstreamModel); strings.HasPrefix(id, "thinkingmachines/Inkling-Small:") {
+			return id
 		}
 		return ""
 	}
+	model = stripOpenRouterModelVariant(model)
+	upstreamModel = stripOpenRouterModelVariant(strings.TrimSpace(upstreamModel))
 	const phalaQwen4Uncensored = "phala/qwen4-35b-a3b-uncensored"
 	if provider == "phala" && (model == phalaQwen4Uncensored || upstreamModel == phalaQwen4Uncensored) {
 		// This is Phala's own derivative, not an alias for stock Qwen.
