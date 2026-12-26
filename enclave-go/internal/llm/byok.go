@@ -2022,10 +2022,11 @@ var telnyxModelMap = map[string]string{
 	"z-ai/glm-5.2":                      "zai-org/GLM-5.2",
 }
 
+// Inkling Small has no entry: its ID carries its precision, each precision has
+// a price, and the authorized endpoint names the one that was priced.
 var thinkingMachinesModelMap = map[string]string{
-	"thinkingmachines/inkling":       "thinkingmachines/Inkling:peft:262144",
-	"thinkingmachines/inkling-small": "thinkingmachines/Inkling-Small:peft:262144:sampling-nvfp4",
-	"z-ai/glm-5.3":                   "zai-org/GLM-5.3:peft:262144",
+	"thinkingmachines/inkling": "thinkingmachines/Inkling:peft:262144",
+	"z-ai/glm-5.3":             "zai-org/GLM-5.3:peft:262144",
 }
 
 // waferModelMap maps OR-canonical → Wafer native ids. Wafer's ids are short
