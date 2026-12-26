@@ -779,13 +779,15 @@ func TestMessagesToAnthropicBuiltinTools(t *testing.T) {
 		"typed with a schema":     {model: "z-ai/glm-5.4", tool: `{"type":"function","name":"a","input_schema":{"type":"object"}}`, wire: `{"name":"a","input_schema":{"type":"object"}}`},
 		"custom without a schema": {model: "z-ai/glm-5.4", tool: `{"type":"custom","name":"a"}`, wire: `{"name":"a","input_schema":null}`},
 
-		"other model":     {model: "z-ai/glm-5.4", tool: `{"type":"bash_20250124","name":"bash"}`, wantErr: `tools.0: the tool type "bash_20250124" works only with Anthropic's models; for other models, describe the tool with a name and an input_schema`},
-		"web search":      {model: "anthropic/claude-haiku-4.5", tool: `{"type":"web_search_20250305","name":"web_search","max_uses":1}`, wantErr: `tools.0: the tool type "web_search_20250305" is not supported; for web search, use /v1/chat/completions or /v1/responses with the tool {"type": "web_search"}`},
-		"web fetch":       {model: "anthropic/claude-haiku-4.5", tool: `{"type":"web_fetch_20250910","name":"web_fetch"}`, wantErr: `tools.0: the tool type "web_fetch_20250910" is not supported`},
-		"code execution":  {model: "anthropic/claude-haiku-4.5", tool: `{"type":"code_execution_20250825","name":"code_execution"}`, wantErr: `tools.0: the tool type "code_execution_20250825" is not supported`},
-		"similar name":    {model: "anthropic/claude-haiku-4.5", tool: `{"type":"bash_code_execution_20250825","name":"bash"}`, wantErr: `tools.0: the tool type "bash_code_execution_20250825" is not supported`},
-		"no name at all":  {model: "anthropic/claude-haiku-4.5", tool: `{"type":"mcp_toolset","mcp_server_name":"x"}`, wantErr: `tools.0: the tool type "mcp_toolset" is not supported`},
-		"OpenAI function": {model: "z-ai/glm-5.4", tool: `{"type":"function","function":{"name":"a"}}`, wantErr: `tools.0: the tool type "function" is not supported`},
+		"other model":        {model: "z-ai/glm-5.4", tool: `{"type":"bash_20250124","name":"bash"}`, wantErr: `tools.0: the tool type "bash_20250124" works only with Anthropic's models; for other models, describe the tool with a name and an input_schema`},
+		"web search":         {model: "anthropic/claude-haiku-4.5", tool: `{"type":"web_search_20250305","name":"web_search","max_uses":1}`, wantErr: `tools.0: the tool type "web_search_20250305" is not supported; for web search, use /v1/chat/completions or /v1/responses with the tool {"type": "web_search"}`},
+		"web fetch":          {model: "anthropic/claude-haiku-4.5", tool: `{"type":"web_fetch_20250910","name":"web_fetch"}`, wantErr: `tools.0: the tool type "web_fetch_20250910" is not supported`},
+		"code execution":     {model: "anthropic/claude-haiku-4.5", tool: `{"type":"code_execution_20250825","name":"code_execution"}`, wantErr: `tools.0: the tool type "code_execution_20250825" is not supported`},
+		"similar name":       {model: "anthropic/claude-haiku-4.5", tool: `{"type":"bash_code_execution_20250825","name":"bash"}`, wantErr: `tools.0: the tool type "bash_code_execution_20250825" is not supported`},
+		"longer than a date": {model: "anthropic/claude-haiku-4.5", tool: `{"type":"bash_20250124_code_execution","name":"bash"}`, wantErr: `tools.0: the tool type "bash_20250124_code_execution" is not supported`},
+		"no date":            {model: "z-ai/glm-5.4", tool: `{"type":"bash","name":"bash"}`, wantErr: `tools.0: the tool type "bash" is not supported`},
+		"no name at all":     {model: "anthropic/claude-haiku-4.5", tool: `{"type":"mcp_toolset","mcp_server_name":"x"}`, wantErr: `tools.0: the tool type "mcp_toolset" is not supported`},
+		"OpenAI function":    {model: "z-ai/glm-5.4", tool: `{"type":"function","function":{"name":"a"}}`, wantErr: `tools.0: the tool type "function" is not supported`},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var req AnthropicNativeRequest
