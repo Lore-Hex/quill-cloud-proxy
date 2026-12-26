@@ -983,6 +983,20 @@ func serveOneRequest(
 		writeError(conn, 400, err.Error())
 		return
 	}
+	if route, aligned, ok := alignedRoute(method, routePath); aligned {
+		// The route a request is counted under is the one that serves it.
+		requestRoute = route
+		if !ok {
+			writeOpenAIError(conn, 404, "This operation is not available below /v1/aligned.", "invalid_request_error", "not_found", "")
+			return
+		}
+		if !trGateway.Enabled() {
+			writeOpenAIError(conn, 503, "The aligned-only model rule is unavailable.", "server_error", "aligned_route_unavailable", "")
+			return
+		}
+		routePath = route
+		ctx = trustedrouter.WithAlignedOnly(ctx)
+	}
 	strictProtocol, hybrid := pqSocket(statsConn.Conn)
 	strictAlias := strings.HasPrefix(routePath, "/v1/pq/")
 	strictRequest := pqtransport.Required || strictProtocol || strictAlias
@@ -1044,7 +1058,12 @@ func serveOneRequest(
 		if credentialErr == nil {
 			// billingBackoffHeaderGroups documents every extracted validation /
 			// authorize input and the transport/random exclusions from this key.
-			billingKey = trustedrouter.NewBillingBackoffKey(requestIdentity.credentialFingerprint, method, routePath, body, billingBackoffHeaderGroups(attribution, confidential)...)
+			billingRoute := routePath
+			if trustedrouter.AlignedOnly(ctx) {
+				// The same body can have other candidates, at other prices.
+				billingRoute = alignedPathPrefix + routePath
+			}
+			billingKey = trustedrouter.NewBillingBackoffKey(requestIdentity.credentialFingerprint, method, billingRoute, body, billingBackoffHeaderGroups(attribution, confidential)...)
 			idempotent := billingBackoffIdempotent(idempotencyKey, body)
 			cache := trGateway.BillingBackoff()
 			if rejection, hit := cache.Get(billingKey, idempotent, time.Now()); hit {

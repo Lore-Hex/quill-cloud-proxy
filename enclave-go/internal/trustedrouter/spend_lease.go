@@ -261,6 +261,9 @@ func (c *Client) authorizeAtDecodeSeamWithAdmission(
 		// Always overwrite this field at the last ordinary-authorize seam. No
 		// member of a caller's request can select the nonce.
 		body["invocation_nonce"] = invocationNonce
+		if AlignedOnly(ctx) {
+			body["aligned_only"] = true
+		}
 	}
 	if plan == nil && c.spendLease != nil && c.shadow == nil {
 		echo := c.spendLease.state.BeforeRequest(lookupHash, estimateRequest, c.spendLease.now())

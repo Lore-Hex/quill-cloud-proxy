@@ -97,6 +97,9 @@ func ValidateConfidentialRouting(provider *qtypes.ProviderRouting) *ControlPlane
 }
 
 func validateConfidentialAuthorization(ctx context.Context, authorization *Authorization) *ControlPlaneError {
+	if err := validateAlignedAuthorization(ctx, authorization); err != nil {
+		return err
+	}
 	if !validPeanutAuthorization(authorization) {
 		return &ControlPlaneError{StatusCode: 503, Type: "local_route_unavailable", Message: "Invalid local inference authorization."}
 	}
