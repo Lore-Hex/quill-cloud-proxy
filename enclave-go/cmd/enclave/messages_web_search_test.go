@@ -1,0 +1,252 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/llm"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
+)
+
+// claudeSearchStream is an answer in which Claude searched twice; the second
+// search failed, which the provider does not bill.
+var claudeSearchStream = sseEvents(
+	`{"type":"message_start","message":{"id":"msg_up","type":"message","role":"assistant","content":[],"model":"claude","stop_reason":null,"usage":{"input_tokens":20,"output_tokens":1}}}`,
+	`{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,
+	`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"I will "}}`,
+	`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"search."}}`,
+	`{"type":"content_block_stop","index":0}`,
+	`{"type":"content_block_start","index":1,"content_block":{"type":"server_tool_use","id":"srvtoolu_1","name":"web_search","input":{}}}`,
+	`{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"query\":"}}`,
+	`{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"\"go release\"}"}}`,
+	`{"type":"content_block_stop","index":1}`,
+	`{"type":"content_block_start","index":2,"content_block":{"type":"web_search_tool_result","tool_use_id":"srvtoolu_1","content":[{"type":"web_search_result","url":"https://go.dev","title":"Go","encrypted_content":"abc","page_age":null}]}}`,
+	`{"type":"content_block_stop","index":2}`,
+	`{"type":"content_block_start","index":3,"content_block":{"type":"web_search_tool_result","tool_use_id":"srvtoolu_2","content":{"type":"web_search_tool_result_error","error_code":"unavailable"}}}`,
+	`{"type":"content_block_stop","index":3}`,
+	`{"type":"content_block_start","index":4,"content_block":{"type":"text","text":"","citations":[]}}`,
+	`{"type":"content_block_delta","index":4,"delta":{"type":"citations_delta","citation":{"type":"web_search_result_location","url":"https://go.dev","encrypted_index":"xyz"}}}`,
+	`{"type":"content_block_delta","index":4,"delta":{"type":"text_delta","text":"Go 1.27."}}`,
+	`{"type":"content_block_stop","index":4}`,
+	`{"type":"message_delta","delta":{"stop_reason":"pause_turn","stop_sequence":null},"usage":{"input_tokens":9000,"output_tokens":40,"server_tool_use":{"web_search_requests":1}}}`,
+	`{"type":"message_stop"}`,
+)
+
+const claudeSearchContent = `[
+	{"type":"text","text":"I will search."},
+	{"type":"server_tool_use","id":"srvtoolu_1","name":"web_search","input":{"query":"go release"}},
+	{"type":"web_search_tool_result","tool_use_id":"srvtoolu_1","content":[{"type":"web_search_result","url":"https://go.dev","title":"Go","encrypted_content":"abc","page_age":null}]},
+	{"type":"web_search_tool_result","tool_use_id":"srvtoolu_2","content":{"type":"web_search_tool_result_error","error_code":"unavailable"}},
+	{"type":"text","text":"Go 1.27.","citations":[{"type":"web_search_result_location","url":"https://go.dev","encrypted_index":"xyz"}]}]`
+
+func sseEvents(events ...string) string {
+	var out strings.Builder
+	for _, event := range events {
+		var data struct {
+			Type string `json:"type"`
+		}
+		if err := json.Unmarshal([]byte(event), &data); err != nil {
+			panic(err)
+		}
+		fmt.Fprintf(&out, "event: %s\ndata: %s\n\n", data.Type, event)
+	}
+	return out.String()
+}
+
+type claudeSearchLLM struct {
+	stream string
+	body   *types.AnthropicMessagesRequest
+}
+
+func (s *claudeSearchLLM) InvokeStreaming(_ context.Context, _ *types.OpenAIChatRequest, body *types.AnthropicMessagesRequest, out io.Writer, _ ...llm.InvokeOptions) error {
+	s.body = body
+	_, err := io.WriteString(out, s.stream)
+	return err
+}
+
+// claudeSearchCall sends one /v1/messages request through the handler and
+// returns the reply with the bodies of the authorize and settle calls.
+func claudeSearchCall(t *testing.T, fields, stream string) (status int, reply []byte, authorize, settle map[string]any, provider *claudeSearchLLM) {
+	t.Helper()
+	calls := make(chan [2]any, 8)
+	gateway := trustedrouter.New("http://127.0.0.1", "test-token", &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		body := map[string]any{}
+		if r.Body != nil {
+			_ = json.NewDecoder(r.Body).Decode(&body)
+		}
+		calls <- [2]any{r.URL.Path, body}
+		data := map[string]any{"workspace_id": "ws", "api_key_hash": "key"}
+		if strings.HasSuffix(r.URL.Path, "/authorize") {
+			data = map[string]any{"authorization_id": "auth", "workspace_id": "ws", "api_key_hash": "key", "model": "anthropic/claude-haiku-4.5",
+				"endpoint_id": "anthropic/claude-haiku-4.5@anthropic/prepaid", "provider": "anthropic", "usage_type": "Credits", "limit_usage_type": "Credits",
+				"route_candidates": []any{}, "additional_cost_reservation_microdollars": body["additional_cost_reservation_microdollars"]}
+		}
+		if strings.HasSuffix(r.URL.Path, "/settle") {
+			data = map[string]any{"settled": true, "generation_id": "gen", "cost_microdollars": 12345, "model": "anthropic/claude-haiku-4.5", "provider": "anthropic"}
+		}
+		payload, err := json.Marshal(map[string]any{"data": data})
+		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(string(payload)))}, err
+	})})
+	provider = &claudeSearchLLM{stream: stream}
+	server, client := net.Pipe()
+	defer client.Close()
+	if err := client.SetDeadline(time.Now().Add(hang)); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		serveOne(context.Background(), server, registryForBearer("search-token"), provider, nil, nil, gateway, nil)
+	}()
+	request := `{"model":"anthropic/claude-haiku-4.5","max_tokens":64,"messages":[{"role":"user","content":"hi"}],` + fields + `}`
+	if _, err := fmt.Fprintf(client, "POST /v1/messages HTTP/1.1\r\nAuthorization: Bearer search-token\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", len(request), request); err != nil {
+		t.Fatal(err)
+	}
+	response, err := http.ReadResponse(bufio.NewReader(client), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	if reply, err = io.ReadAll(response.Body); err != nil {
+		t.Fatal(err)
+	}
+	_ = client.Close()
+	select {
+	case <-done:
+	case <-time.After(hang):
+		t.Fatal("handler did not finish")
+	}
+	close(calls)
+	for call := range calls {
+		switch body := call[1].(map[string]any); call[0] {
+		case "/internal/gateway/authorize":
+			authorize = body
+		case "/internal/gateway/settle":
+			settle = body
+		case "/internal/gateway/validate":
+		default:
+			t.Errorf("unexpected control-plane call %s", call[0])
+		}
+	}
+	return response.StatusCode, reply, authorize, settle, provider
+}
+
+func TestMessagesClaudeSearchReservesTheLimitAndSettlesTheCount(t *testing.T) {
+	const tool = `"tools":[{"type":"web_search_20250305","name":"web_search","max_uses":3,"allowed_domains":["go.dev"]}]`
+	_, _, plain, _, _ := claudeSearchCall(t, `"stream":false`, claudeSearchStream)
+	for _, stream := range []string{"false", "true"} {
+		t.Run("stream "+stream, func(t *testing.T) {
+			status, reply, authorize, settle, provider := claudeSearchCall(t, tool+`,"stream":`+stream, claudeSearchStream)
+			if status != 200 {
+				t.Fatalf("status=%d body=%s", status, reply)
+			}
+			wire, _ := json.Marshal(provider.body.Tools)
+			if string(wire) != `[{"allowed_domains":["go.dev"],"max_uses":3,"name":"web_search","type":"web_search_20250305"}]` {
+				t.Errorf("tools sent = %s", wire)
+			}
+			if got := authorize["additional_cost_reservation_microdollars"]; got != float64(3*10_550) {
+				t.Errorf("reserved %v for searches, want %d", got, 3*10_550)
+			}
+			if got := authorize["estimated_input_tokens"].(float64) - plain["estimated_input_tokens"].(float64); got < 30_000 || got > 30_100 {
+				t.Errorf("the tool adds %v tokens to the reserved prompt, want 30000 and its own definition", got)
+			}
+			if only := authorize["provider"].(map[string]any)["only"]; !reflect.DeepEqual(only, []any{"anthropic", "azure"}) {
+				t.Errorf("provider.only = %v", only)
+			}
+			if got := settle["additional_cost_microdollars"]; got != float64(10_550) {
+				t.Errorf("settled %v for searches, want one search", got)
+			}
+			if got := settle["actual_input_tokens"]; got != float64(9_000) {
+				t.Errorf("settled %v input tokens, want the provider's 9000", got)
+			}
+			if stream == "true" {
+				for _, want := range []string{`"server_tool_use"`, `"encrypted_content":"abc"`, `"encrypted_index":"xyz"`, `"pause_turn"`, `"web_search_requests":1`} {
+					if !strings.Contains(string(reply), want) {
+						t.Errorf("stream lacks %s: %s", want, reply)
+					}
+				}
+				return
+			}
+			var got struct {
+				Content    []any  `json:"content"`
+				StopReason string `json:"stop_reason"`
+				Usage      struct {
+					ServerToolUse map[string]any `json:"server_tool_use"`
+				} `json:"usage"`
+			}
+			var want []any
+			if err := json.Unmarshal(reply, &got); err != nil {
+				t.Fatal(err)
+			}
+			if err := json.Unmarshal([]byte(claudeSearchContent), &want); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(got.Content, want) || got.StopReason != "pause_turn" || got.Usage.ServerToolUse["web_search_requests"] != float64(1) {
+				t.Errorf("reply = %s", reply)
+			}
+		})
+	}
+}
+
+func TestMessagesClaudeSearchLimits(t *testing.T) {
+	const search = `"tools":[{"type":"web_search_20250305","name":"web_search"%s}]`
+	t.Run("a request without max_uses gets one", func(t *testing.T) {
+		_, _, authorize, _, provider := claudeSearchCall(t, fmt.Sprintf(search, ""), claudeSearchStream)
+		wire, _ := json.Marshal(provider.body.Tools)
+		if string(wire) != `[{"max_uses":5,"name":"web_search","type":"web_search_20250305"}]` || authorize["additional_cost_reservation_microdollars"] != float64(5*10_550) {
+			t.Fatalf("sent %s, reserved %v", wire, authorize["additional_cost_reservation_microdollars"])
+		}
+	})
+	t.Run("never settles more than was reserved", func(t *testing.T) {
+		_, _, _, settle, _ := claudeSearchCall(t, fmt.Sprintf(search, `,"max_uses":1`), strings.Replace(claudeSearchStream, `"web_search_requests":1`, `"web_search_requests":7`, 1))
+		if settle["additional_cost_microdollars"] != float64(10_550) {
+			t.Fatalf("settled %v", settle["additional_cost_microdollars"])
+		}
+	})
+	t.Run("an answer without a search costs none", func(t *testing.T) {
+		_, _, _, settle, _ := claudeSearchCall(t, fmt.Sprintf(search, ""), strings.Replace(claudeSearchStream, `"web_search_requests":1`, `"web_search_requests":0`, 1))
+		if _, charged := settle["additional_cost_microdollars"]; charged || settle == nil {
+			t.Fatalf("settled %v", settle)
+		}
+	})
+	t.Run("keeps the caller's choice among the providers that have it", func(t *testing.T) {
+		_, _, authorize, _, _ := claudeSearchCall(t, fmt.Sprintf(search, "")+`,"provider":{"only":["amazon-bedrock","Anthropic"],"sort":"price"}`, claudeSearchStream)
+		if got := authorize["provider"].(map[string]any); !reflect.DeepEqual(got["only"], []any{"Anthropic"}) || got["sort"] != "price" {
+			t.Fatalf("provider = %v", got)
+		}
+	})
+	const uses = "tools.0.max_uses must be a whole number from 1 to 10"
+	for name, tc := range map[string][2]string{
+		"too many":            {fmt.Sprintf(search, `,"max_uses":11`), uses},
+		"zero":                {fmt.Sprintf(search, `,"max_uses":0`), uses},
+		"a fraction":          {fmt.Sprintf(search, `,"max_uses":1.5`), uses},
+		"text":                {fmt.Sprintf(search, `,"max_uses":"3"`), uses},
+		"no provider has it":  {fmt.Sprintf(search, "") + `,"provider":{"only":["amazon-bedrock"]}`, "Claude's web search is available only from the providers anthropic and azure"},
+		"no data collection":  {fmt.Sprintf(search, "") + `,"provider":{"data_collection":"deny"}`, webSearchPrivacyError().Message},
+		"EU only":             {fmt.Sprintf(search, "") + `,"provider":{"jurisdiction":"eu"}`, webSearchPrivacyError().Message},
+		"zero data retention": {fmt.Sprintf(search, "") + `,"provider":{"zdr":true}`, webSearchPrivacyError().Message},
+	} {
+		t.Run(name, func(t *testing.T) {
+			status, reply, authorize, _, provider := claudeSearchCall(t, tc[0], claudeSearchStream)
+			var got struct {
+				Error struct {
+					Message string `json:"message"`
+				} `json:"error"`
+			}
+			_ = json.Unmarshal(reply, &got)
+			if status != 400 || got.Error.Message != tc[1] || authorize != nil || provider.body != nil {
+				t.Fatalf("status=%d body=%s authorized=%v provider called=%v", status, reply, authorize != nil, provider.body != nil)
+			}
+		})
+	}
+}

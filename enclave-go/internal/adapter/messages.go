@@ -68,7 +68,7 @@ func MessagesToAnthropic(req *AnthropicNativeRequest) (*types.AnthropicMessagesR
 	if req.MaxTokens <= 0 {
 		return nil, &AdapterError{Status: 400, Message: "max_tokens is required", Context: "max_tokens"}
 	}
-	if err := checkBuiltinTools(req); err != nil {
+	if err := prepareBuiltinTools(req); err != nil {
 		return nil, err
 	}
 	messages, err := RewriteSystemMessages(req.Messages)
@@ -98,33 +98,66 @@ func MessagesToAnthropic(req *AnthropicNativeRequest) (*types.AnthropicMessagesR
 	return out, nil
 }
 
+// ClaudeSearchTool is the version of Anthropic's web search that is supported.
+// Later versions run code at Anthropic unless told not to.
+const ClaudeSearchTool = "web_search_20250305"
+
+// A request may set max_uses up to maxClaudeSearches. One that sets none gets
+// defaultClaudeSearches, because Anthropic has no limit of its own and every
+// search costs money that has to be reserved.
+const (
+	defaultClaudeSearches = 5
+	maxClaudeSearches     = 10
+)
+
 // callerRunTool matches the types of Anthropic's bash, text editor and memory
 // tools: the exact name and a date, so that no other tool passes as one.
 var callerRunTool = regexp.MustCompile(`^(bash|text_editor|memory)_20[0-9]{6}$`)
 
-// checkBuiltinTools lets through three of Anthropic's own tools, for the
-// models that know them: the caller runs these and answers them like any other
-// tool. It refuses the rest. Most of those run at Anthropic, some for a fee
-// that is not billed here; others need a beta header, which is not forwarded.
-func checkBuiltinTools(req *AnthropicNativeRequest) error {
+// prepareBuiltinTools lets through four of Anthropic's own tools, for the models
+// that know them: three that the caller runs and answers like any other tool,
+// and web search, which the provider runs and which is billed per search. It
+// refuses the rest. Most of those run at Anthropic, some for a fee that is not
+// billed here; others need a beta header, which is not forwarded.
+func prepareBuiltinTools(req *AnthropicNativeRequest) error {
 	for i, tool := range req.Tools {
 		if tool.Builtin == nil {
 			continue
 		}
 		toolType := stringValue(tool.Builtin["type"])
 		message := fmt.Sprintf("tools.%d: the tool type %q is not supported", i, toolType)
+		claude := strings.HasPrefix(req.Model, "anthropic/") || strings.HasPrefix(req.Model, "claude-")
 		switch {
+		case toolType == ClaudeSearchTool && claude:
+			if tool.Builtin["max_uses"] == nil {
+				tool.Builtin["max_uses"] = float64(defaultClaudeSearches)
+			}
+			if searches, _ := tool.Builtin["max_uses"].(float64); searches != math.Trunc(searches) || searches < 1 || searches > maxClaudeSearches {
+				return &AdapterError{Status: 400, Message: fmt.Sprintf("tools.%d.max_uses must be a whole number from 1 to %d", i, maxClaudeSearches), Context: fmt.Sprintf("tools[%d].max_uses", i)}
+			}
+			continue
 		case callerRunTool.MatchString(toolType):
-			if strings.HasPrefix(req.Model, "anthropic/") || strings.HasPrefix(req.Model, "claude-") {
+			if claude {
 				continue
 			}
 			message = fmt.Sprintf("tools.%d: the tool type %q works only with Anthropic's models; for other models, describe the tool with a name and an input_schema", i, toolType)
 		case strings.HasPrefix(toolType, "web_search"):
-			message += `; for web search, use /v1/chat/completions or /v1/responses with the tool {"type": "web_search"}`
+			message += `; with Anthropic's models use ` + ClaudeSearchTool + `, with other models use /v1/chat/completions or /v1/responses and the tool {"type": "web_search"}`
 		}
 		return &AdapterError{Status: 400, Message: message, Context: fmt.Sprintf("tools[%d].type", i)}
 	}
 	return nil
+}
+
+// ClaudeSearches is how many web searches the prepared tools allow in all.
+func ClaudeSearches(tools []types.AnthropicTool) int {
+	total := 0
+	for _, tool := range tools {
+		if tool.Builtin["type"] == ClaudeSearchTool {
+			total += getInt(tool.Builtin, "max_uses")
+		}
+	}
+	return total
 }
 
 // RewriteSystemMessages bridges mid-conversation system text into user content:
@@ -331,7 +364,7 @@ func ChatToolsFromAnthropicTools(tools []types.AnthropicTool) []any {
 	for _, tool := range tools {
 		if tool.Builtin != nil {
 			// For the prompt estimate: a Claude request is not built from this
-			// form, and checkBuiltinTools refuses these for other models.
+			// form, and prepareBuiltinTools refuses these for other models.
 			out = append(out, tool.Builtin)
 			continue
 		}
@@ -435,6 +468,16 @@ func WriteMessagesResponse(
 		if result.Usage.CacheCreationInputTokens > 0 {
 			usageBody["cache_creation_input_tokens"] = result.Usage.CacheCreationInputTokens
 		}
+		if result.Usage.WebSearchRequests > 0 {
+			usageBody["server_tool_use"] = map[string]any{"web_search_requests": result.Usage.WebSearchRequests}
+		}
+	}
+	stopReason := mapFinishReasonToAnthropic(result.FinishReason)
+	if result.Hosted != nil {
+		content = result.Hosted.Content
+		if result.Hosted.Paused {
+			stopReason = "pause_turn"
+		}
 	}
 	payload := map[string]any{
 		"id":            messageID,
@@ -442,7 +485,7 @@ func WriteMessagesResponse(
 		"role":          "assistant",
 		"model":         model,
 		"content":       content,
-		"stop_reason":   mapFinishReasonToAnthropic(result.FinishReason),
+		"stop_reason":   stopReason,
 		"stop_sequence": nil,
 		"usage":         usageBody,
 	}

@@ -440,10 +440,13 @@ type OpenAIChatRequest struct {
 	// encoded into the caller's JSON request; only enclave-owned orchestration
 	// sets them before authorize/settle.
 	AdditionalCostReservationMicrodollars int `json:"-"`
-	SpeechInputCharacters                 int `json:"-"`
-	SpeechInputBytes                      int `json:"-"`
-	TranscriptionDurationMS               int `json:"-"`
-	AdditionalCostMicrodollars            int `json:"-"`
+	// HostedToolPromptTokens is what a hosted tool may add to the prompt. It is
+	// reserved with the prompt estimate and never settled as an estimate.
+	HostedToolPromptTokens     int `json:"-"`
+	SpeechInputCharacters      int `json:"-"`
+	SpeechInputBytes           int `json:"-"`
+	TranscriptionDurationMS    int `json:"-"`
+	AdditionalCostMicrodollars int `json:"-"`
 	// Internal partner-route controls are set only by enclave-owned presets.
 	// They never cross the public request JSON boundary.
 	InternalPreferredProviders []string `json:"-"`

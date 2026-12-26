@@ -3051,6 +3051,10 @@ func serveMessages(
 		writeAnthropicError(conn, 400, "invalid messages request")
 		return
 	}
+	if err := reserveClaudeSearch(req, adapter.ClaudeSearches(anthropicReq.Tools)); err != nil {
+		writeAnthropicError(conn, err.Status, err.Message)
+		return
+	}
 	if retiredModelRequest(req) {
 		writeAnthropicError(conn, 410, retiredModelMessage)
 		return
@@ -3095,7 +3099,11 @@ func serveMessages(
 		defer invocation.join()
 		defer invocation.abort(io.ErrClosedPipe)
 		pr, selectedRoute := invocation.reader, invocation.selectedRoute
-		result, err := adapter.CollectAnthropicText(pr)
+		collect := adapter.CollectAnthropicText
+		if req.AdditionalCostReservationMicrodollars > 0 {
+			collect = adapter.CollectAnthropicMessage
+		}
+		result, err := collect(pr)
 		_ = pr.Close()
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "enclave.messages_collect_failed model=%q err=%v\n", req.Model, errorClass(err))
@@ -3144,6 +3152,7 @@ func serveMessages(
 		}
 		applyUsageAttribution(&usage, req)
 		applyCacheUsage(&usage, result)
+		applyClaudeSearch(&usage, req, result)
 		usage.ShadowObservation.AvailableAt = usageAvailableAt
 		settlement, err := settleForUsageResponse(ctx, trGateway, authorization, byokSecrets, usage, req, native.Messages, result.Text, requestLogID)
 		if err != nil {
@@ -3225,6 +3234,7 @@ func serveMessages(
 		}
 		applyUsageAttribution(&usage, req)
 		applyCacheUsage(&usage, result)
+		applyClaudeSearch(&usage, req, result)
 		usage.ShadowObservation.AvailableAt = usageAvailableAt
 		settlement, err := settleAndBroadcast(settleCtx, trGateway, authorization, byokSecrets, usage, req, native.Messages, result.Text)
 		if err != nil {

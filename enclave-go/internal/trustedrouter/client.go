@@ -998,7 +998,7 @@ func chatAuthorizeBody(c *Client, lookupHash, idempotencyKey string, minted bool
 	body := map[string]any{
 		"api_key_lookup_hash":    lookupHash,
 		"model":                  req.Model,
-		"estimated_input_tokens": EstimateInputTokens(req),
+		"estimated_input_tokens": EstimateInputTokens(req) + req.HostedToolPromptTokens,
 		"max_output_tokens":      outputTokenEstimate(req),
 		"max_tokens":             req.MaxTokens,
 		"region":                 c.region,
