@@ -1496,6 +1496,7 @@ func serveOneRequest(
 		return
 	}
 	req.NormalizeRouterModelAliases()
+	req.Provider = trustedrouter.SealedItemRouting(ctx, req.Provider)
 	// A fallback that the caller has switched off asks for no privacy level: it
 	// does not run, and NormalizeFallbackRouting drops it below.
 	runs, fallbacks := req.RunnableModels()
@@ -1506,7 +1507,7 @@ func serveOneRequest(
 		return
 	}
 	if confidential && (!trEnabled || bool(req.Deidentify) || req.Model == polyphemusModel) {
-		writeOpenAIError(conn, 400, "No verified private path for this operation.", "invalid_request_error", "private_route_unsupported", "")
+		writeOpenAIError(conn, 400, trustedrouter.ExplainSealedLevel(ctx, "No verified private path for this operation."), "invalid_request_error", "private_route_unsupported", "")
 		return
 	}
 	callerSafetyDigest := req.CallerSafetyDigest
@@ -2980,6 +2981,7 @@ func serveMessages(
 	req.RampartApplied = rampartApplied
 	req.IdempotencyKey = idempotencyKey
 	applyAttributionHeaders(req, attribution)
+	req.Provider = trustedrouter.SealedItemRouting(ctx, req.Provider)
 	ctx = trustedrouter.WithRequestPrivacy(ctx, req.Model, req.Models, req.Provider)
 	if trustedrouter.ConfidentialOnly(ctx) && (trGateway == nil || !trGateway.Enabled()) {
 		writeAnthropicError(conn, 503, "Private route authorization unavailable.")

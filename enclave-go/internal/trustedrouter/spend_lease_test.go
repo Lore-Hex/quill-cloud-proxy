@@ -474,6 +474,9 @@ func TestSpendLeaseLocalAdmissionOffPreservesRawTierEcho(t *testing.T) {
 			// key's next request says what it would say after any other one.
 			item := WithSealedItem(fixedStageCContext(), admissionBatch, 4)
 			req.IdempotencyKey = admissionKey
+			routing := *req.Provider
+			routing.MinPrivacy = "open"
+			req.Provider = &routing
 			if _, err := client.AuthorizeWithRoute(item, "sk-stage-c-fixture", req, route); err != nil {
 				t.Fatal(err)
 			}

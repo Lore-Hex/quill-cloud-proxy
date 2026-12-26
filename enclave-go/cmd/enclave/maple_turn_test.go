@@ -318,7 +318,7 @@ func TestItemWhoseTimeEndsBeforeItsTurnAsksNobody(t *testing.T) {
 		items[name] = func(t *testing.T, ctx context.Context, client llm.Client) error {
 			cp := newSealedRecordingControlPlane(t, "maple", "test/model", false)
 			executor := &batchEnclaveExecutor{registry: auth.New(nil), backend: client, gateway: cp.gateway()}
-			_, _, _, err := executor.Execute(ctxOf(ctx), trustedrouter.LookupHash("maple-turn-bearer"), itemRequests[0].endpoint, []byte(strings.Replace(itemRequests[0].body, "%s", "", 1)), "tr-batch:batch_turns:0")
+			_, _, _, err := executor.Execute(ctxOf(ctx), trustedrouter.LookupHash("maple-turn-bearer"), itemRequests[0].endpoint, []byte(strings.Replace(itemRequests[0].body, "%s", anyProviderMember, 1)), "tr-batch:batch_turns:0")
 			return err
 		}
 	}

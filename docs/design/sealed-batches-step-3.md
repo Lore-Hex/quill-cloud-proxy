@@ -56,11 +56,12 @@ can be claimed":
 
 It does not give:
 
-- **Secrecy from the model provider.** The enclave sends each request to a
-  provider. A provider that is not an enclave sees it, and so may the
-  operator through its account with that provider. A customer who wants
-  more asks for confidential routes only (for a Pool job, `min_privacy`
-  `confidential`, the default).
+- **Secrecy from a provider below the confidential level.** The enclave
+  sends each request to a provider: to a confidential one, unless the
+  request asks for a lower level in `provider.min_privacy`. (A sealed Pool
+  job has the level `confidential` and no other.) A provider below that
+  level can see the request, and so may the operator through its account
+  with that provider.
 - **Secrecy of the shape.** Counts, sizes, timing, the model or grade, the
   owner's key hash, token totals and the status stay visible ("What stays
   visible for a sealed job").

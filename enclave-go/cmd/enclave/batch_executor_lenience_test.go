@@ -81,7 +81,7 @@ func TestBatchItemsAskAboutLenienceUnderTheirOwnKeys(t *testing.T) {
 	lenientKey := trustedrouter.LookupHash("batch-item-lenient-key")
 	strictKey := trustedrouter.LookupHash("batch-item-strict-key")
 	// safety_settings is a parameter only a lenient key may send.
-	const body = `{"model":"test/model","stream":false,"messages":[{"role":"user","content":"hi"}],"safety_settings":[]}`
+	const body = `{"model":"test/model","stream":false,"messages":[{"role":"user","content":"hi"}],"safety_settings":[],"provider":{"min_privacy":"open"}}`
 	type item struct {
 		key    string
 		sealed bool

@@ -28,7 +28,7 @@ type downAtLLM struct {
 
 func (f *downAtLLM) InvokeStreaming(ctx context.Context, req *types.OpenAIChatRequest, body *types.AnthropicMessagesRequest, out io.Writer, options ...llm.InvokeOptions) error {
 	if len(options) > 0 && slices.Contains(f.down, options[0].Provider) {
-		f.note(options)
+		f.note(ctx, options)
 		return &upstreamerror.Error{Status: 529, Body: `{"error":{"message":"overloaded"}}`}
 	}
 	return f.routesFakeLLM.InvokeStreaming(ctx, req, body, out, options...)

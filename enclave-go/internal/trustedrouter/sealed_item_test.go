@@ -3,6 +3,7 @@ package trustedrouter
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"io"
@@ -54,6 +55,14 @@ func TestSealedItemContext(t *testing.T) {
 	})
 }
 
+// anyProvider is the routing preferences of an item that takes every provider.
+// An item's request names a privacy level when it is authorized
+// (SealedItemRouting), and the control planes of these tests offer providers
+// that are not confidential.
+func anyProvider() *qtypes.ProviderRouting {
+	return &qtypes.ProviderRouting{MinPrivacy: "open"}
+}
+
 // TestSealedItemAuthorizeBackstop: every authorize entry point of the client
 // refuses a marked context with a disallowed route type or an idempotency key
 // other than the item's, with zero network calls, and allows the item's key on
@@ -90,6 +99,7 @@ func TestSealedItemAuthorizeBackstop(t *testing.T) {
 			if auth, err := client.Authorize(ctx, "bearer", &qtypes.OpenAIChatRequest{
 				Model:          "test/model",
 				IdempotencyKey: badKey,
+				Provider:       anyProvider(),
 			}); auth != nil {
 				t.Fatalf("Authorize(%q) returned auth: %#v", badKey, auth)
 			} else {
@@ -100,6 +110,7 @@ func TestSealedItemAuthorizeBackstop(t *testing.T) {
 				if auth, err := client.AuthorizeWithRoute(ctx, "bearer", &qtypes.OpenAIChatRequest{
 					Model:          "test/model",
 					IdempotencyKey: badKey,
+					Provider:       anyProvider(),
 				}, route); auth != nil {
 					t.Fatalf("AuthorizeWithRoute(%q, %q) returned auth: %#v", route, badKey, auth)
 				} else {
@@ -107,7 +118,7 @@ func TestSealedItemAuthorizeBackstop(t *testing.T) {
 				}
 			}
 
-			embReq := &qtypes.EmbeddingRequest{Model: "test/embed", IdempotencyKey: badKey}
+			embReq := &qtypes.EmbeddingRequest{Model: "test/embed", IdempotencyKey: badKey, Provider: anyProvider()}
 			if auth, err := client.AuthorizeEmbeddings(ctx, "bearer", embReq, 10); auth != nil {
 				t.Fatalf("AuthorizeEmbeddings(%q) returned auth: %#v", badKey, auth)
 			} else {
@@ -127,6 +138,7 @@ func TestSealedItemAuthorizeBackstop(t *testing.T) {
 			if plan, err := client.PrepareSpendLeaseAdmission(ctx, "bearer", &qtypes.OpenAIChatRequest{
 				Model:          "test/model",
 				IdempotencyKey: badKey,
+				Provider:       anyProvider(),
 			}, "chat.completions", time.Now()); plan != nil {
 				t.Fatalf("PrepareSpendLeaseAdmission(%q) returned plan", badKey)
 			} else {
@@ -157,6 +169,7 @@ func TestSealedItemAuthorizeBackstop(t *testing.T) {
 			if auth, err := client.AuthorizeWithRoute(ctx, "bearer", &qtypes.OpenAIChatRequest{
 				Model:          "test/model",
 				IdempotencyKey: itemKey,
+				Provider:       anyProvider(),
 			}, badRoute); auth != nil {
 				t.Fatalf("AuthorizeWithRoute(%q) returned auth: %#v", badRoute, auth)
 			} else {
@@ -165,6 +178,7 @@ func TestSealedItemAuthorizeBackstop(t *testing.T) {
 			if plan, err := client.PrepareSpendLeaseAdmission(ctx, "bearer", &qtypes.OpenAIChatRequest{
 				Model:          "test/model",
 				IdempotencyKey: itemKey,
+				Provider:       anyProvider(),
 			}, badRoute, time.Now()); plan != nil {
 				t.Fatalf("PrepareSpendLeaseAdmission(%q) returned plan", badRoute)
 			} else {
@@ -173,7 +187,7 @@ func TestSealedItemAuthorizeBackstop(t *testing.T) {
 		}
 
 		for _, badEmbRoute := range []string{"decide", "rerank", "batch.native.embeddings", "chat.completions"} {
-			embReq := &qtypes.EmbeddingRequest{Model: "test/embed", IdempotencyKey: itemKey}
+			embReq := &qtypes.EmbeddingRequest{Model: "test/embed", IdempotencyKey: itemKey, Provider: anyProvider()}
 			if auth, err := client.AuthorizeEmbeddingsWithRoute(ctx, "bearer", embReq, 10, badEmbRoute); auth != nil {
 				t.Fatalf("AuthorizeEmbeddingsWithRoute(%q) returned auth: %#v", badEmbRoute, auth)
 			} else {
@@ -204,12 +218,14 @@ func TestSealedItemAuthorizeBackstop(t *testing.T) {
 		if plan, err := client.PrepareSpendLeaseAdmission(ctx, "bearer", &qtypes.OpenAIChatRequest{
 			Model:          "test/model",
 			IdempotencyKey: itemKey,
+			Provider:       anyProvider(),
 		}, "chat.completions", time.Now()); plan != nil || err != nil {
 			t.Fatalf("PrepareSpendLeaseAdmission valid sealed = (%v, %v), want (nil, nil)", plan, err)
 		}
 		if auth, marked, err := client.ReserveSpendLeaseAdmission(ctx, nil, &qtypes.OpenAIChatRequest{
 			Model:          "test/model",
 			IdempotencyKey: itemKey,
+			Provider:       anyProvider(),
 		}); auth != nil || marked {
 			t.Fatalf("ReserveSpendLeaseAdmission returned (%#v, %v)", auth, marked)
 		} else {
@@ -250,6 +266,7 @@ func TestSealedItemAuthorizeBackstop(t *testing.T) {
 				auth, err := client.AuthorizeWithRoute(ctx, "bearer", &qtypes.OpenAIChatRequest{
 					Model:          "test/model",
 					IdempotencyKey: key,
+					Provider:       anyProvider(),
 				}, route)
 				if err != nil || auth == nil {
 					t.Fatalf("AuthorizeWithRoute(%q, %q) = (%v, %v), want auth", route, key, auth, err)
@@ -259,7 +276,7 @@ func TestSealedItemAuthorizeBackstop(t *testing.T) {
 				}
 			}
 
-			embReq := &qtypes.EmbeddingRequest{Model: "test/model", IdempotencyKey: key}
+			embReq := &qtypes.EmbeddingRequest{Model: "test/model", IdempotencyKey: key, Provider: anyProvider()}
 			for _, call := range []struct {
 				name string
 				fn   func() (*Authorization, error)
@@ -355,6 +372,7 @@ func TestSealedItemControlPlaneBodiesAndUnmarkedParity(t *testing.T) {
 			Provider: &qtypes.ProviderRouting{
 				Only:           []string{"test-provider"},
 				AllowFallbacks: &allowFallbacks,
+				MinPrivacy:     "no_store",
 			},
 			RequestedParameters: []string{"temperature"},
 			User:                "marker_user",
@@ -372,7 +390,7 @@ func TestSealedItemControlPlaneBodiesAndUnmarkedParity(t *testing.T) {
 			Model:          "test/embed",
 			Input:          "marker_embed_input",
 			IdempotencyKey: itemKey,
-			Provider:       &qtypes.ProviderRouting{Only: []string{"test-provider"}},
+			Provider:       &qtypes.ProviderRouting{Only: []string{"test-provider"}, MinPrivacy: "no_store"},
 			User:           "marker_user",
 			SessionID:      "marker_session",
 			Metadata:       map[string]any{"meta_key": "marker_metadata"},
@@ -689,13 +707,14 @@ func TestSealedItemAuthorizeRefusesAMalformedMark(t *testing.T) {
 			if auth, err := client.AuthorizeWithRoute(ctx, "bearer", &qtypes.OpenAIChatRequest{
 				Model:          "test/model",
 				IdempotencyKey: tc.key,
+				Provider:       anyProvider(),
 			}, route); auth != nil {
 				t.Fatalf("%s: AuthorizeWithRoute(%q) returned auth: %#v", tc.name, route, auth)
 			} else {
 				assertControlPlaneError(t, err, http.StatusBadRequest, "sealed_route_unavailable")
 			}
 		}
-		embReq := &qtypes.EmbeddingRequest{Model: "test/embed", IdempotencyKey: tc.key}
+		embReq := &qtypes.EmbeddingRequest{Model: "test/embed", IdempotencyKey: tc.key, Provider: anyProvider()}
 		if auth, err := client.AuthorizeEmbeddingsWithRoute(ctx, "bearer", embReq, 10, "embeddings"); auth != nil {
 			t.Fatalf("%s: AuthorizeEmbeddingsWithRoute returned auth: %#v", tc.name, auth)
 		} else {
@@ -704,6 +723,7 @@ func TestSealedItemAuthorizeRefusesAMalformedMark(t *testing.T) {
 		if plan, err := client.PrepareSpendLeaseAdmission(ctx, "bearer", &qtypes.OpenAIChatRequest{
 			Model:          "test/model",
 			IdempotencyKey: tc.key,
+			Provider:       anyProvider(),
 		}, "chat.completions", now); plan != nil {
 			t.Fatalf("%s: PrepareSpendLeaseAdmission returned plan", tc.name)
 		} else {
@@ -765,6 +785,7 @@ func TestSealedItemAuthorizeKeepsModalitiesAndReceipt(t *testing.T) {
 			{Type: "text", Text: "marker_text"},
 			{Type: "image_url", ImageURL: &qtypes.ChatImageURL{URL: "https://images.example/marker_image.png"}},
 		}}},
+		Provider: anyProvider(),
 	}
 	req.InferenceReceipt.Requested = true
 	if _, err := client.AuthorizeWithRoute(ctx, "bearer", req, "chat.completions"); err != nil {
@@ -846,14 +867,14 @@ func TestSealedItemAuthorizeNegotiatesNoAsyncOrShadowSettlement(t *testing.T) {
 		c.asyncNegotiate = true
 		c.asyncClock = fixtureClient().asyncClock
 
-		sealedAuth, err := c.AuthorizeWithRoute(marked, "key", &qtypes.OpenAIChatRequest{IdempotencyKey: itemKey, Model: a.Model}, "chat.completions")
+		sealedAuth, err := c.AuthorizeWithRoute(marked, "key", &qtypes.OpenAIChatRequest{IdempotencyKey: itemKey, Model: a.Model, Provider: anyProvider()}, "chat.completions")
 		if err != nil {
 			t.Fatalf("marked AuthorizeWithRoute: %v", err)
 		}
 		if sealedAuth.async != nil || c.AsyncSettlementNegotiated(sealedAuth) {
 			t.Fatal("a sealed authorization bound an asynchronous settlement")
 		}
-		control, err := c.AuthorizeWithRoute(context.Background(), "key", &qtypes.OpenAIChatRequest{IdempotencyKey: itemKey, Model: a.Model}, "chat.completions")
+		control, err := c.AuthorizeWithRoute(context.Background(), "key", &qtypes.OpenAIChatRequest{IdempotencyKey: itemKey, Model: a.Model, Provider: anyProvider()}, "chat.completions")
 		if err != nil {
 			t.Fatalf("unmarked AuthorizeWithRoute: %v", err)
 		}
@@ -885,14 +906,14 @@ func TestSealedItemAuthorizeNegotiatesNoAsyncOrShadowSettlement(t *testing.T) {
 		defer server.Close()
 		c := New(server.URL, "test", server.Client())
 
-		sealedAuth, err := c.AuthorizeWithRoute(marked, "test", &qtypes.OpenAIChatRequest{Model: source.Model, IdempotencyKey: itemKey}, "chat.completions")
+		sealedAuth, err := c.AuthorizeWithRoute(marked, "test", &qtypes.OpenAIChatRequest{Model: source.Model, IdempotencyKey: itemKey, Provider: anyProvider()}, "chat.completions")
 		if err != nil {
 			t.Fatalf("marked AuthorizeWithRoute: %v", err)
 		}
 		if sealedAuth.shadowSettlement != nil || sealedAuth.async != nil {
 			t.Fatal("a sealed authorization retained a shadow settlement")
 		}
-		control, err := c.AuthorizeWithRoute(context.Background(), "test", &qtypes.OpenAIChatRequest{Model: source.Model, IdempotencyKey: itemKey}, "chat.completions")
+		control, err := c.AuthorizeWithRoute(context.Background(), "test", &qtypes.OpenAIChatRequest{Model: source.Model, IdempotencyKey: itemKey, Provider: anyProvider()}, "chat.completions")
 		if err != nil {
 			t.Fatalf("unmarked AuthorizeWithRoute: %v", err)
 		}
@@ -929,14 +950,14 @@ func TestSealedItemAuthorizeNegotiatesNoAsyncOrShadowSettlement(t *testing.T) {
 			return v2Reply(string(reply)), nil
 		})})
 
-		sealedAuth, err := c.AuthorizeEmbeddings(marked, "key", &qtypes.EmbeddingRequest{Model: "fixture", IdempotencyKey: itemKey}, 1)
+		sealedAuth, err := c.AuthorizeEmbeddings(marked, "key", &qtypes.EmbeddingRequest{Model: "fixture", IdempotencyKey: itemKey, Provider: anyProvider()}, 1)
 		if err != nil {
 			t.Fatalf("marked AuthorizeEmbeddings: %v", err)
 		}
 		if sealedAuth.shadowSettlement != nil {
 			t.Fatal("a sealed embeddings authorization retained a shadow settlement")
 		}
-		control, err := c.AuthorizeEmbeddings(context.Background(), "key", &qtypes.EmbeddingRequest{Model: "fixture", IdempotencyKey: itemKey}, 1)
+		control, err := c.AuthorizeEmbeddings(context.Background(), "key", &qtypes.EmbeddingRequest{Model: "fixture", IdempotencyKey: itemKey, Provider: anyProvider()}, 1)
 		if err != nil {
 			t.Fatalf("unmarked AuthorizeEmbeddings: %v", err)
 		}
@@ -991,12 +1012,12 @@ func TestSealedItemTagsAreNeitherRequiredNorAdopted(t *testing.T) {
 	}
 	authorize := map[string]func(context.Context, *qtypes.RequestTags) (*Authorization, *qtypes.RequestTags, error){
 		"chat": func(ctx context.Context, tags *qtypes.RequestTags) (*Authorization, *qtypes.RequestTags, error) {
-			req := &qtypes.OpenAIChatRequest{Model: "test/model", IdempotencyKey: itemKey, Tags: tags}
+			req := &qtypes.OpenAIChatRequest{Model: "test/model", IdempotencyKey: itemKey, Tags: tags, Provider: anyProvider()}
 			auth, err := client.AuthorizeWithRoute(ctx, "bearer", req, "chat.completions")
 			return auth, req.Tags, err
 		},
 		"embeddings": func(ctx context.Context, tags *qtypes.RequestTags) (*Authorization, *qtypes.RequestTags, error) {
-			req := &qtypes.EmbeddingRequest{Model: "test/model", IdempotencyKey: itemKey, Tags: tags}
+			req := &qtypes.EmbeddingRequest{Model: "test/model", IdempotencyKey: itemKey, Tags: tags, Provider: anyProvider()}
 			auth, err := client.AuthorizeEmbeddings(ctx, "bearer", req, 10)
 			return auth, req.Tags, err
 		},
@@ -1031,22 +1052,46 @@ func TestSealedItemTagsAreNeitherRequiredNorAdopted(t *testing.T) {
 	}
 }
 
-// TestSealedItemTakesNoLocalAdmission: a sealed item is never admitted
-// locally ahead of its authorization; the same request unmarked is.
+// TestSealedItemTakesNoLocalAdmission: a sealed item is never admitted locally
+// ahead of its authorization. An item of a batch that was created before items
+// had a level shows it: its request is the one that is admitted unmarked. One
+// that names its level goes on to the authorization too, and local admission is
+// not even asked: a host for confidential providers alone would refuse the lower
+// level there. One without a level, as SealedItemRouting never leaves it, is
+// refused here as it is there.
 func TestSealedItemTakesNoLocalAdmission(t *testing.T) {
 	const itemKey = "tr-batch:batch_x:3"
 	ctx := fixedStageCContext()
+	item := WithSealedItem(ctx, "batch_x", 3)
 	client, _, _ := stageCAdmissionClient(t, "admission_accepted_response.json", http.StatusOK, nil)
-	now := time.UnixMilli(2_000_000_005_000)
-
-	req := stageCFixtureRequest()
-	req.IdempotencyKey = itemKey
-	if plan, err := client.PrepareSpendLeaseAdmission(WithSealedItem(ctx, "batch_x", 3), "stage-c-fixture-bearer", req, "chat.completions", now); plan != nil || err != nil {
-		t.Fatalf("marked PrepareSpendLeaseAdmission = (%#v, %v), want (nil, nil)", plan, err)
+	prepare := func(ctx context.Context, level string) (*SpendLeaseAdmissionPlan, error) {
+		req := stageCFixtureRequest()
+		req.IdempotencyKey = itemKey
+		req.Provider.MinPrivacy = level
+		return client.PrepareSpendLeaseAdmission(ctx, "stage-c-fixture-bearer", req, "chat.completions", time.UnixMilli(2_000_000_005_000))
 	}
-	control := stageCFixtureRequest()
-	control.IdempotencyKey = itemKey
-	if plan, err := client.PrepareSpendLeaseAdmission(ctx, "stage-c-fixture-bearer", control, "chat.completions", now); err != nil || plan == nil || plan.Local == nil {
+	for _, tc := range []struct {
+		name, level string
+		ctx         context.Context
+	}{
+		{"an earlier batch", "", WithSealedItemJob(item, [sha256.Size]byte{3}, sealedLevelFrom-1)},
+		{"open", "open", item},
+		{"confidential", "confidential", item},
+		{"open on a confidential host", "open", WithSealedItem(WithConfidentialOnly(ctx), "batch_x", 3)},
+	} {
+		if plan, err := prepare(tc.ctx, tc.level); plan != nil || err != nil {
+			t.Fatalf("%s: marked PrepareSpendLeaseAdmission = (%#v, %v), want (nil, nil)", tc.name, plan, err)
+		}
+	}
+	if plan, err := prepare(WithConfidentialOnly(ctx), "open"); plan != nil || err == nil {
+		t.Fatalf("control: unmarked PrepareSpendLeaseAdmission on a confidential host = (%#v, %v), want a refusal", plan, err)
+	}
+	if plan, err := prepare(item, ""); plan != nil {
+		t.Fatalf("marked PrepareSpendLeaseAdmission without a level = %#v, want none", plan)
+	} else {
+		assertControlPlaneError(t, err, http.StatusBadRequest, "sealed_route_unavailable")
+	}
+	if plan, err := prepare(ctx, ""); err != nil || plan == nil || plan.Local == nil {
 		t.Fatalf("control: unmarked PrepareSpendLeaseAdmission = (%#v, %v), want a local plan", plan, err)
 	}
 }

@@ -54,12 +54,20 @@ so it cannot be done unseen. Saying "cannot" without that qualification
 needs more: a rule under which shipping a release is not enough to receive
 the key. See "Recipient rule" for the options and what each costs.
 
-Limits that public text must state:
+**Public text calls a sealed batch end-to-end encrypted**, and puts no
+qualification beside it. A request is encrypted on the customer's machine
+for the gateway's enclave. The gateway gives it to a confidential provider:
+one that runs the model on verified confidential hardware, takes the
+request encrypted end to end, and keeps nothing. The answer goes back
+sealed to a key that only the customer holds. That is so for every request
+that does not itself ask for a lower privacy level.
 
-- **The model provider sees the request.** A provider need not run in an
-  enclave. When it does not, the provider sees the request and the answer,
-  and the operator may be able to see them through its account with that
-  provider. A customer who wants more asks for confidential routes only.
+What public text also states, where it describes the matter:
+
+- **A request can ask for a lower level.** With `provider.min_privacy` below
+  `confidential` it can go to a provider that sees the request and the
+  answer, and the operator may be able to see them through its account
+  with that provider.
 - **Some things stay visible**: request counts and sizes, timing, the model
   or grade, token totals for billing, and which key owns the batch. See "What
   stays visible".
@@ -108,7 +116,7 @@ Taken:
 | --- | --- |
 | Who holds the key | The enclaves. No cloud key service can release it. |
 | Which batches | Sealed batches will cover the text, image and video endpoints, Pool orders included. Unsealed batches stay accepted, and provider-native discounted batches stay a separate kind that is not sealed. |
-| Must the model provider be an enclave | No. Public text says what a provider that is not one can see. |
+| Must the model provider be an enclave | Yes, unless the request asks for a lower privacy level: a request that names none goes to confidential providers alone, and fails uncharged when none has its model. Public text says what a provider below that level can see. |
 | Clouds | GCP only at first. Batches exist only in GCP builds. |
 | Recipient rule | For now the custody list alone: a release that the pipeline publishes may receive the key. The claim is worded accordingly. Stricter rules can follow without a format change (see "Recipient rule"). |
 | Unsealed batches | Stay accepted, so a customer needs no SDK or tool to keep using batches. From step 2 they are stored under the held key like sealed ones (step 2 describes the transition). No create is refused for being unsealed. |
@@ -3309,8 +3317,9 @@ sealed parts.
 To a party that can read storage: batch ids, item counts, sizes, which items
 finished and when, and the job record's status, model, times and totals.
 To the control plane, for each item: the key's tag, the model, token counts,
-timing and the provider chosen. On the network: sizes and timing. At the
-provider: the request and the answer.
+timing and the provider chosen. On the network: sizes and timing. At a
+provider below the confidential level, for a request that asks for such a
+level: the request and the answer.
 
 Reducible later: forwarding fewer client-supplied fields, padding sizes,
 settling a batch in aggregate. Not reducible without larger changes: counts,

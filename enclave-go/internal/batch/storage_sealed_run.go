@@ -489,13 +489,14 @@ func (s *Service) loadSealedItemStatesAndPending(ctx context.Context, op *storag
 // executed: the job's operation, whose check every send asks, and the item's
 // own mark, under which the control plane's client authorizes and settles it.
 // The mark names the job by its manifest, so that a later attempt of the item
-// gets the authorization back that this one was given.
+// gets the authorization back that this one was given, and by its create, which
+// decides what the item asks for when its request names no privacy level.
 func sealedItemContext(ctx context.Context, op *storageOperation, id string, index int64) context.Context {
 	ctx = trustedrouter.WithSealedItem(storageContext(ctx, op), id, index)
 	if op == nil {
 		return ctx
 	}
-	return trustedrouter.WithSealedItemJob(ctx, op.job.manifestHash)
+	return trustedrouter.WithSealedItemJob(ctx, op.job.manifestHash, op.job.manifest.CreatedAt)
 }
 
 func (s *Service) executeAndCheckpointSealed(

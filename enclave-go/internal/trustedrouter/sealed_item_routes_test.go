@@ -21,6 +21,7 @@ const (
 	glmModel    = "z-ai/glm-5.3-flash"
 	flashModel  = "deepseek/deepseek-v4.1-flash-1214"
 	noItemRoute = "no provider that takes sealed batch items offers this model under the request's routing preferences"
+	itemLevel   = ". A request of a sealed batch goes to confidential providers alone unless it names another provider.min_privacy."
 )
 
 // itemRoute is the control plane's candidate for model at provider.
@@ -48,11 +49,14 @@ var (
 
 // authorizeOffered authorizes one request of kind in ctx against a control
 // plane that offers routes, the first as the authorization's own, and returns
-// what came of it and the refunds that were sent.
+// what came of it and the refunds that were sent. An empty floor is a request
+// that takes every provider, which an item has to say.
 func authorizeOffered(t *testing.T, ctx context.Context, kind, floor string, routes []RouteCandidate, listed bool) (*Authorization, error, []map[string]any) {
 	t.Helper()
 	var routing *qtypes.ProviderRouting
-	if floor != "" {
+	if _, _, item := SealedItem(ctx); item && floor == "" {
+		routing = anyProvider()
+	} else if floor != "" {
 		routing = &qtypes.ProviderRouting{MinPrivacy: floor}
 	}
 	return authorizeOfferedFor(t, ctx, kind, routing, routes, listed)
@@ -172,7 +176,7 @@ func TestARequestKeepsOnlyTheRoutesItCanUse(t *testing.T) {
 						if got.Message != refused.message {
 							t.Fatalf("message = %q, want %q", got.Message, refused.message)
 						}
-						if message, none := SealedItemHasNoRoute(err); none != (refused == noRoute) || none && message != noItemRoute {
+						if message, none := SealedItemHasNoRoute(err); none != (refused.kind == noRoute.kind) || none && message != refused.message {
 							t.Fatalf("SealedItemHasNoRoute = (%q, %v) for %v", message, none, err)
 						}
 						if len(refunds) != 1 || refunds[0]["authorization_id"] != "auth_routes" || refunds[0]["error_type"] != refused.kind ||
@@ -196,7 +200,12 @@ func TestARequestKeepsOnlyTheRoutesItCanUse(t *testing.T) {
 					}
 				}
 				auth, err, refunds := authorizeOffered(t, WithSealedItem(t.Context(), admissionBatch, 4), kind, tc.floor, tc.routes, !tc.unlisted)
-				check(auth, err, refunds, tc.want, tc.refused)
+				refused := tc.refused
+				if refused != nil && tc.floor == "confidential" {
+					// An item can have this level without having asked for it.
+					refused = &refusal{refused.status, refused.kind, strings.TrimSuffix(refused.message, ".") + itemLevel}
+				}
+				check(auth, err, refunds, tc.want, refused)
 
 				// The same answer to an ordinary request.
 				others := tc.others
@@ -262,7 +271,7 @@ func TestSealedItemWithoutFallbacksIsGivenOneRoute(t *testing.T) {
 	no, yes := false, true
 	for _, kind := range []string{"chat.completions", "responses", "messages", "embeddings"} {
 		t.Run(kind, func(t *testing.T) {
-			alone := &qtypes.ProviderRouting{AllowFallbacks: &no}
+			alone := &qtypes.ProviderRouting{AllowFallbacks: &no, MinPrivacy: "open"}
 			marked := WithSealedItem(t.Context(), admissionBatch, 4)
 			for _, routes := range [][]RouteCandidate{{helperRoute, tinfoilRoute}, {tinfoilRoute, openRoute}, {helperRoute, privatemodeRoute}} {
 				auth, err, refunds := authorizeOfferedFor(t, marked, kind, alone, routes, true)
@@ -300,7 +309,7 @@ func TestSealedItemWithoutFallbacksIsGivenOneRoute(t *testing.T) {
 					t.Fatalf("one route through a separate process: %d refunds, want one", len(refunds))
 				}
 			}
-			auth, err, _ := authorizeOfferedFor(t, marked, kind, &qtypes.ProviderRouting{AllowFallbacks: &yes}, []RouteCandidate{helperRoute, tinfoilRoute}, true)
+			auth, err, _ := authorizeOfferedFor(t, marked, kind, &qtypes.ProviderRouting{AllowFallbacks: &yes, MinPrivacy: "open"}, []RouteCandidate{helperRoute, tinfoilRoute}, true)
 			if err != nil || auth.ownRoute() != tinfoilRoute {
 				t.Fatalf("fallbacks allowed: (%+v, %v), want tinfoil", auth, err)
 			}
@@ -317,7 +326,7 @@ func TestControlPlanesReplyIsNotTheItemsRefusal(t *testing.T) {
 	}}
 	for _, ctx := range []context.Context{t.Context(), WithSealedItem(t.Context(), admissionBatch, 4)} {
 		auth, err := cp.client("http://127.0.0.1:18081", false).AuthorizeWithRoute(ctx, "sk-test",
-			&qtypes.OpenAIChatRequest{Model: routesModel, IdempotencyKey: admissionKey}, "chat.completions")
+			&qtypes.OpenAIChatRequest{Model: routesModel, IdempotencyKey: admissionKey, Provider: anyProvider()}, "chat.completions")
 		wantRefusal(t, auth, err, http.StatusBadRequest, "sealed_route_unavailable")
 		if message, none := SealedItemHasNoRoute(err); none {
 			t.Fatalf("the control plane's reply was taken for the client's own refusal: %q", message)

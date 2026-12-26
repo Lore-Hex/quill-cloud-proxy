@@ -1186,7 +1186,7 @@ func (c *Client) AuthorizeWithRoute(ctx context.Context, bearer string, req *qty
 	decoded, controlPlaneEndpoint, err := c.authorizeAtDecodeSeam(ctx, lookupHash, body, spendLeaseRequestForChat(c.region, routeType, req))
 	if err != nil {
 		c.afterCredentialCheck(ctx, lookupHash, err)
-		return nil, err
+		return nil, explainSealedRefusal(ctx, err)
 	}
 	c.afterCredentialCheck(ctx, lookupHash, nil)
 	decoded.trackHold()
@@ -1396,7 +1396,7 @@ func (c *Client) authorizeEmbeddingsWithRoute(ctx context.Context, bearer string
 	decoded, controlPlaneEndpoint, err := c.authorizeAtDecodeSeam(ctx, lookupHash, body, estimate)
 	if err != nil {
 		c.afterCredentialCheck(ctx, lookupHash, err)
-		return nil, err
+		return nil, explainSealedRefusal(ctx, err)
 	}
 	c.afterCredentialCheck(ctx, lookupHash, nil)
 	decoded.trackHold()

@@ -46,6 +46,7 @@ func serveEmbeddings(
 		return
 	}
 	req.IdempotencyKey = idempotencyKey
+	req.Provider = trustedrouter.SealedItemRouting(ctx, req.Provider)
 	ctx = trustedrouter.WithRequestPrivacy(ctx, req.Model, nil, req.Provider)
 	if trustedrouter.ConfidentialOnly(ctx) && !trEnabled {
 		writeOpenAIError(conn, 503, "Private route authorization unavailable.", "server_error", "private_route_unavailable", "")

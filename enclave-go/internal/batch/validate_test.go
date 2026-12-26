@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+
+	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 )
 
 func TestParseCreateRequiresOpenRouterFieldOrder(t *testing.T) {
@@ -126,6 +128,92 @@ func TestParseCreateRejectsEmbeddingProviderAndInputType(t *testing.T) {
 		if apiErr == nil || apiErr.Code != "unsupported_parameter" {
 			t.Fatalf("extra %s: apiErr = %#v", extra, apiErr)
 		}
+	}
+}
+
+// TestSealedEmbeddingsNameAPrivacyLevelAlone: an embeddings request of a sealed
+// batch may name the privacy level of its provider, and no other preference,
+// also not under a spelling that only the reader of the running request takes.
+// One of an ordinary batch has no preferences at all.
+func TestSealedEmbeddingsNameAPrivacyLevelAlone(t *testing.T) {
+	t.Parallel()
+
+	const (
+		ordinary = "provider preferences are not supported for batch embeddings"
+		sealed   = "min_privacy is the only provider preference supported for sealed batch embeddings"
+	)
+	for _, tc := range []struct {
+		provider string
+		taken    bool
+	}{
+		{`{"min_privacy":"open"}`, true},
+		{`{"min_privacy":"confidential"}`, true},
+		{`{"min_privacy":"one for the control plane to refuse"}`, true},
+		{`{}`, false},
+		{`null`, false},
+		{`"open"`, false},
+		{`["min_privacy","open"]`, false},
+		{`{"min_privacy":""}`, false},
+		{`{"min_privacy":" \t"}`, false},
+		{`{"min_privacy":null}`, false},
+		{`{"min_privacy":3}`, false},
+		{`{"min_privacy":["open"]}`, false},
+		{`{"min_privacy":"open","order":["openai"]}`, false},
+		{`{"min_privacy":"open","zdr":true}`, false},
+		{`{"Min_Privacy":"open"}`, false},
+		{`{"order":["openai"]}`, false},
+	} {
+		t.Run(tc.provider, func(t *testing.T) {
+			t.Parallel()
+			validate := func(sealed bool) (string, *APIError) {
+				req := CreateRequest{
+					Endpoint: "/v1/embeddings",
+					Model:    "embed/model",
+					Requests: []Request{{CustomID: "one", Body: json.RawMessage(`{"input":"hello","model":"embed/model","provider":` + tc.provider + `}`)}},
+					sealed:   sealed,
+				}
+				err := validateCreate(&req)
+				return string(req.Requests[0].Body), err
+			}
+			refused := func(apiErr *APIError, message string) bool {
+				return apiErr != nil && apiErr.Status == 400 && apiErr.Code == "unsupported_parameter" &&
+					apiErr.Param == "requests[0].body.provider" && apiErr.Message == message
+			}
+			if _, apiErr := validate(false); !refused(apiErr, ordinary) {
+				t.Errorf("an ordinary batch: %#v, want %q", apiErr, ordinary)
+			}
+			body, apiErr := validate(true)
+			if !tc.taken && !refused(apiErr, sealed) {
+				t.Errorf("a sealed batch: %#v, want %q", apiErr, sealed)
+			}
+			if want := `{"input":"hello","model":"embed/model","provider":` + tc.provider + `}`; tc.taken && (apiErr != nil || body != want) {
+				t.Errorf("a sealed batch: %#v and the request %s, want it as it came", apiErr, body)
+			}
+		})
+	}
+	for _, members := range []string{
+		`"Provider":{"min_privacy":"open"}`,
+		`"PROVIDER":{"order":["openai"]}`,
+		`"Provider":{"Min_Privacy":"open"}`,
+		`"provider":{"min_privacy":"open"},"Provider":{"order":["openai"]}`,
+	} {
+		t.Run(members, func(t *testing.T) {
+			t.Parallel()
+			raw := json.RawMessage(`{"input":"hello","model":"embed/model",` + members + `}`)
+			var running qtypes.EmbeddingRequest
+			if err := json.Unmarshal(raw, &running); err != nil || running.Provider == nil {
+				t.Fatalf("the running request has the preferences %+v (%v), want some", running.Provider, err)
+			}
+			apiErr := validateCreate(&CreateRequest{
+				Endpoint: "/v1/embeddings",
+				Model:    "embed/model",
+				Requests: []Request{{CustomID: "one", Body: raw}},
+				sealed:   true,
+			})
+			if apiErr == nil || apiErr.Param != "requests[0].body.provider" || apiErr.Message != sealed {
+				t.Errorf("a sealed batch: %#v, want %q", apiErr, sealed)
+			}
+		})
 	}
 }
 

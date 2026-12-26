@@ -42,6 +42,10 @@ type CreateRequest struct {
 	Requests      []Request `json:"requests"`
 	pool          *auctionPoolConfig
 	auctionBounds []trustedrouter.AuctionRequestBound
+	// sealed is set for a sealed create. Its requests go to confidential
+	// providers unless they ask for another level, so an embeddings request may
+	// name one there (normalizedBody).
+	sealed bool
 }
 
 type RequestCounts struct {

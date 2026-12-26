@@ -124,7 +124,7 @@ func TestSealedItemEndsAtItsDeadline(t *testing.T) {
 				defer cancel()
 				started := time.Now()
 				status, _, body, err = executor.Execute(ctx, trustedrouter.LookupHash("sealed-deadline-bearer"), "/v1/chat/completions",
-					[]byte(`{"model":"test/model","stream":false,"messages":[{"role":"user","content":"hello"}],"max_tokens":32}`), "tr-batch:batch_deadline:3")
+					[]byte(`{"model":"test/model","stream":false,"messages":[{"role":"user","content":"hello"}],"max_tokens":32,"provider":{"min_privacy":"open"}}`), "tr-batch:batch_deadline:3")
 				if elapsed := time.Since(started); elapsed != deadline {
 					t.Errorf("the item ended after %v, want it ended at its deadline of %v", elapsed, deadline)
 				}
@@ -208,7 +208,7 @@ func TestSealedItemKeepsTheChargeTheGatewayPriced(t *testing.T) {
 	executor := &batchEnclaveExecutor{registry: auth.New(nil), backend: &fixedUsageLLM{input: 12, output: 4}, gateway: gateway}
 	marked := trustedrouter.WithSealedItem(context.Background(), "batch_priced", 2)
 	status, _, body, err := executor.Execute(marked, trustedrouter.LookupHash("sealed-priced-bearer"), "/v1/chat/completions",
-		[]byte(`{"model":"test-model","stream":false,"messages":[{"role":"user","content":"hello"}],"max_tokens":32}`), "tr-batch:batch_priced:2")
+		[]byte(`{"model":"test-model","stream":false,"messages":[{"role":"user","content":"hello"}],"max_tokens":32,"provider":{"min_privacy":"open"}}`), "tr-batch:batch_priced:2")
 	if err != nil || status != http.StatusOK {
 		t.Fatalf("Execute = (%d, %s, %v), want 200", status, body, err)
 	}
@@ -278,7 +278,7 @@ func TestSealedItemWaitsForABusyKey(t *testing.T) {
 				ctx = trustedrouter.WithSealedItem(ctx, "batch_busy", 1)
 			}
 			status, _, body, err := executor.Execute(ctx, trustedrouter.LookupHash("sealed-busy-bearer"), "/v1/chat/completions",
-				[]byte(`{"model":"test-model","stream":false,"messages":[{"role":"user","content":"hello"}],"max_tokens":32}`), "tr-batch:batch_busy:1")
+				[]byte(`{"model":"test-model","stream":false,"messages":[{"role":"user","content":"hello"}],"max_tokens":32,"provider":{"min_privacy":"open"}}`), "tr-batch:batch_busy:1")
 			if err != nil || status != tc.status {
 				t.Fatalf("Execute = (%d, %s, %v), want %d", status, body, err, tc.status)
 			}
@@ -316,7 +316,7 @@ func TestSealedItemTooLargeToReturnKeepsThePromisedCharge(t *testing.T) {
 	executor := &batchEnclaveExecutor{registry: auth.New(nil), backend: &chunkedTextLLM{chunk: 1 << 20, total: 64 << 20}, gateway: gateway}
 	marked := trustedrouter.WithSealedItem(context.Background(), "batch_large", 4)
 	status, _, body, err := executor.Execute(marked, trustedrouter.LookupHash("sealed-large-bearer"), "/v1/chat/completions",
-		[]byte(`{"model":"test-model","stream":false,"messages":[{"role":"user","content":"hello"}],"max_tokens":32}`), "tr-batch:batch_large:4")
+		[]byte(`{"model":"test-model","stream":false,"messages":[{"role":"user","content":"hello"}],"max_tokens":32,"provider":{"min_privacy":"open"}}`), "tr-batch:batch_large:4")
 	var tooLarge *batchapi.ResponseTooLargeError
 	if !errors.As(err, &tooLarge) {
 		t.Fatalf("Execute = (%d, %d bytes, %v), want a response too large to return", status, len(body), err)
@@ -358,7 +358,7 @@ func TestSealedEmbeddingThatCannotBeEncodedKeepsItsSettlement(t *testing.T) {
 	executor := &batchEnclaveExecutor{registry: auth.New(nil), backend: &brokenEmbeddingLLM{}, gateway: cp.gateway()}
 	marked := trustedrouter.WithSealedItem(context.Background(), "batch_embed", 6)
 	status, _, body, err := executor.Execute(marked, trustedrouter.LookupHash("sealed-embed-bearer"), "/v1/embeddings",
-		[]byte(`{"model":"test/model","input":"hello"}`), "tr-batch:batch_embed:6")
+		[]byte(`{"model":"test/model","input":"hello","provider":{"min_privacy":"open"}}`), "tr-batch:batch_embed:6")
 	if err != nil || status != http.StatusInternalServerError || !strings.Contains(string(body), "embeddings encoding error") {
 		t.Fatalf("Execute = (%d, %s, %v), want 500 embeddings encoding error", status, body, err)
 	}
@@ -651,7 +651,7 @@ const againBatch = "batch_00112233445566778899aabbccddeeff"
 // againItem marks a run's context with item 7 of the job of againBatch whose
 // manifest has this digest.
 func againItem(run context.Context, manifest [32]byte) context.Context {
-	return trustedrouter.WithSealedItemJob(trustedrouter.WithSealedItem(run, againBatch, 7), manifest)
+	return trustedrouter.WithSealedItemJob(trustedrouter.WithSealedItem(run, againBatch, 7), manifest, levelFrom)
 }
 
 // againRoute is an endpoint that an item can ask, and a request to it whose
@@ -663,10 +663,10 @@ type againRoute struct {
 }
 
 var againRoutes = []againRoute{
-	{"/v1/chat/completions", `{"model":"test-model","stream":false,"messages":[{"role":"user","content":"hello"}],"max_tokens":32}`, 4},
-	{"/v1/responses", `{"model":"test-model","stream":false,"input":"hello","max_output_tokens":32}`, 4},
-	{"/v1/messages", `{"model":"test-model","stream":false,"messages":[{"role":"user","content":"hello"}],"max_tokens":32}`, 4},
-	{"/v1/embeddings", `{"model":"test-model","input":"hello"}`, 0},
+	{"/v1/chat/completions", `{"model":"test-model","stream":false,"messages":[{"role":"user","content":"hello"}],"max_tokens":32,"provider":{"min_privacy":"open"}}`, 4},
+	{"/v1/responses", `{"model":"test-model","stream":false,"input":"hello","max_output_tokens":32,"provider":{"min_privacy":"open"}}`, 4},
+	{"/v1/messages", `{"model":"test-model","stream":false,"messages":[{"role":"user","content":"hello"}],"max_tokens":32,"provider":{"min_privacy":"open"}}`, 4},
+	{"/v1/embeddings", `{"model":"test-model","input":"hello","provider":{"min_privacy":"open"}}`, 0},
 }
 
 func (r againRoute) firstCost() int { return 7 + 12 + 3*r.output }

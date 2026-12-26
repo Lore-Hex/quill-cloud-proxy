@@ -72,7 +72,7 @@ func (cp *keyedControlPlane) client() *Client {
 // itemOf marks a run's context with item index of the job whose manifest has
 // the digest of manifest.
 func itemOf(run context.Context, manifest string, index int64) context.Context {
-	return WithSealedItemJob(WithSealedItem(run, admissionBatch, index), sha256.Sum256([]byte(manifest)))
+	return WithSealedItemJob(WithSealedItem(run, admissionBatch, index), sha256.Sum256([]byte(manifest)), sealedLevelFrom)
 }
 
 // TestSealedItemsAttemptsAreOneInvocation: a later attempt of an item gives
@@ -182,7 +182,7 @@ func TestSealedItemNonce(t *testing.T) {
 	if got, want := sealedInvocationNonce(itemOf(t.Context(), "the job", 4)), "4e43e6640a37dd7b5d085b890700d864"; got != want {
 		t.Fatalf("the nonce is %q, want %q", got, want)
 	}
-	if nonce := sealedInvocationNonce(WithSealedItemJob(t.Context(), sha256.Sum256(nil))); nonce != "" {
+	if nonce := sealedInvocationNonce(WithSealedItemJob(t.Context(), sha256.Sum256(nil), sealedLevelFrom)); nonce != "" {
 		t.Fatalf("a request without the mark has the nonce %q", nonce)
 	}
 }

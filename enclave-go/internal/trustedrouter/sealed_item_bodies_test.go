@@ -294,11 +294,11 @@ func TestSealedItemBodiesHoldOnlyListedMembersAtEveryDepth(t *testing.T) {
 		Model:          "test/model",
 		Messages:       []qtypes.OpenAIChatMessage{{Role: "user", Content: "hello"}},
 		IdempotencyKey: itemKey,
-		Provider:       &qtypes.ProviderRouting{Sort: "price"},
+		Provider:       &qtypes.ProviderRouting{MinPrivacy: "open", Sort: "price"},
 	}, "chat.completions"); err != nil {
 		t.Fatalf("AuthorizeWithRoute with a sort string: %v", err)
 	}
-	if bodies := server.sent("/internal/gateway/authorize"); len(bodies) != 1 || !strings.Contains(string(bodies[0]), `"provider":{"sort":"price"}`) {
+	if bodies := server.sent("/internal/gateway/authorize"); len(bodies) != 1 || !strings.Contains(string(bodies[0]), `"provider":{"min_privacy":"open","sort":"price"}`) {
 		t.Fatalf("authorize bodies = %q, want the sort string kept", bodies)
 	}
 }
@@ -314,8 +314,9 @@ func TestSealedItemBodyRefusesARoutingPreferenceOfAnotherType(t *testing.T) {
 			Messages:       []qtypes.OpenAIChatMessage{{Role: "user", Content: "hello"}},
 			IdempotencyKey: "tr-batch:batch_typed:0",
 			Provider: &qtypes.ProviderRouting{
-				Only:     []string{"test-provider"},
-				MaxPrice: map[string]any{"prompt": map[string]any{"amount": "0.5"}},
+				Only:       []string{"test-provider"},
+				MinPrivacy: "open",
+				MaxPrice:   map[string]any{"prompt": map[string]any{"amount": "0.5"}},
 			},
 		}
 	}
@@ -344,7 +345,7 @@ func TestSealedItemRouteSentIsTheRouteChecked(t *testing.T) {
 	const itemKey = "tr-batch:batch_route:1"
 	marked := WithSealedItem(context.Background(), "batch_route", 1)
 	embeddings := func() *qtypes.EmbeddingRequest {
-		return &qtypes.EmbeddingRequest{Model: "test/embed", Input: "hello", IdempotencyKey: itemKey}
+		return &qtypes.EmbeddingRequest{Model: "test/embed", Input: "hello", IdempotencyKey: itemKey, Provider: anyProvider()}
 	}
 
 	t.Run("an embeddings route with spaces is refused", func(t *testing.T) {
@@ -399,6 +400,7 @@ func TestSealedItemRouteSentIsTheRouteChecked(t *testing.T) {
 			Model:          "test/model",
 			Messages:       []qtypes.OpenAIChatMessage{{Role: "user", Content: "hello"}},
 			IdempotencyKey: itemKey,
+			Provider:       anyProvider(),
 		}, "chat.completions")
 		if err != nil {
 			t.Fatal(err)
@@ -453,7 +455,7 @@ func TestSealedItemSettlementIsKeptUnderItsMark(t *testing.T) {
 	if _, err := client.Settle(marked, auth, Usage{RequestID: "req_1", InputTokens: 12, OutputTokens: 4}); err == nil {
 		t.Fatal("ordinary authorization under item mark")
 	}
-	markedAuth, err := client.AuthorizeWithRoute(marked, "fixture", &qtypes.OpenAIChatRequest{Model: "example", IdempotencyKey: "tr-batch:batch_kept:2"}, "chat.completions")
+	markedAuth, err := client.AuthorizeWithRoute(marked, "fixture", &qtypes.OpenAIChatRequest{Model: "example", IdempotencyKey: "tr-batch:batch_kept:2", Provider: anyProvider()}, "chat.completions")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -469,7 +471,7 @@ func TestSealedItemSettlementIsKeptUnderItsMark(t *testing.T) {
 		return &http.Response{StatusCode: http.StatusBadRequest, Body: io.NopCloser(strings.NewReader(`{"error":{"message":"refused"}}`)), Header: http.Header{}}, nil
 	})})
 	other := WithSealedItem(context.Background(), "batch_kept", 3)
-	otherAuth, err := client.AuthorizeWithRoute(other, "fixture", &qtypes.OpenAIChatRequest{Model: "example", IdempotencyKey: "tr-batch:batch_kept:3"}, "chat.completions")
+	otherAuth, err := client.AuthorizeWithRoute(other, "fixture", &qtypes.OpenAIChatRequest{Model: "example", IdempotencyKey: "tr-batch:batch_kept:3", Provider: anyProvider()}, "chat.completions")
 	if err != nil {
 		t.Fatal(err)
 	}

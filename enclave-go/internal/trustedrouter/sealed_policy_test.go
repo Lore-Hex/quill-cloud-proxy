@@ -126,6 +126,7 @@ func TestSealedPolicyAuthorizeHeadersAndShadowCapture(t *testing.T) {
 			auth, err := c.AuthorizeWithRoute(marked, "bearer", &qtypes.OpenAIChatRequest{
 				Model:          "fixture",
 				IdempotencyKey: itemKey,
+				Provider:       anyProvider(),
 			}, route)
 			if err != nil || auth == nil {
 				t.Fatalf("marked AuthorizeWithRoute(%q) = (%v, %v), want auth", route, auth, err)
@@ -151,6 +152,7 @@ func TestSealedPolicyAuthorizeHeadersAndShadowCapture(t *testing.T) {
 		control, err := c.AuthorizeWithRoute(context.Background(), "bearer", &qtypes.OpenAIChatRequest{
 			Model:          "fixture",
 			IdempotencyKey: itemKey,
+			Provider:       anyProvider(),
 		}, "chat.completions")
 		if err != nil || control == nil {
 			t.Fatalf("unmarked control AuthorizeWithRoute = (%v, %v), want auth", control, err)
@@ -197,7 +199,7 @@ func TestSealedPolicyAuthorizeHeadersAndShadowCapture(t *testing.T) {
 		c.asyncNegotiate = false
 		c.asyncTicketKeys = nil
 
-		embReq := &qtypes.EmbeddingRequest{Model: "fixture", IdempotencyKey: itemKey}
+		embReq := &qtypes.EmbeddingRequest{Model: "fixture", IdempotencyKey: itemKey, Provider: anyProvider()}
 		for _, tc := range []struct {
 			name string
 			fn   func() (*Authorization, error)
@@ -289,18 +291,21 @@ func TestSealedPolicyAuthorizeHeadersAndShadowCapture(t *testing.T) {
 		if _, err := c.AuthorizeWithRoute(marked, "bearer", &qtypes.OpenAIChatRequest{
 			Model:          "test/model",
 			IdempotencyKey: itemKey,
+			Provider:       anyProvider(),
 		}, "chat.completions"); err != nil {
 			t.Fatalf("marked AuthorizeWithRoute: %v", err)
 		}
 		if _, err := c.AuthorizeWithRoute(context.Background(), "bearer", &qtypes.OpenAIChatRequest{
 			Model:          "test/model",
 			IdempotencyKey: itemKey,
+			Provider:       anyProvider(),
 		}, "chat.completions"); err != nil {
 			t.Fatalf("unmarked control AuthorizeWithRoute: %v", err)
 		}
 		if _, err := c.AuthorizeEmbeddingsWithRoute(context.Background(), "bearer", &qtypes.EmbeddingRequest{
 			Model:          "test/embed",
 			IdempotencyKey: itemKey,
+			Provider:       anyProvider(),
 		}, 8, "decide"); err != nil {
 			t.Fatalf("unmarked control AuthorizeEmbeddingsWithRoute(decide): %v", err)
 		}
@@ -383,6 +388,7 @@ func TestSealedPolicyStaleContextHeadersAndCapture(t *testing.T) {
 		chatAuth, err := c.AuthorizeWithRoute(markedStale, "bearer", &qtypes.OpenAIChatRequest{
 			Model:          "fixture",
 			IdempotencyKey: itemKey,
+			Provider:       anyProvider(),
 		}, "chat.completions")
 		if err != nil || chatAuth == nil {
 			t.Fatalf("markedStale(%s) chat authorize = (%v, %v)", staleMode, chatAuth, err)
@@ -405,6 +411,7 @@ func TestSealedPolicyStaleContextHeadersAndCapture(t *testing.T) {
 		embAuth, err := c.AuthorizeEmbeddings(markedEmbStale, "bearer", &qtypes.EmbeddingRequest{
 			Model:          "fixture",
 			IdempotencyKey: itemKey,
+			Provider:       anyProvider(),
 		}, 10)
 		if err != nil || embAuth == nil {
 			t.Fatalf("markedStale(%s) embeddings authorize = (%v, %v)", staleMode, embAuth, err)
@@ -593,6 +600,7 @@ func TestSealedPolicyAuthorizationMarkWithoutContextMark(t *testing.T) {
 	controlAuth, err := c.AuthorizeEmbeddings(context.Background(), "bearer", &qtypes.EmbeddingRequest{
 		Model:          "fixture",
 		IdempotencyKey: itemKey,
+		Provider:       anyProvider(),
 	}, 8)
 	if err != nil || controlAuth == nil || controlAuth.shadowSettlement == nil {
 		t.Fatalf("unmarked control AuthorizeEmbeddings = (%v, %v), want retained shadowSettlement", controlAuth, err)
@@ -602,6 +610,7 @@ func TestSealedPolicyAuthorizationMarkWithoutContextMark(t *testing.T) {
 	sealedChat, err := c.AuthorizeWithRoute(marked, "bearer", &qtypes.OpenAIChatRequest{
 		Model:          "fixture",
 		IdempotencyKey: itemKey,
+		Provider:       anyProvider(),
 	}, "chat.completions")
 	if err != nil || sealedChat == nil || !sealedChat.sealed {
 		t.Fatalf("marked AuthorizeWithRoute = (%v, %v), want sealed auth", sealedChat, err)
@@ -609,6 +618,7 @@ func TestSealedPolicyAuthorizationMarkWithoutContextMark(t *testing.T) {
 	sealedEmb, err := c.AuthorizeEmbeddings(marked, "bearer", &qtypes.EmbeddingRequest{
 		Model:          "fixture",
 		IdempotencyKey: itemKey,
+		Provider:       anyProvider(),
 	}, 8)
 	if err != nil || sealedEmb == nil || !sealedEmb.sealed {
 		t.Fatalf("marked AuthorizeEmbeddings = (%v, %v), want sealed auth", sealedEmb, err)

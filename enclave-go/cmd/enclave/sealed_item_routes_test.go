@@ -23,9 +23,11 @@ import (
 type routesFakeLLM struct {
 	sealedFakeLLM
 	given [][]string
+	// told says of each call whether it was for confidential providers alone.
+	told []bool
 }
 
-func (f *routesFakeLLM) note(options []llm.InvokeOptions) {
+func (f *routesFakeLLM) note(ctx context.Context, options []llm.InvokeOptions) {
 	providers := []string{}
 	for _, option := range options {
 		providers = append(providers, option.Provider)
@@ -33,15 +35,16 @@ func (f *routesFakeLLM) note(options []llm.InvokeOptions) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.given = append(f.given, providers)
+	f.told = append(f.told, trustedrouter.ConfidentialOnly(ctx))
 }
 
 func (f *routesFakeLLM) InvokeStreaming(ctx context.Context, req *types.OpenAIChatRequest, body *types.AnthropicMessagesRequest, out io.Writer, options ...llm.InvokeOptions) error {
-	f.note(options)
+	f.note(ctx, options)
 	return f.sealedFakeLLM.InvokeStreaming(ctx, req, body, out, options...)
 }
 
 func (f *routesFakeLLM) InvokeEmbedding(ctx context.Context, req *types.EmbeddingRequest, options ...llm.InvokeOptions) (*types.EmbeddingResponse, error) {
-	f.note(options)
+	f.note(ctx, options)
 	return f.sealedFakeLLM.InvokeEmbedding(ctx, req, options...)
 }
 
@@ -64,6 +67,12 @@ func nearHelperRoute() []any {
 	return routes
 }
 
+// anyProviderMember lets a request go to every provider. An item that names no
+// privacy level goes to confidential ones alone.
+const anyProviderMember = `,"provider":{"min_privacy":"open"}`
+
+// itemRequests has a request to each endpoint that an item can ask, with a place
+// for more members.
 var itemRequests = []struct{ endpoint, body string }{
 	{"/v1/chat/completions", `{"model":"test/model","stream":false,"max_tokens":32,"messages":[{"role":"user","content":"hello"}]%s}`},
 	{"/v1/responses", `{"model":"test/model","stream":false,"max_output_tokens":32,"input":"hello"%s}`},
@@ -91,7 +100,7 @@ func TestSealedItemIsSentOnlyWhereItCanGo(t *testing.T) {
 			cp.answerRouteCandidates(slices.Concat(offeredRoutes("privatemode", "test"), nearHelperRoute(), offeredRoutes("maple", "tinfoil")))
 			backend := &routesFakeLLM{sealedFakeLLM: sealedFakeLLM{auctionFakeLLM: auctionFakeLLM{inputTokens: 11, outputTokens: 13, text: "fine", err: providerErr}}}
 			executor := &batchEnclaveExecutor{registry: auth.New(nil), backend: backend, gateway: cp.gateway()}
-			status, _, body, err := executor.Execute(ctx, lookupHash, item.endpoint, []byte(strings.Replace(item.body, "%s", "", 1)), itemKey)
+			status, _, body, err := executor.Execute(ctx, lookupHash, item.endpoint, []byte(strings.Replace(item.body, "%s", anyProviderMember, 1)), itemKey)
 			if err != nil || (providerErr == nil) != (status == http.StatusOK) {
 				t.Fatalf("Execute = (%d, %s, %v)", status, body, err)
 			}
@@ -148,7 +157,7 @@ func TestSealedItemThatCanGoNowhereIsAnswered(t *testing.T) {
 			}
 			backend := &routesFakeLLM{}
 			executor := &batchEnclaveExecutor{registry: auth.New(nil), backend: backend, gateway: cp.gateway()}
-			status, _, body, err := executor.Execute(trustedrouter.WithSealedItem(context.Background(), "batch_routes", 3), lookupHash, item.endpoint, []byte(strings.Replace(item.body, "%s", "", 1)), itemKey)
+			status, _, body, err := executor.Execute(trustedrouter.WithSealedItem(context.Background(), "batch_routes", 3), lookupHash, item.endpoint, []byte(strings.Replace(item.body, "%s", anyProviderMember, 1)), itemKey)
 			if err != nil {
 				t.Fatalf("%s: Execute: %v", item.endpoint, err)
 			}
@@ -193,7 +202,7 @@ func TestSealedItemWithoutFallbacksNeedsOneRoute(t *testing.T) {
 		backend := &routesFakeLLM{}
 		executor := &batchEnclaveExecutor{registry: auth.New(nil), backend: backend, gateway: cp.gateway()}
 		status, _, body, err := executor.Execute(trustedrouter.WithSealedItem(context.Background(), "batch_routes", 3), lookupHash, item.endpoint,
-			[]byte(strings.Replace(item.body, "%s", `,"provider":{"allow_fallbacks":false}`, 1)), itemKey)
+			[]byte(strings.Replace(item.body, "%s", `,"provider":{"allow_fallbacks":false,"min_privacy":"open"}`, 1)), itemKey)
 		if err != nil || status != http.StatusBadGateway || !strings.Contains(string(body), "routing integrity check failed") || len(backend.given) != 0 {
 			t.Fatalf("%s: Execute = (%d, %s, %v) with %d provider calls, want 502 and none", item.endpoint, status, body, err, len(backend.given))
 		}
@@ -234,7 +243,7 @@ func TestSealedEmbeddingsSettleWhereTheyWereInvoked(t *testing.T) {
 			cp.answerRouteCandidates(tc.routes)
 			backend := &routesFakeLLM{}
 			executor := &batchEnclaveExecutor{registry: auth.New(nil), backend: backend, gateway: cp.gateway()}
-			status, _, body, err := executor.Execute(tc.ctx, trustedrouter.LookupHash("sealed-routes-bearer"), "/v1/embeddings", []byte(`{"model":"test/model","input":"hello"}`), "tr-batch:batch_routes:3")
+			status, _, body, err := executor.Execute(tc.ctx, trustedrouter.LookupHash("sealed-routes-bearer"), "/v1/embeddings", []byte(`{"model":"test/model","input":"hello"`+anyProviderMember+`}`), "tr-batch:batch_routes:3")
 			if err != nil || status != http.StatusOK || len(backend.given) != 1 || !slices.Equal(backend.given[0], []string{"test"}) {
 				t.Fatalf("Execute = (%d, %s, %v), given to %v; want 200 from test alone", status, body, err, backend.given)
 			}
@@ -270,7 +279,7 @@ func TestControlPlanesRefusalKeepsItsShape(t *testing.T) {
 				}))
 				defer server.Close()
 				executor := &batchEnclaveExecutor{registry: auth.New(nil), backend: &routesFakeLLM{}, gateway: trustedrouter.New(server.URL, "internal-token", server.Client())}
-				status, _, body, err := executor.Execute(ctx, trustedrouter.LookupHash("sealed-routes-bearer"), item.endpoint, []byte(strings.Replace(item.body, "%s", "", 1)), "tr-batch:batch_routes:3")
+				status, _, body, err := executor.Execute(ctx, trustedrouter.LookupHash("sealed-routes-bearer"), item.endpoint, []byte(strings.Replace(item.body, "%s", anyProviderMember, 1)), "tr-batch:batch_routes:3")
 				if err != nil || status != http.StatusBadRequest {
 					t.Fatalf("%s: Execute = (%d, %s, %v), want 400", item.endpoint, status, body, err)
 				}

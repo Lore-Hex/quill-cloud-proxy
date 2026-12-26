@@ -50,7 +50,7 @@ func controlPlaneClient(answer func(controlPlaneRequest) string) *trustedrouter.
 
 // authorizeItem authorizes the chat request of the item with this key.
 func authorizeItem(ctx context.Context, gateway *trustedrouter.Client, key string) (*trustedrouter.Authorization, error) {
-	return gateway.AuthorizeWithRoute(ctx, "sk-test", &qtypes.OpenAIChatRequest{Model: "openai/gpt-4o-mini", IdempotencyKey: key}, "chat.completions")
+	return gateway.AuthorizeWithRoute(ctx, "sk-test", &qtypes.OpenAIChatRequest{Model: "openai/gpt-4o-mini", IdempotencyKey: key, Provider: &qtypes.ProviderRouting{MinPrivacy: "open"}}, "chat.completions")
 }
 
 // invocationsOfARun runs the job of a fixture of its own until its item 1 is
@@ -142,6 +142,49 @@ func TestSealedItemsRunAgainAsOneInvocation(t *testing.T) {
 			}
 			seen[want] = true
 		}
+	}
+}
+
+// TestSealedItemsLevelFollowsTheirJobsCreate: the time of a job's create decides
+// what its items ask for when their requests name no privacy level, and not the
+// time at which they run. A gateway without that rule can have asked for an item
+// of a job that was created before 2026-12-27T00:00:00Z, and the control plane
+// refuses another request for the same item.
+func TestSealedItemsLevelFollowsTheirJobsCreate(t *testing.T) {
+	from := time.Date(2026, 12, 27, 0, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name    string
+		created time.Time
+		level   string
+	}{
+		{"in the last second before", from.Add(-time.Second), ""},
+		{"from then on", from, "confidential"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newSealedRunFixtureFrom(t, defaultSealedRunRequests(), 2, tc.created)
+			var mu sync.Mutex
+			var levels []string
+			f.executor.fn = func(ctx context.Context, _, _ string, _ []byte, key string) (int, string, []byte, error) {
+				level := ""
+				if routing := trustedrouter.SealedItemRouting(ctx, nil); routing != nil {
+					level = routing.MinPrivacy
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				levels = append(levels, level)
+				return http.StatusOK, "req-" + key, []byte(`{"id":"cmpl","usage":{"prompt_tokens":10,"completion_tokens":5,"cost_microdollars":1200}}`), nil
+			}
+			f.clocks.advance(time.Minute)
+			f.store.advance(time.Minute)
+			f.service.storage.marks.writeAll(t.Context())
+			j, op, gen := f.claimForRun(t, f.service)
+			if err := f.service.processSealed(t.Context(), j, op, gen); err != nil {
+				t.Fatalf("processSealed: %v", err)
+			}
+			if want := slices.Repeat([]string{tc.level}, 3); !slices.Equal(levels, want) {
+				t.Fatalf("the items asked for the levels %q, want %q", levels, want)
+			}
+		})
 	}
 }
 

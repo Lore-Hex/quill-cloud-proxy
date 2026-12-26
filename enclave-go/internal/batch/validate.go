@@ -144,7 +144,7 @@ func validateCreate(req *CreateRequest) *APIError {
 			return badRequest("custom_id must be unique within the batch", param+".custom_id", "duplicate_custom_id")
 		}
 		customIDs[item.CustomID] = struct{}{}
-		body, err := normalizedBody(req.Endpoint, req.Model, item.Body)
+		body, err := normalizedBody(req.Endpoint, req.Model, item.Body, req.sealed)
 		if err != nil {
 			err.Param = param + ".body" + err.Param
 			return err
@@ -174,7 +174,7 @@ func validateCreate(req *CreateRequest) *APIError {
 	return nil
 }
 
-func normalizedBody(endpoint, model string, raw json.RawMessage) (json.RawMessage, *APIError) {
+func normalizedBody(endpoint, model string, raw json.RawMessage, sealed bool) (json.RawMessage, *APIError) {
 	var body map[string]json.RawMessage
 	if len(raw) == 0 || json.Unmarshal(raw, &body) != nil || body == nil {
 		return nil, badRequest("body must be a JSON object", "", "bad_request")
@@ -194,8 +194,11 @@ func normalizedBody(endpoint, model string, raw json.RawMessage) (json.RawMessag
 		}
 	}
 	if endpoint == "/v1/embeddings" {
-		if _, ok := body["provider"]; ok {
+		if _, ok := body["provider"]; ok && !sealed {
 			return nil, badRequest("provider preferences are not supported for batch embeddings", ".provider", "unsupported_parameter")
+		}
+		if sealed && !namesPrivacyAlone(body) {
+			return nil, badRequest("min_privacy is the only provider preference supported for sealed batch embeddings", ".provider", "unsupported_parameter")
 		}
 		if _, ok := body["input_type"]; ok {
 			return nil, badRequest("input_type is not supported for batch embeddings", ".input_type", "unsupported_parameter")
@@ -209,6 +212,25 @@ func normalizedBody(endpoint, model string, raw json.RawMessage) (json.RawMessag
 		return nil, badRequest("invalid request body", "", "bad_request")
 	}
 	return encoded, nil
+}
+
+// namesPrivacyAlone reports whether a request has no provider preferences but a
+// privacy level. Which levels there are, the control plane says when the
+// request is authorized. When the request runs, its reader takes the member
+// under other spellings too ("Provider"), so none but its own is let through.
+func namesPrivacyAlone(body map[string]json.RawMessage) bool {
+	for name, raw := range body {
+		if !strings.EqualFold(name, "provider") {
+			continue
+		}
+		var preferences map[string]json.RawMessage
+		var level string
+		if name != "provider" || json.Unmarshal(raw, &preferences) != nil || len(preferences) != 1 ||
+			json.Unmarshal(preferences["min_privacy"], &level) != nil || strings.TrimSpace(level) == "" {
+			return false
+		}
+	}
+	return true
 }
 
 func validEmbeddingInput(raw json.RawMessage) bool {
