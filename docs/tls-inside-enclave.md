@@ -115,3 +115,25 @@ echo | openssl s_client -servername api.quillrouter.com \
         -connect api.quillrouter.com:443 2>/dev/null \
   | openssl x509 -outform DER | shasum -a 256
 ```
+
+## TLS versions
+
+TLS 1.3 is the rule. The attestation document binds the RFC 9266 exporter of
+the caller's own connection, which needs 1.3.
+
+The ACME server makes one exception (`internal/enclavetls/tls12.go`): a client
+whose ClientHello does not offer 1.3 may use 1.2. The common case is a macOS
+program built on Apple's Secure Transport, such as Rust's `native-tls`.
+
+| | TLS 1.3 client | TLS 1.2-only client |
+|---|---|---|
+| Settings | Unchanged | ECDHE-ECDSA with AES-GCM or ChaCha20-Poly1305 only |
+| Session tickets | Yes | No, they would weaken forward secrecy |
+| `/attestation` | Works | 503: this connection cannot be verified |
+| `api.confidential.*`, `api.trusted.*` | Works | Refused |
+| Strict post-quantum | Works | Refused |
+
+A 1.3 client cannot be pushed down to 1.2 unnoticed: the ServerHello carries
+the RFC 8446 downgrade marker, and the handshake transcript covers the hello.
+The self-signed server stays on 1.3 only. `QUILL_TLS_RESUMPTION=off` also turns
+the 1.2 exception off.

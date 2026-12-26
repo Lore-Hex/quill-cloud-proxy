@@ -328,9 +328,10 @@ func NewACMEWithCache(
 		}
 		return cert, err
 	}
-	// G6/RFC 9266 closure depends on TLS 1.3 exporter channel binding:
-	// every supported SDK and modern tool negotiates 1.3, and TLS 1.2
-	// exporters are EMS-dependent.
+	// G6/RFC 9266 closure depends on TLS 1.3 exporter channel binding, and TLS
+	// 1.2 exporters are EMS-dependent. So 1.3 is the rule; tls12.go makes the
+	// one exception, per connection, through GetConfigForClient below. Turning
+	// resumption off therefore also turns TLS 1.2 off.
 	tlsConfig.MinVersion = tls.VersionTLS13
 	tlsConfig.NextProtos = []string{"http/1.1", acme.ALPNProto}
 	if tlsResumptionDisabled() {
@@ -359,11 +360,19 @@ func enablePerSNIResumption(base *tls.Config) {
 		configs: make(map[sniConfigSlot]sniConfigEntry),
 	}
 	base.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+		legacy := !offersTLS13(hello)
+		if legacy && !allowsTLS12(hello) {
+			return nil, nil // base requires 1.3 and refuses the version itself
+		}
 		cert, err := getCertificate(hello)
 		if err != nil {
 			return nil, err
 		}
-		return cache.configForClient(hello, cert)
+		config, err := cache.configForClient(hello, cert)
+		if err != nil || !legacy {
+			return config, err
+		}
+		return tls12Config(config), nil
 	}
 }
 
