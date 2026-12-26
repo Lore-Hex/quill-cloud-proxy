@@ -892,10 +892,45 @@ func (r AnthropicMessagesRequest) MarshalJSON() ([]byte, error) {
 	return json.Marshal(shadow)
 }
 
+// AnthropicTool is a tool the caller describes with a schema, or one of
+// Anthropic's own, such as bash_20250124, which has a type and no schema.
 type AnthropicTool struct {
 	Name        string         `json:"name"`
 	Description string         `json:"description,omitempty"`
 	InputSchema map[string]any `json:"input_schema"`
+
+	// Builtin is the whole definition of one of Anthropic's own tools, but for
+	// its cache_control, which is not forwarded for any tool. Only it is sent.
+	Builtin map[string]any `json:"-"`
+}
+
+func (t *AnthropicTool) UnmarshalJSON(data []byte) error {
+	type plain AnthropicTool // no methods -> no recursion
+	var decoded plain
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	*t = AnthropicTool(decoded)
+	if t.InputSchema != nil {
+		return nil
+	}
+	var definition map[string]any
+	if err := json.Unmarshal(data, &definition); err != nil {
+		return err
+	}
+	if kind, _ := definition["type"].(string); kind != "" && kind != "custom" {
+		delete(definition, "cache_control")
+		t.Builtin = definition
+	}
+	return nil
+}
+
+func (t AnthropicTool) MarshalJSON() ([]byte, error) {
+	if t.Builtin != nil {
+		return json.Marshal(t.Builtin)
+	}
+	type plain AnthropicTool
+	return json.Marshal(plain(t))
 }
 
 type AnthropicToolChoice struct {

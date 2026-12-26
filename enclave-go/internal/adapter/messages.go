@@ -67,6 +67,9 @@ func MessagesToAnthropic(req *AnthropicNativeRequest) (*types.AnthropicMessagesR
 	if req.MaxTokens <= 0 {
 		return nil, &AdapterError{Status: 400, Message: "max_tokens is required", Context: "max_tokens"}
 	}
+	if err := checkBuiltinTools(req); err != nil {
+		return nil, err
+	}
 	messages, err := RewriteSystemMessages(req.Messages)
 	if err != nil {
 		return nil, err
@@ -92,6 +95,32 @@ func MessagesToAnthropic(req *AnthropicNativeRequest) (*types.AnthropicMessagesR
 		NativeContent:     true,
 	}
 	return out, nil
+}
+
+// checkBuiltinTools lets through three of Anthropic's own tools, for the
+// models that know them: the caller runs these and answers them like any other
+// tool. It refuses the rest. Most of those run at Anthropic, some for a fee
+// that is not billed here; others need a beta header, which is not forwarded.
+func checkBuiltinTools(req *AnthropicNativeRequest) error {
+	for i, tool := range req.Tools {
+		if tool.Builtin == nil {
+			continue
+		}
+		toolType := stringValue(tool.Builtin["type"])
+		message := fmt.Sprintf("tools.%d: the tool type %q is not supported", i, toolType)
+		kind, _, _ := strings.Cut(toolType, "_20")
+		switch kind {
+		case "bash", "text_editor", "memory":
+			if strings.HasPrefix(req.Model, "anthropic/") || strings.HasPrefix(req.Model, "claude-") {
+				continue
+			}
+			message = fmt.Sprintf("tools.%d: the tool type %q works only with Anthropic's models; for other models, describe the tool with a name and an input_schema", i, toolType)
+		case "web_search":
+			message += `; for web search, use /v1/chat/completions or /v1/responses with the tool {"type": "web_search"}`
+		}
+		return &AdapterError{Status: 400, Message: message, Context: fmt.Sprintf("tools[%d].type", i)}
+	}
+	return nil
 }
 
 // RewriteSystemMessages bridges mid-conversation system text into user content:
@@ -296,6 +325,11 @@ func ChatToolsFromAnthropicTools(tools []types.AnthropicTool) []any {
 	}
 	out := make([]any, 0, len(tools))
 	for _, tool := range tools {
+		if tool.Builtin != nil {
+			// Only counted: checkBuiltinTools keeps these from other models.
+			out = append(out, tool.Builtin)
+			continue
+		}
 		fn := map[string]any{
 			"name":       tool.Name,
 			"parameters": tool.InputSchema,

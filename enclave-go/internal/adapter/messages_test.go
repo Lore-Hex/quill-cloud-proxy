@@ -765,3 +765,54 @@ func TestMessagesSystemRoleDoesNotMutateInput(t *testing.T) {
 		})
 	}
 }
+
+// A tool of Anthropic's own is sent on as it came, apart from cache_control;
+// a tool with a schema is sent as before, whatever its type says.
+func TestMessagesToAnthropicBuiltinTools(t *testing.T) {
+	for name, tc := range map[string]struct{ model, tool, wire, wantErr string }{
+		"bash":                    {model: "anthropic/claude-haiku-4.5", tool: `{"type":"bash_20250124","name":"bash"}`, wire: `{"name":"bash","type":"bash_20250124"}`},
+		"bare Claude name":        {model: "claude-haiku-4-5", tool: `{"type":"bash_20250124","name":"bash"}`, wire: `{"name":"bash","type":"bash_20250124"}`},
+		"text editor setting":     {model: "anthropic/claude-haiku-4.5", tool: `{"type":"text_editor_20250728","name":"str_replace_based_edit_tool","max_characters":10000}`, wire: `{"max_characters":10000,"name":"str_replace_based_edit_tool","type":"text_editor_20250728"}`},
+		"memory without its mark": {model: "anthropic/claude-haiku-4.5", tool: `{"type":"memory_20250818","name":"memory","cache_control":{"type":"ephemeral"}}`, wire: `{"name":"memory","type":"memory_20250818"}`},
+		"untyped":                 {model: "z-ai/glm-5.4", tool: `{"name":"a","description":"d","input_schema":{"type":"object"}}`, wire: `{"name":"a","description":"d","input_schema":{"type":"object"}}`},
+		"custom":                  {model: "z-ai/glm-5.4", tool: `{"type":"custom","name":"a","input_schema":{"type":"object"}}`, wire: `{"name":"a","input_schema":{"type":"object"}}`},
+		"typed with a schema":     {model: "z-ai/glm-5.4", tool: `{"type":"function","name":"a","input_schema":{"type":"object"}}`, wire: `{"name":"a","input_schema":{"type":"object"}}`},
+		"custom without a schema": {model: "z-ai/glm-5.4", tool: `{"type":"custom","name":"a"}`, wire: `{"name":"a","input_schema":null}`},
+
+		"other model":     {model: "z-ai/glm-5.4", tool: `{"type":"bash_20250124","name":"bash"}`, wantErr: `tools.0: the tool type "bash_20250124" works only with Anthropic's models; for other models, describe the tool with a name and an input_schema`},
+		"web search":      {model: "anthropic/claude-haiku-4.5", tool: `{"type":"web_search_20250305","name":"web_search","max_uses":1}`, wantErr: `tools.0: the tool type "web_search_20250305" is not supported; for web search, use /v1/chat/completions or /v1/responses with the tool {"type": "web_search"}`},
+		"web fetch":       {model: "anthropic/claude-haiku-4.5", tool: `{"type":"web_fetch_20250910","name":"web_fetch"}`, wantErr: `tools.0: the tool type "web_fetch_20250910" is not supported`},
+		"code execution":  {model: "anthropic/claude-haiku-4.5", tool: `{"type":"code_execution_20250825","name":"code_execution"}`, wantErr: `tools.0: the tool type "code_execution_20250825" is not supported`},
+		"similar name":    {model: "anthropic/claude-haiku-4.5", tool: `{"type":"bash_code_execution_20250825","name":"bash"}`, wantErr: `tools.0: the tool type "bash_code_execution_20250825" is not supported`},
+		"no name at all":  {model: "anthropic/claude-haiku-4.5", tool: `{"type":"mcp_toolset","mcp_server_name":"x"}`, wantErr: `tools.0: the tool type "mcp_toolset" is not supported`},
+		"OpenAI function": {model: "z-ai/glm-5.4", tool: `{"type":"function","function":{"name":"a"}}`, wantErr: `tools.0: the tool type "function" is not supported`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var req AnthropicNativeRequest
+			body := `{"model":"` + tc.model + `","max_tokens":16,"messages":[{"role":"user","content":"hi"}],"tools":[` + tc.tool + `]}`
+			if err := json.Unmarshal([]byte(body), &req); err != nil {
+				t.Fatal(err)
+			}
+			out, err := MessagesToAnthropic(&req)
+			if tc.wantErr != "" {
+				aerr, ok := err.(*AdapterError)
+				if !ok || aerr.Status != 400 || aerr.Message != tc.wantErr {
+					t.Fatalf("err = %#v, want 400 %s", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			wire, err := json.Marshal(out.Tools)
+			if err != nil || string(wire) != "["+tc.wire+"]" {
+				t.Fatalf("tools = %s (%v), want [%s]", wire, err, tc.wire)
+			}
+			// The whole definition counts toward the prompt estimate.
+			shim, err := json.Marshal(MessagesToChatShim(&req).Tools)
+			if err != nil || req.Tools[0].Builtin != nil && string(shim) != string(wire) {
+				t.Fatalf("shim tools = %s (%v), want %s", shim, err, wire)
+			}
+		})
+	}
+}
