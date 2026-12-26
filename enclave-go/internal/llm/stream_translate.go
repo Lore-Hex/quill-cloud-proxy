@@ -22,6 +22,9 @@ type upstreamHTTPError struct {
 	// requestID is the provider's own request ID header, kept so an operator
 	// can quote it to the provider. upstreamerror.RequestID bounds it.
 	requestID string
+	// local marks a fixed message this gateway wrote before dispatch. It holds
+	// no provider text, so hidden routes may show it to the caller.
+	local bool
 }
 
 func (e *upstreamHTTPError) Error() string {

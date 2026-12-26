@@ -62,20 +62,24 @@ func PrepareChatRequest(provider, upstreamModel string, req *qtypes.OpenAIChatRe
 	reqBody := buildOpenAICompatibleRequest(provider, upstreamID, req, body, msgs)
 	if managedTextProvider(provider) {
 		// Only the default text tariff is metered. No paid search or priority.
+		if req != nil && len(req.Tools) != 0 {
+			// Agent clients send tools by default, so name the field to remove.
+			return PreparedChatRequest{}, textRouteError("This route supports default text chat only and does not accept tools")
+		}
 		if req == nil || (req.ServiceTier != "" && req.ServiceTier != "default" && req.ServiceTier != "auto") ||
-			len(req.Tools) != 0 || len(req.PromptCacheOptions) != 0 || req.PromptCacheKey != "" {
-			return PreparedChatRequest{}, &upstreamHTTPError{status: http.StatusBadRequest, body: "This route supports default text chat only"}
+			len(req.PromptCacheOptions) != 0 || req.PromptCacheKey != "" {
+			return PreparedChatRequest{}, textRouteError("This route supports default text chat only")
 		}
 		reqBody.ServiceTier = ""
 	}
 	if provider == "onton" || provider == "general-reasoning" {
 		if len(req.ResponseFormat) != 0 || req.ToolChoice != nil || req.ParallelTools != nil || options.wireModel != "" ||
 			reqBody.TopK != nil || reqBody.Thinking != nil || reqBody.Reasoning != nil || reqBody.ReasoningEffort != "" {
-			return PreparedChatRequest{}, &upstreamHTTPError{status: http.StatusBadRequest, body: "This route supports plain text chat only"}
+			return PreparedChatRequest{}, textRouteError("This route supports plain text chat only")
 		}
 		for _, msg := range msgs {
 			if msg.Role == "tool" || msg.ToolCallID != "" || len(msg.ToolCalls) != 0 {
-				return PreparedChatRequest{}, &upstreamHTTPError{status: http.StatusBadRequest, body: "This route does not support tool messages"}
+				return PreparedChatRequest{}, textRouteError("This route does not support tool messages")
 			}
 		}
 	}
@@ -188,10 +192,10 @@ func PrepareChatRequest(provider, upstreamModel string, req *qtypes.OpenAIChatRe
 		// not user text or just the top-level cache options.
 		var wire any
 		if json.Unmarshal(bodyBytes, &wire) != nil || hasDoublewordCacheMarker(wire) {
-			return PreparedChatRequest{}, &upstreamHTTPError{status: http.StatusBadRequest, body: "Explicit cache writes are not enabled on this route"}
+			return PreparedChatRequest{}, textRouteError("Explicit cache writes are not enabled on this route")
 		}
 		if managedTextProvider(provider) && !defaultTextWire(wire, upstreamID) {
-			return PreparedChatRequest{}, &upstreamHTTPError{status: http.StatusBadRequest, body: "Unsupported content or options on text route"}
+			return PreparedChatRequest{}, textRouteError("Unsupported content or options on text route")
 		}
 	}
 	if normalizeDirectProvider(provider) == "subquadratic" {
@@ -201,6 +205,12 @@ func PrepareChatRequest(provider, upstreamModel string, req *qtypes.OpenAIChatRe
 		}
 	}
 	return PreparedChatRequest{bodyBytes, path, decisionCompletion, nativeResponses}, nil
+}
+
+// textRouteError reports a request a text-only route refuses before dispatch.
+// Pass only fixed text that names no provider: hidden routes show it as is.
+func textRouteError(message string) error {
+	return &upstreamHTTPError{status: http.StatusBadRequest, body: message, local: true}
 }
 
 // Check the serialized shape as well: translated Messages requests can

@@ -151,7 +151,22 @@ func testManagedTextRoute(t *testing.T, model string) {
 			t.Fatal("unsupported Onton request reached upstream")
 		}
 	}
+	// Agent clients send tools by default. The refusal must say so, without
+	// naming the provider, while provider errors stay hidden (rate limited above).
+	withTools := request()
+	withTools.Tools = []any{map[string]any{"type": "function"}}
+	err := multi.InvokeStreaming(t.Context(), withTools, body, io.Discard, opt)
+	if status, ok := HTTPStatusFromError(err); !ok || status != 400 || !strings.Contains(err.Error(), "does not accept tools") ||
+		strings.Contains(err.Error(), "onton") {
+		t.Fatalf("unclear tools refusal: %v", err)
+	}
 	if preview {
+		stream = "error"
+		err := multi.InvokeStreaming(t.Context(), request(), body, io.Discard, opt)
+		if err == nil || !strings.Contains(err.Error(), "Preview model request failed") {
+			t.Fatalf("provider error text not hidden: %v", err)
+		}
+		calls = 0
 		other := "stealth/red-dolphin"
 		if model == other {
 			other = "stealth/eliza-quark"
