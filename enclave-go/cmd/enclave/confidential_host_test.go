@@ -208,6 +208,7 @@ func (c *tls12Conn) ConnectionState() tls.ConnectionState {
 // The handshake keeps TLS 1.2 off the confidential and trusted hosts by SNI.
 // A client can still name one of them in the Host header.
 func TestStricterHostsRefuseTLS12ByHostHeader(t *testing.T) {
+	t.Setenv("QUILL_KEEPALIVE", "on")
 	const body = `{"provider":{"min_privacy":"trusted"}}`
 	for _, host := range []string{"api.confidential.trustedrouter.com", "API.TRUSTED.quillrouter.com.:443", "api.trustedrouter.com"} {
 		for _, version := range []uint16{tls.VersionTLS12, tls.VersionTLS13} {
@@ -217,6 +218,8 @@ func TestStricterHostsRefuseTLS12ByHostHeader(t *testing.T) {
 			want := version == tls.VersionTLS12 && host != "api.trustedrouter.com"
 			if got := conn.writes.String(); strings.Contains(got, `"code":"tls13_required"`) != want || strings.HasPrefix(got, "HTTP/1.1 421 Misdirected Request") != want {
 				t.Errorf("host %s over %x: %s", host, version, got)
+			} else if want && !strings.Contains(got, "Connection: close") {
+				t.Errorf("host %s: the refusal closes the connection but does not say so: %s", host, got)
 			}
 		}
 	}

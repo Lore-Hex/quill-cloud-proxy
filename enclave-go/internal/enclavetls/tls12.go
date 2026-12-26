@@ -36,8 +36,12 @@ func offersTLS13(hello *tls.ClientHelloInfo) bool {
 	return slices.Contains(hello.SupportedVersions, uint16(tls.VersionTLS13))
 }
 
-// IsTLS12 reports whether conn negotiated the TLS 1.2 exception.
+// IsTLS12 reports whether conn negotiated the TLS 1.2 exception. Wrappers must
+// preserve this accessor, as they do SelectedServerName.
 func IsTLS12(conn net.Conn) bool {
+	if reader, ok := conn.(interface{ IsTLS12() bool }); ok {
+		return reader.IsTLS12()
+	}
 	reader, ok := conn.(tlsConnectionStateReader)
 	return ok && reader.ConnectionState().Version == tls.VersionTLS12
 }

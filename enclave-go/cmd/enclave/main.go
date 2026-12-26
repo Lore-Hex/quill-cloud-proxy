@@ -1028,8 +1028,10 @@ func serveOneRequest(
 	// Reuse only identical requests that previously passed validation and reached
 	// authorize. The credential guard wins, with ordinary audit logs on rejection.
 	sni := enclavetls.SelectedServerName(conn)
-	if enclavetls.IsTLS12(statsConn.Conn) && (apihosts.Trusted(attribution.Host) || apihosts.Confidential(attribution.Host)) {
-		// The handshake refuses TLS 1.2 by SNI; Host can still name another origin.
+	if enclavetls.IsTLS12(statsConn) && (apihosts.Trusted(attribution.Host) || apihosts.Confidential(attribution.Host) ||
+		apihosts.Trusted(sni) || apihosts.Confidential(sni)) {
+		// The handshake already refuses TLS 1.2 by SNI; Host can name another origin.
+		statsConn.DisableResponseReuse()
 		writeOpenAIError(conn, 421, "this host requires TLS 1.3", "invalid_request_error", "tls13_required", "")
 		return false
 	}

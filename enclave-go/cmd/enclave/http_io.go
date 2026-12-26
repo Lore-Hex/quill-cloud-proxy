@@ -240,6 +240,10 @@ func (c *responseStatsConn) SelectedExporter() ([]byte, error) {
 	return enclavetls.SelectedExporter(c.Conn)
 }
 
+func (c *responseStatsConn) IsTLS12() bool {
+	return enclavetls.IsTLS12(c.Conn)
+}
+
 func (c *responseStatsConn) SelectedServerName() string {
 	return enclavetls.SelectedServerName(c.Conn)
 }
