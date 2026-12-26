@@ -3,7 +3,8 @@
 **Amended on 2026-12-17 by [the first launch](sealed-batches-first-launch.md).**
 Where the two disagree, that document is right until this text is corrected.
 
-Status: design, not built. It stands on step 3
+Status: built in the Go, Python and JavaScript SDKs, and after them in the
+Java, Rust and Swift SDKs. It stands on step 3
 (`sealed-batches-step-3.md`), whose Appendix C fixes every byte a client
 produces and checks, and on `sealed-batches.md` for the sealing key and
 the custody list. `sealed-batches-rollout.md` says when it ships.
@@ -27,8 +28,9 @@ call.
    every SDK, so that the clients and the gateway cannot drift apart
    unnoticed.
 
-The Java, Rust and Swift SDKs follow the same document later. Nothing in
-the gateway changes in this step.
+The Java, Rust and Swift SDKs follow the same document after those three,
+with the library's calls and without the command. Nothing in the gateway
+changes in this step.
 
 ## Rules for a client
 
@@ -58,8 +60,8 @@ the gateway changes in this step.
 6. **Everything that comes back is checked before it is shown.** The
    receipt, the summary, every answer. An answer that does not verify is
    an error, never a result.
-7. **The same bytes everywhere.** The three SDKs pass the same vectors,
-   write the same bytes for the same job file ("The file's bytes", below),
+7. **The same bytes everywhere.** The SDKs pass the same vectors, write
+   the same bytes for the same job file ("The file's bytes", below),
    and a batch sealed by one can be read by another from its job file.
 
 ## The calls
@@ -306,23 +308,54 @@ fails. A build of the SDK that is pointed at another API host (a test
 stand, a private deployment) has to be given all of them together, by a
 call whose name says that it leaves production's trust.
 
-**The Sigstore verifier.** Each language has a maintained Sigstore
-library (`sigstore-go`, `sigstore-python`, `sigstore-js`). They are heavy,
-so they are not dependencies of the SDK's core:
+**The Sigstore verifier.** Each language but Swift has a maintained
+Sigstore library (`sigstore-go`, `sigstore-python`, `sigstore-js`,
+`sigstore-java`, `sigstore-rust`). They are heavy, so they are not
+dependencies of the SDK's core:
 
 | SDK | Sealed batches come with |
 | --- | --- |
 | Python | the extra `trustedrouter[sealed]`, beside today's `[attestation]` |
 | JavaScript | an optional peer dependency that the batch client loads when `create` seals |
 | Go | The Sigstore verifier lives in its own module (`trusted-router-go/sealed`). The protocol code can use a `//go:build go1.26` constraint in the main module, which keeps its lower Go version and its short dependency list. |
+| Java | an optional dependency (`dev.sigstore:sigstore-java`) that the application adds to its own build. One class of the SDK uses it, and that class is loaded when `create` seals |
+| Rust | the Cargo feature `sealed-batches`, which is off by default |
+| Swift | the SDK itself, with nothing to add (below) |
 
 A client without the verifier refuses to seal (rule 2) and says which
-package is missing.
+package is missing. It reads and opens the jobs that it has without it.
+
+**Swift's own verifier.** Swift has no maintained Sigstore library, so its
+SDK verifies the bundle itself, with CryptoKit's hashes and signatures.
+It takes one form, the one that `custody-list-gcp.yml` publishes, and
+refuses every other, also one that another SDK's library would verify:
+
+- a bundle of version 0.3 with one signing certificate, one signature
+  over the list's SHA-256, and one entry of the kind `hashedrekord` 0.0.1
+  in the first version of Sigstore's transparency log;
+- in that entry the log's signed promise, whose time is the log time of
+  check 4, and the proof that the entry is in the tree of a head that the
+  log signed;
+- no timestamp of a timestamp authority.
+
+It checks the promise, the proof and the head, that the entry records this
+certificate, signature and digest, the certificate's path to an authority
+of Sigstore's trust root at the log time, the certificate log's timestamp
+in it, the signature over the list, and then the signer and the issuer.
+The trust root ships with the SDK. The SDK updates it from Sigstore's
+update repository and checks that repository's signatures, versions and
+expiry times itself.
+
+So the workflow has to go on publishing this form. A version of cosign
+that writes another one, or a move to the log's second version, needs a
+released Swift SDK that takes it before the workflow changes.
 
 **The trust root of Sigstore** changes over time. The SDK ships the root
 it was released with and lets the library refresh it in the way that
 library does. A client that cannot verify because its root is too old says
 exactly that; it does not fall back to an unverified list.
+Java's library brings the start of Sigstore's update chain and no finished
+root, so the Java SDK refuses to seal until a first update has succeeded.
 
 **The API key.** A client sends the key as the bearer value and hashes
 exactly what it sends into the header's owner. It never trims the key, and
@@ -341,6 +374,7 @@ back to an older list. One that keeps none still makes every check above.
 | Go (1.26, `crypto/hpke`) | yes | yes |
 | Python (`cryptography`) | yes | where `cryptography` has ML-KEM-768; else not offered |
 | JavaScript (Node 20 and later) | yes | where the runtime has ML-KEM-768, and SHAKE256 and SHA3-256, which X-Wing also needs: Node's `crypto` has both, WebCrypto neither; else not offered |
+| Java, Rust, Swift | yes | not offered. A job file that holds an X-Wing seed is refused when it is opened, since the seed cannot be checked |
 
 - An SDK uses X-Wing for the create and for the result key where it has
   it, and X25519 otherwise. It says which it used in the job file.
@@ -599,7 +633,8 @@ The vectors' conventions:
 3. When `accept` is on: one batch from each SDK against production, sealed
    by one and read by another from its job file, before the preview label
    comes off (`sealed-batches-rollout.md`).
-4. Java, Rust and Swift, from the same vectors.
+4. Java, Rust and Swift, from the same vectors. Each passes item 3's test
+   before its first release.
 
 An SDK that is older than this step keeps working: it has no batch client,
 and nothing else changes.
