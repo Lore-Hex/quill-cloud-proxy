@@ -3,19 +3,20 @@
 **Amended on 2026-12-17 by [the first launch](sealed-batches-first-launch.md).**
 Where the two disagree, that document is right until this text is corrected.
 
-Status: built in the Go, Python and JavaScript SDKs, and after them in the
-Java, Rust and Swift SDKs. It stands on step 3
-(`sealed-batches-step-3.md`), whose Appendix C fixes every byte a client
-produces and checks, and on `sealed-batches.md` for the sealing key and
-the custody list. `sealed-batches-rollout.md` says when it ships.
+Status: the batch library is built, first in the Go, Python and JavaScript
+SDKs and after them in the Java, Rust and Swift SDKs. The first launch left
+deleting and partial results out, and no client offers them. This document
+stands on step 3 (`sealed-batches-step-3.md`), whose Appendix C fixes every
+byte a client produces and checks, and on `sealed-batches.md` for the
+sealing key and the custody list. `sealed-batches-rollout.md` says when it
+ships.
 
 ## What this step adds
 
-No SDK has a batch client today. A sealed batch is not something a
-customer can reasonably make by hand: it takes an attestation check, a
-signature check of the custody list, two HPKE suites, canonical bytes and
-four signature checks on the way back. This step makes all of that one
-call.
+A sealed batch is not something a customer can reasonably make by hand: it
+takes an attestation check, a signature check of the custody list, two HPKE
+suites, canonical bytes and four signature checks on the way back. This
+step makes all of that one call.
 
 1. **A batch client in the Go, Python and JavaScript SDKs**
    (`trusted-router-go`, `trusted-router-py`, `trusted-router-js`). It
@@ -60,9 +61,11 @@ changes in this step.
 6. **Everything that comes back is checked before it is shown.** The
    receipt, the summary, every answer. An answer that does not verify is
    an error, never a result.
-7. **The same bytes everywhere.** The SDKs pass the same vectors, write
-   the same bytes for the same job file ("The file's bytes", below),
-   and a batch sealed by one can be read by another from its job file.
+7. **The same bytes everywhere.** Each SDK passes the shared vectors for
+   the operations and suites that it has, and writes the same bytes for
+   the same job file ("The file's bytes", below). A batch sealed by one can
+   be read by another from its job file; where the result key is an X-Wing
+   key, the other one needs that suite too ("Suites").
 
 ## The calls
 
@@ -318,12 +321,17 @@ dependencies of the SDK's core:
 | Python | the extra `trustedrouter[sealed]`, beside today's `[attestation]` |
 | JavaScript | an optional peer dependency that the batch client loads when `create` seals |
 | Go | The Sigstore verifier lives in its own module (`trusted-router-go/sealed`). The protocol code can use a `//go:build go1.26` constraint in the main module, which keeps its lower Go version and its short dependency list. |
-| Java | an optional dependency (`dev.sigstore:sigstore-java`) that the application adds to its own build. One class of the SDK uses it, and that class is loaded when `create` seals |
+| Java | an optional dependency (`dev.sigstore:sigstore-java`) that the application adds to its own build. One internal class of the SDK uses it, with the class nested in it, and a fresh `create` loads that one by its name before it asks for the sealing key |
 | Rust | the Cargo feature `sealed-batches`, which is off by default |
 | Swift | the SDK itself, with nothing to add (below) |
 
 A client without the verifier refuses to seal (rule 2) and says which
-package is missing. It reads and opens the jobs that it has without it.
+package or feature is missing. Opening a job, reading its answers and
+sending a stored create again need no Sigstore verifier. Two platforms are
+left out for other reasons. Swift's sealed calls need Apple's CryptoKit, so
+none of them works on Linux. Java's fresh `create` needs the list of
+certificate authorities where the Java runtime keeps it, and Android has
+none there.
 
 **Swift's own verifier.** Swift has no maintained Sigstore library, so its
 SDK verifies the bundle itself, with CryptoKit's hashes and signatures.
@@ -342,13 +350,24 @@ It checks the promise, the proof and the head, that the entry records this
 certificate, signature and digest, the certificate's path to an authority
 of Sigstore's trust root at the log time, the certificate log's timestamp
 in it, the signature over the list, and then the signer and the issuer.
-The trust root ships with the SDK. The SDK updates it from Sigstore's
-update repository and checks that repository's signatures, versions and
-expiry times itself.
+Sigstore's trust root and the root metadata of Sigstore's update repository
+ship with the SDK, and both are refreshed for each of its releases. The SDK
+updates the trust root itself. Each update starts from the shipped
+metadata, not from the update before it. It checks the signatures and the
+version of each newer root, the expiry of the last one and of the other
+metadata, and the length and the hash of the file. When an update fails,
+the root that was verified last stays in use, or the shipped one before the
+first success.
 
-So the workflow has to go on publishing this form. A version of cosign
-that writes another one, or a move to the log's second version, needs a
-released Swift SDK that takes it before the workflow changes.
+**A change of what the workflow publishes** has to wait for everybody who
+reads it. Before cosign, its signing options or the log's version change, a
+bundle from the new workflow is checked against the gateway and every
+supported SDK. The gateway takes the new form first (`sealed-batches.md`,
+"Verification"). Then every SDK that refuses it gets a release: Swift's for
+any other form, and the others too where something is missing that they ask
+for themselves, such as the log's signed promise. A release does not change
+what is installed already, so the old form has to stay available until no
+supported version needs it.
 
 **The trust root of Sigstore** changes over time. The SDK ships the root
 it was released with and lets the library refresh it in the way that
@@ -374,7 +393,7 @@ back to an older list. One that keeps none still makes every check above.
 | Go (1.26, `crypto/hpke`) | yes | yes |
 | Python (`cryptography`) | yes | where `cryptography` has ML-KEM-768; else not offered |
 | JavaScript (Node 20 and later) | yes | where the runtime has ML-KEM-768, and SHAKE256 and SHA3-256, which X-Wing also needs: Node's `crypto` has both, WebCrypto neither; else not offered |
-| Java, Rust, Swift | yes | not offered. A job file that holds an X-Wing seed is refused when it is opened, since the seed cannot be checked |
+| Java, Rust, Swift | yes | not offered. A job file that holds an X-Wing seed is refused when it is opened, since the seed cannot be checked. A job whose X-Wing key is kept elsewhere can be followed and verified, but its answers are not opened |
 
 - An SDK uses X-Wing for the create and for the result key where it has
   it, and X25519 otherwise. It says which it used in the job file.
@@ -634,7 +653,9 @@ The vectors' conventions:
    by one and read by another from its job file, before the preview label
    comes off (`sealed-batches-rollout.md`).
 4. Java, Rust and Swift, from the same vectors. Each passes item 3's test
-   before its first release.
+   before its first release with sealed batches: a batch that it sealed,
+   with an X25519 result key, is read by one of the first three SDKs, and
+   it reads one of theirs.
 
 An SDK that is older than this step keeps working: it has no batch client,
 and nothing else changes.
@@ -647,10 +668,13 @@ and nothing else changes.
   randomness and an expanded decapsulation key, so an SDK whose ML-KEM is
   its library's does not run it, and draft-ietf-hpke-pq's vector for
   ML-KEM-768 (KEM 0x0041, in `primitives/hpke-pq.json`) is its check of
-  ML-KEM.
-- **Across SDKs**: a batch sealed by each SDK is read by each other one
-  from its job file, against a stand-in gateway made from the reference
-  implementation.
+  ML-KEM. An SDK without X-Wing or without the command names in its tests
+  what it leaves out for that reason, and a case that it neither runs nor
+  names fails the build.
+- **Across SDKs**: a batch sealed by each of the Go, Python and JavaScript
+  SDKs is read by each other one from its job file, against a stand-in
+  gateway made from the reference implementation. For Java, Rust and Swift
+  the vectors' job files and item 4 above take the place of this test.
 - **Each check alone**: for every step of "Getting and checking the
   sealing key" and every rule of "What the client checks", a case that
   breaks only that one is refused, and the refusal names the check.
