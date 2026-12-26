@@ -419,6 +419,17 @@ func (c *Client) authorizeAuctionGrant(
 		run.recordFailed(err.StatusCode, err.Type)
 		return nil, err
 	}
+	if req.AdditionalCostReservationMicrodollars != 0 {
+		// A grant settles tokens only.
+		err := &ControlPlaneError{
+			Path:       "/internal/gateway/authorize",
+			StatusCode: http.StatusBadRequest,
+			Type:       "pool_grant_hosted_tool",
+			Message:    "a pool grant does not cover hosted tools",
+		}
+		run.recordFailed(err.StatusCode, err.Type)
+		return nil, err
+	}
 	if !grant.Open && !ConfidentialOnly(ctx) {
 		err := &ControlPlaneError{
 			Path:       "/internal/gateway/authorize",

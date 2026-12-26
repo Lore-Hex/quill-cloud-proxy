@@ -35,7 +35,7 @@ const maxWebSearchCostPerCallMicrodollars = 100_000
 func webSearchCustomerMicrodollars(engine string, cost int) int {
 	const markupBasisPoints = 550
 	switch engine {
-	case "", "exa", "nimble", "nimbleway":
+	case "", "exa", "nimble", "nimbleway", "anthropic":
 		return cost + (cost*markupBasisPoints+9_999)/10_000
 	}
 	return cost

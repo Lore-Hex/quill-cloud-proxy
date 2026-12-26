@@ -918,7 +918,7 @@ func CollectAnthropicText(r io.Reader) (StreamResult, error) {
 }
 
 func CollectAnthropicTextWithObserver(r io.Reader, observer StreamObserver) (StreamResult, error) {
-	return collectAnthropicText(r, observer, false, false)
+	return collectAnthropicText(r, observer, false, false, nil)
 }
 
 // CollectAnthropicTextRetainingUsage is CollectAnthropicTextWithObserver for a
@@ -926,16 +926,16 @@ func CollectAnthropicTextWithObserver(r io.Reader, observer StreamObserver) (Str
 // usage the provider already reported (with no text), so metered work can be
 // settled. Other callers (e.g. native decide) deliberately refund on that error.
 func CollectAnthropicTextRetainingUsage(r io.Reader, observer StreamObserver) (StreamResult, error) {
-	return collectAnthropicText(r, observer, false, true)
+	return collectAnthropicText(r, observer, false, true, nil)
 }
 
 // CollectAnthropicTextStrict is for transactional media routes: a clean EOF
 // without message_stop is a failed generation, never a billable partial image.
 func CollectAnthropicTextStrict(r io.Reader) (StreamResult, error) {
-	return collectAnthropicText(r, nil, true, false)
+	return collectAnthropicText(r, nil, true, false, nil)
 }
 
-func collectAnthropicText(r io.Reader, observer StreamObserver, requireTerminal, retainUsageOnError bool) (StreamResult, error) {
+func collectAnthropicText(r io.Reader, observer StreamObserver, requireTerminal, retainUsageOnError bool, message *hostedMessageBuilder) (StreamResult, error) {
 	finishReason := "stop"
 	var captured strings.Builder
 	var usage *StreamUsage
@@ -956,6 +956,7 @@ func collectAnthropicText(r io.Reader, observer StreamObserver, requireTerminal,
 		if dataJSON == nil {
 			continue
 		}
+		message.read(eventName, dataJSON)
 		switch eventName {
 		case "content_block_stop":
 			if call := toolCallsByIndex[getInt(dataJSON, "index")]; call != nil {

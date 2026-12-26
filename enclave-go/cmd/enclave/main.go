@@ -3051,6 +3051,10 @@ func serveMessages(
 		writeAnthropicError(conn, 400, "invalid messages request")
 		return
 	}
+	if err := reserveClaudeSearch(req, adapter.ClaudeSearches(anthropicReq.Tools)); err != nil {
+		writeAnthropicError(conn, err.Status, err.Message)
+		return
+	}
 	if retiredModelRequest(req) {
 		writeAnthropicError(conn, 410, retiredModelMessage)
 		return
@@ -3095,7 +3099,11 @@ func serveMessages(
 		defer invocation.join()
 		defer invocation.abort(io.ErrClosedPipe)
 		pr, selectedRoute := invocation.reader, invocation.selectedRoute
-		result, err := adapter.CollectAnthropicText(pr)
+		collect := adapter.CollectAnthropicText
+		if req.AdditionalCostReservationMicrodollars > 0 {
+			collect = adapter.CollectAnthropicMessage
+		}
+		result, err := collect(pr)
 		_ = pr.Close()
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "enclave.messages_collect_failed model=%q err=%v\n", req.Model, errorClass(err))
@@ -3144,6 +3152,7 @@ func serveMessages(
 		}
 		applyUsageAttribution(&usage, req)
 		applyCacheUsage(&usage, result)
+		applyClaudeSearch(&usage, req, result)
 		usage.ShadowObservation.AvailableAt = usageAvailableAt
 		settlement, err := settleForUsageResponse(ctx, trGateway, authorization, byokSecrets, usage, req, native.Messages, result.Text, requestLogID)
 		if err != nil {
@@ -3225,6 +3234,7 @@ func serveMessages(
 		}
 		applyUsageAttribution(&usage, req)
 		applyCacheUsage(&usage, result)
+		applyClaudeSearch(&usage, req, result)
 		usage.ShadowObservation.AvailableAt = usageAvailableAt
 		settlement, err := settleAndBroadcast(settleCtx, trGateway, authorization, byokSecrets, usage, req, native.Messages, result.Text)
 		if err != nil {
@@ -3255,14 +3265,19 @@ func serveMessages(
 	// Private-proxy and custom-model routes hide what serves them, as their
 	// chat, Responses and JSON Messages replies already do: a native
 	// message_start carries the gateway's message ID and public model name.
-	result, err := adapter.RelayAnthropicStreamWithOptions(pr, statsW, messageID, responseModel, adapter.AnthropicRelayOptions{
+	relayW, clientErr := io.Writer(statsW), statsW.ClientWriteErr
+	if req.AdditionalCostReservationMicrodollars > 0 {
+		relayW = &finishingWriter{client: statsW, abort: chunkW.Abort, now: time.Now}
+		clientErr = func() error { return nil } // only the provider can fail this relay
+	}
+	result, err := adapter.RelayAnthropicStreamWithOptions(pr, relayW, messageID, responseModel, adapter.AnthropicRelayOptions{
 		BeforeTerminal:       beforeTerminal,
 		HideUpstreamIdentity: hidesUpstreamIdentity(authorization),
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "enclave.messages_relay_failed model=%q err=%v\n", req.Model, errorClass(err))
 		if trEnabled && !settledBeforeTerminal {
-			status, reason := streamRefundCause(err, statsW.ClientWriteErr())
+			status, reason := streamRefundCause(err, clientErr())
 			refundHold(ctx, trGateway, authorization, status, reason, time.Since(requestStarted).Seconds(), req.Metadata)
 		}
 		if writeErr := writeStreamingProviderErrorAs(statsW, "messages", messageID, responseModel, err, streamErrorVisibility(authorization), nil); writeErr == nil {
