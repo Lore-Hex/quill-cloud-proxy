@@ -426,7 +426,7 @@ func TestRequestTime(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				ctx := t.Context()
 				if tc.long {
-					ctx = streamhttp.WithLongAnswer(ctx, time.Now())
+					ctx = streamhttp.WithAnswerLimit(ctx, time.Now(), true)
 				}
 				var allowed time.Duration
 				_, _, err := start(ctx, "synthetic", "", testBody(), func(ctx context.Context, _ []byte, _ uint32) (process, error) {
@@ -443,6 +443,9 @@ func TestRequestTime(t *testing.T) {
 	source, err := os.ReadFile("../../maple-transport/src/bin/maple-transport.rs")
 	if err != nil {
 		t.Fatal(err)
+	}
+	if !bytes.Contains(source, []byte("timeout(REQUEST_TIME, self.relay(input, to))")) {
+		t.Fatal("the helper does not end a request after REQUEST_TIME")
 	}
 	match := regexp.MustCompile(`const REQUEST_TIME: Duration = Duration::from_secs\((\d+)\);`).FindSubmatch(source)
 	if match == nil {

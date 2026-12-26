@@ -11,7 +11,7 @@ import (
 )
 
 // defaultStreamingHTTPTimeout is how long a provider call may take in all. A
-// model's answer may have longer: see streamhttp.WithLongAnswer.
+// model's answer may have longer: see streamhttp.WithAnswerLimit.
 const defaultStreamingHTTPTimeout = 10 * time.Minute
 
 func pooledHTTPClient(timeout time.Duration) *http.Client {

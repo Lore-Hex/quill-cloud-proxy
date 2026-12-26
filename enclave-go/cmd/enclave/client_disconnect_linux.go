@@ -3,90 +3,68 @@
 package main
 
 import (
-	"context"
 	"crypto/tls"
+	"errors"
 	"io"
 	"math"
 	"net"
 	"syscall"
-	"time"
 
 	"golang.org/x/sys/unix"
 )
 
-// clientDisconnect watches the peer socket without consuming bytes.
-// Buffered callers cannot receive SSE keepalives, so a write-only disconnect
-// signal is the only way to cancel an owner request before its budget expires.
-// MSG_PEEK preserves a pipelined next request on the enclave's keep-alive
-// connection; POLLRDHUP supplies the actual cancellation signal.
-func clientDisconnect(ctx context.Context, writer io.Writer) <-chan struct{} {
+var errNoClientSocket = errors.New("no client socket to look at")
+
+// peerConnected asks the kernel. It does not wait, and MSG_PEEK leaves the bytes
+// of a next request on the connection.
+func peerConnected(writer io.Writer) (bool, error) {
 	conn, ok := clientSyscallConn(writer)
 	if !ok {
-		return nil
+		return false, errNoClientSocket
 	}
 	raw, err := conn.SyscallConn()
 	if err != nil {
-		return nil
+		return false, err
 	}
-	fd := -1
-	var duplicateErr error
-	if err := raw.Control(func(rawFD uintptr) {
-		fd, duplicateErr = unix.Dup(int(rawFD))
-	}); err != nil || duplicateErr != nil || fd < 0 {
-		return nil
-	}
-
-	disconnected := make(chan struct{})
-	go func() {
-		defer unix.Close(fd)
+	connected, failure := false, errNoClientSocket
+	if err := raw.Control(func(fd uintptr) {
 		// A file descriptor never exceeds int32 on Linux, but narrow only after
 		// proving it: a silent wraparound would poll the wrong descriptor.
-		if fd < 0 || fd > math.MaxInt32 {
-			return
+		if fd <= math.MaxInt32 {
+			connected, failure = socketConnected(int(fd))
 		}
-		pollFD := int32(fd)
-		poll := []unix.PollFd{{Fd: pollFD, Events: unix.POLLIN | unix.POLLERR | unix.POLLHUP | unix.POLLRDHUP}}
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			default:
-			}
-			count, pollErr := unix.Poll(poll, 250)
-			if pollErr != nil {
-				if pollErr == unix.EINTR {
-					continue
-				}
-				return
-			}
-			if count == 0 {
-				continue
-			}
-			events := poll[0].Revents
-			if events&(unix.POLLERR|unix.POLLHUP|unix.POLLRDHUP) != 0 {
-				close(disconnected)
-				return
-			}
-			if events&unix.POLLIN != 0 {
-				var peek [1]byte
-				n, _, recvErr := unix.Recvfrom(fd, peek[:], unix.MSG_PEEK|unix.MSG_DONTWAIT)
-				if recvErr == nil && n == 0 {
-					close(disconnected)
-					return
-				}
-				// Readable encrypted/pipelined bytes belong to the next HTTP
-				// request. Do not consume them or spin on the readable fd.
-				time.Sleep(25 * time.Millisecond)
-			}
-		}
-	}()
-	return disconnected
+	}); err != nil {
+		return false, err
+	}
+	return connected, failure
 }
 
-// canWatchClient reports whether clientDisconnect can watch writer.
-func canWatchClient(writer io.Writer) bool {
-	_, ok := clientSyscallConn(writer)
-	return ok
+func socketConnected(fd int) (bool, error) {
+	poll := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN | unix.POLLRDHUP}}
+	for {
+		_, err := unix.Poll(poll, 0)
+		if err == unix.EINTR {
+			continue
+		}
+		if err != nil {
+			return false, err
+		}
+		break
+	}
+	events := poll[0].Revents
+	if events&unix.POLLNVAL != 0 {
+		return false, errNoClientSocket
+	}
+	if events&(unix.POLLERR|unix.POLLHUP|unix.POLLRDHUP) != 0 {
+		return false, nil
+	}
+	if events&unix.POLLIN != 0 {
+		var peek [1]byte
+		if n, _, err := unix.Recvfrom(fd, peek[:], unix.MSG_PEEK|unix.MSG_DONTWAIT); err == nil && n == 0 {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 func clientSyscallConn(writer io.Writer) (syscall.Conn, bool) {

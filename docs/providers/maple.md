@@ -269,8 +269,9 @@ What changes and what does not:
     session of their own, as before. Two helpers start at least a minute apart.
     Requests then need a turn to open a session; one that has none goes on to
     another provider or fails.
-  - A helper that is replaced, or whose gateway is gone, ends by itself within a
-    second: it reports to the gateway once a second, and nobody reads that any
+  - A helper that is replaced serves the requests it has to their end, which can
+    take an hour. After that, or when its gateway is gone, it ends by itself
+    within a second: it reports to the gateway once a second, and nobody reads that any
     more. The gateway also kills it, where it may (`CAP_KILL`).
   - `enclave.maple_shared event="..."` logs `started`, `session` (one was
     opened), `ended`, `retired` and `unavailable`. About one `session` an hour
@@ -1201,9 +1202,9 @@ the one that requests share has user id 65232 and no time limit (see Sessions).
 - An explicit child-launch flag, dropped per-request UID/GID (65200-65231),
   cleared supplementary groups, no privilege gains and disabled core dumps.
   Ordinary startup never probes or closes inherited descriptors.
-- At most 32 live children, a ten-minute request bound (an hour for an answer
-  that may take that long), cancellation/reaping and
-  release of capacity only after the child exits. No automatic replay.
+- At most 32 live children, a ten-minute request bound (for an answer that may
+  take longer, what is left of its hour), cancellation/reaping and release of
+  capacity only after the child exits. No automatic replay.
 - Domain-separated cache roots from the server-authorized workspace scope;
   missing scopes use fresh independent roots.
 - A second terminal gate withholding `[DONE]` until the authenticated helper

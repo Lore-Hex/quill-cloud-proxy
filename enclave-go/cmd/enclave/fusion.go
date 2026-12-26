@@ -2292,6 +2292,16 @@ func runAuthorizedFusionCallAttempt(
 		}
 		return fusionCallResult{}, &fusionModelFallbackError{err: &adapter.AdapterError{Status: 502, Message: "trustedrouter/synth model exceeded unproductive thinking budget", Context: routeType}}
 	}
+	clientLeft := func() bool {
+		if !errors.Is(context.Cause(ctx), errClientLeft) {
+			return false
+		}
+		refundFailedStream(ctx, trGateway, authz, requestLogID, 499, "client_closed", time.Since(requestStarted).Seconds(), req.Metadata)
+		return true
+	}
+	if clientLeft() { // even if the answer still arrived whole
+		return fusionCallResult{}, errClientLeft
+	}
 	providerErr := err
 	// Only orchestration inner calls bill an interrupted generation's metered usage
 	// (their deadlines cancel mid-stream). Other routes on this path, e.g. native
@@ -2315,6 +2325,9 @@ func runAuthorizedFusionCallAttempt(
 	}
 	if providerErr == nil && validateBeforeSettle != nil {
 		if err := validateBeforeSettle(result); err != nil {
+			if clientLeft() {
+				return fusionCallResult{}, errClientLeft
+			}
 			refundFusionCall(ctx, trGateway, authz, statusFromControlPlaneError(err), "fusion_validation_error", requestStarted, req.Metadata)
 			return fusionCallResult{}, err
 		}

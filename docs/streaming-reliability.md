@@ -8,25 +8,41 @@ Clients must ignore comments and require the route's real terminal framing.
 
 ## How long an answer may take
 
-A streamed answer may take up to 60 minutes from the start of the request
+An answer may take up to 60 minutes from the start of its request
 (`streamhttp.LongAnswer`), as long as the provider is never silent for more than
-5 minutes. The hold on the caller's credit lasts 2 hours, so a request is
-settled or refunded well before its hold ends. A stream that runs into either
-limit ends with an error event and is refunded in full.
+5 minutes. That end holds for all attempts of the request together, whatever a
+provider's own client allows. The hold on the caller's credit lasts 2 hours. An
+answer that runs into either limit fails and is refunded: a streamed one ends
+with an error event, any other one gets an error status.
 
-A request that is not streamed has the same 60 minutes only while its client is
-still connected. From minute 10 on, the gateway watches the connection. If the
-client closes it, the gateway stops the provider and refunds the request
-(`499 client_closed`), so nobody pays for an answer that came after they had
-given up. Most client libraries stop waiting after 10 minutes unless told
-otherwise, so stream long answers, or raise the library's timeout.
+A client that is not streaming gets that time only while it is connected. From
+minute 10 on, the gateway looks at the connection four times a second and once
+more when the answer is ready. If the client has closed it, the gateway stops the
+provider and refunds the request (`499 client_closed`), so nobody pays for an
+answer that came after they had given up. If the connection cannot be looked at,
+the request fails and is refunded. As before, an answer that is ready
+within 10 minutes is charged even if its client has left. A client that leaves
+after that last look, while the answer is billed and sent, is charged too. Most
+client libraries stop waiting after 10 minutes unless told otherwise, so stream
+long answers, or raise the library's timeout.
 
-These keep 10 minutes for each provider call: requests whose connection cannot
-be watched (batch items among them), web search requests that are not streamed,
-embeddings, rerank and other calls that do not write an answer. Fusion and
-advisor models keep limits of their own. A gateway that is being replaced gives
-running requests only its normal grace period (see
-[enclave-shutdown.md](runbooks/enclave-shutdown.md)), however long they may take.
+These keep what the provider's client allows, mostly 10 minutes for each call:
+batch items, web search requests that are not streamed, embeddings, rerank and
+other calls that do not write an answer. Fusion and advisor models keep limits of their own. Maple ends
+an answer after 90 seconds of silence.
+
+A streamed web search is one answer: planning, searching and writing share the 60
+minutes. Each model call is billed on its own, so a plan and its searches stay
+charged when a later call fails or the client leaves during it. Comments keep the
+stream alive while the model plans, and tell the gateway when the client is gone.
+
+A client that reads slowly may take its answer until 90 minutes after the start
+of the request. Then the gateway closes the connection and refunds what is not
+settled yet.
+
+A gateway that is being replaced gives running requests only its normal grace
+period (see [enclave-shutdown.md](runbooks/enclave-shutdown.md)), however long
+they may take.
 
 ## Response headers
 

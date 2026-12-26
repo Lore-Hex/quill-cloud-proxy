@@ -149,10 +149,6 @@ func (runner liveResponsesWebSearchModelRunner) Run(
 		return fusionCallResult{}, refusal
 	}
 	started := time.Now()
-	if streamed {
-		// Each call has a hold of its own, so each has the whole time.
-		ctx = streamhttp.WithLongAnswer(ctx, started)
-	}
 	authz, options, err := authorizeFusionCall(ctx, req, runner.trGateway, runner.secretCache, runner.bearer, routeType, idempotencyKey)
 	if err != nil {
 		return fusionCallResult{}, err
@@ -243,6 +239,9 @@ func maybeServeResponsesWebSearch(
 	}
 	requestedModel := req.Model
 	started := time.Now()
+	// Each model call has a hold of its own, but all of them make one answer.
+	limitDelivery(conn, started)
+	ctx = streamhttp.WithAnswerLimit(ctx, started, req.Stream)
 	fmt.Fprintf(os.Stderr,
 		"enclave.responses_web_search_start request_log_id=%q stream=%t max_tool_calls=%d context_size=%q\n",
 		requestLogID, req.Stream, req.Response.WebSearch.MaxCalls, req.Response.WebSearch.SearchContextSize,
@@ -264,11 +263,13 @@ func maybeServeResponsesWebSearch(
 	}
 	chunked := newChunkedWriter(conn)
 	defer chunked.Close()
-	emitter := newResponsesWebSearchEmitter(chunked, responseID, requestedModel, req)
+	modelCtx, stream, endStream := streamWebSearch(ctx, chunked)
+	defer endStream()
+	emitter := newResponsesWebSearchEmitter(stream, responseID, requestedModel, req)
 	if err := emitter.Start(); err != nil {
 		return true
 	}
-	outcome, err := executeResponsesWebSearch(ctx, req, runner, searcher, rootID, emitter)
+	outcome, err := executeResponsesWebSearch(modelCtx, req, runner, searcher, rootID, emitter)
 	if err != nil {
 		logResponsesWebSearchEnd(requestLogID, started, outcome, err)
 		_ = emitter.Fail(err)
@@ -279,6 +280,7 @@ func maybeServeResponsesWebSearch(
 		fmt.Fprintf(os.Stderr, "enclave.responses_web_search_stream_failed request_log_id=%q err=%v\n", requestLogID, err)
 		return true
 	}
+	endStream()
 	_ = chunked.Complete()
 	return true
 }

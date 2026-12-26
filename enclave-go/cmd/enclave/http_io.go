@@ -70,6 +70,8 @@ type responseStatsConn struct {
 	browserCORS   bool
 	keepAlive     bool
 	reusable      bool
+	// lastWrite is when this request may not write any more, if it is set.
+	lastWrite time.Time
 	// Set and consumed synchronously by the connection's serving goroutine.
 	drainCatalogOnClose bool
 	// ignoredParameters is the header-safe list a lenient request dropped. It
@@ -77,11 +79,23 @@ type responseStatsConn struct {
 	ignoredParameters string
 }
 
+func (c *responseStatsConn) deliverBy(end time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.lastWrite = end
+}
+
 func (c *responseStatsConn) Write(p []byte) (int, error) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 	if responseWriteTimeout > 0 {
-		if err := c.Conn.SetWriteDeadline(time.Now().Add(responseWriteTimeout)); err != nil {
+		deadline := time.Now().Add(responseWriteTimeout)
+		c.mu.Lock()
+		if !c.lastWrite.IsZero() && c.lastWrite.Before(deadline) {
+			deadline = c.lastWrite
+		}
+		c.mu.Unlock()
+		if err := c.Conn.SetWriteDeadline(deadline); err != nil {
 			c.DisableResponseReuse()
 			return 0, err
 		}
@@ -183,6 +197,7 @@ func (c *responseStatsConn) BeginRequest(requestID string) {
 	c.ignoredParameters = ""
 	c.keepAlive = false
 	c.reusable = false
+	c.lastWrite = time.Time{}
 }
 
 // SetIgnoredParameters records the parameters a lenient request dropped so the

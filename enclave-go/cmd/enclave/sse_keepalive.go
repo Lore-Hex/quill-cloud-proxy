@@ -7,6 +7,9 @@ import (
 	"time"
 )
 
+// sseKeepaliveEvery is how long a stream may be silent.
+const sseKeepaliveEvery = 15 * time.Second
+
 // Serialize comments with complete SSE frames, not merely HTTP chunks: an
 // adapter is allowed to split one event across multiple Write calls. Place
 // this below usage/receipt writers so transport liveness is never metered.

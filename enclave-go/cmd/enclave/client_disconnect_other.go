@@ -3,7 +3,7 @@
 package main
 
 import (
-	"context"
+	"errors"
 	"io"
 	"log"
 )
@@ -14,6 +14,6 @@ func init() {
 	log.Printf("client disconnect detection is unavailable on this OS")
 }
 
-func clientDisconnect(context.Context, io.Writer) <-chan struct{} { return nil }
-
-func canWatchClient(io.Writer) bool { return false }
+func peerConnected(io.Writer) (bool, error) {
+	return false, errors.New("this OS cannot tell whether a client is connected")
+}

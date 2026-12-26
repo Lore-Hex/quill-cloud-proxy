@@ -57,6 +57,7 @@ func TestParseCreateRejectsInvalidBatchShapes(t *testing.T) {
 		{"duplicate id", `{"endpoint":"/v1/chat/completions","model":"m","requests":[{"custom_id":"x","body":{}},{"custom_id":"x","body":{}}]}`, "duplicate_custom_id"},
 		{"model mismatch", `{"endpoint":"/v1/chat/completions","model":"m","requests":[{"custom_id":"x","body":{"model":"other"}}]}`, "model_mismatch"},
 		{"streaming", `{"endpoint":"/v1/responses","model":"m","requests":[{"custom_id":"x","body":{"stream":true,"input":"hello"}}]}`, "unsupported_parameter"},
+		{"streaming, spelled otherwise", `{"endpoint":"/v1/messages","model":"m","requests":[{"custom_id":"x","body":{"STREAM":true,"max_tokens":9}}]}`, "unsupported_parameter"},
 		{"unknown endpoint", `{"endpoint":"/v1/fine_tuning/jobs","model":"m","requests":[{"custom_id":"x","body":{}}]}`, "unsupported_endpoint"},
 		{"unknown top field", `{"endpoint":"/v1/messages","model":"m","metadata":{},"requests":[{"custom_id":"x","body":{}}]}`, "bad_request"},
 		{"trailing json", `{"endpoint":"/v1/messages","model":"m","requests":[{"custom_id":"x","body":{}}]} {}`, "bad_request"},

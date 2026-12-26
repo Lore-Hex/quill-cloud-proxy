@@ -1718,7 +1718,7 @@ func serveOneRequest(
 	var authorization *trustedrouter.Authorization
 	var invokeOptions []llm.InvokeOptions
 	requestStarted := time.Now()
-	ctx = allowLongAnswer(ctx, conn, req.Stream, requestStarted)
+	ctx = limitAnswer(ctx, conn, req.Stream, requestStarted)
 	var spendLeasePlan *trustedrouter.SpendLeaseAdmissionPlan
 	var spendLeaseReserveRequest *types.OpenAIChatRequest
 	var routeMemoryKey string
@@ -2177,11 +2177,12 @@ func serveResponsesNonStreaming(
 	defer invocation.join()
 	defer invocation.abort(io.ErrClosedPipe)
 	pr, selectedRoute := invocation.reader, invocation.selectedRoute
-	clientLeft := invocation.stopWhenClientLeaves(ctx, conn, requestStarted)
+	clientChecked := invocation.stopWhenClientLeaves(ctx, conn, requestStarted)
 	result, err := adapter.CollectAnthropicText(pr)
 	_ = pr.Close()
-	if clientLeft() {
-		refundHold(ctx, trGateway, authorization, 499, "client_closed", time.Since(requestStarted).Seconds(), req.Metadata)
+	err = clientChecked(err)
+	if errors.Is(err, errClientLeft) {
+		refundFailedStream(ctx, trGateway, authorization, requestLogID, 499, "client_closed", time.Since(requestStarted).Seconds(), req.Metadata)
 		return
 	}
 	if err != nil {
@@ -2326,11 +2327,12 @@ func serveChatNonStreaming(
 	defer invocation.join()
 	defer invocation.abort(io.ErrClosedPipe)
 	pr, selectedRoute := invocation.reader, invocation.selectedRoute
-	clientLeft := invocation.stopWhenClientLeaves(ctx, conn, requestStarted)
+	clientChecked := invocation.stopWhenClientLeaves(ctx, conn, requestStarted)
 	result, err := adapter.CollectAnthropicText(pr)
 	_ = pr.Close()
-	if clientLeft() {
-		refundHold(ctx, trGateway, authorization, 499, "client_closed", time.Since(requestStarted).Seconds(), req.Metadata)
+	err = clientChecked(err)
+	if errors.Is(err, errClientLeft) {
+		refundFailedStream(ctx, trGateway, authorization, requestLogID, 499, "client_closed", time.Since(requestStarted).Seconds(), req.Metadata)
 		return
 	}
 	if err != nil {
@@ -2561,7 +2563,7 @@ func serveStreaming(
 
 	chunkW := newChunkedWriter(conn)
 	defer chunkW.Close()
-	keepaliveW, stopKeepalive := startSSEKeepalive(ctx, chunkW, 15*time.Second, func(err error) {
+	keepaliveW, stopKeepalive := startSSEKeepalive(ctx, chunkW, sseKeepaliveEvery, func(err error) {
 		chunkW.Abort()
 		cancelProvider()
 		_ = pr.CloseWithError(err)
@@ -3072,7 +3074,7 @@ func serveMessages(
 	}
 
 	requestStarted := time.Now()
-	ctx = allowLongAnswer(ctx, conn, native.Stream, requestStarted)
+	ctx = limitAnswer(ctx, conn, native.Stream, requestStarted)
 	trEnabled := trGateway != nil && trGateway.Enabled()
 	var authorization *trustedrouter.Authorization
 	var invokeOptions []llm.InvokeOptions
@@ -3115,11 +3117,12 @@ func serveMessages(
 		if req.AdditionalCostReservationMicrodollars > 0 {
 			collect = adapter.CollectAnthropicMessage
 		}
-		clientLeft := invocation.stopWhenClientLeaves(ctx, conn, requestStarted)
+		clientChecked := invocation.stopWhenClientLeaves(ctx, conn, requestStarted)
 		result, err := collect(pr)
 		_ = pr.Close()
-		if clientLeft() {
-			refundHold(ctx, trGateway, authorization, 499, "client_closed", time.Since(requestStarted).Seconds(), req.Metadata)
+		err = clientChecked(err)
+		if errors.Is(err, errClientLeft) {
+			refundFailedStream(ctx, trGateway, authorization, requestLogID, 499, "client_closed", time.Since(requestStarted).Seconds(), req.Metadata)
 			return
 		}
 		if err != nil {

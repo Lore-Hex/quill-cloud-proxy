@@ -156,7 +156,7 @@ func StartFailureClass(err error) string {
 var startBudget = 125 * time.Second
 
 // requestBudget is how long a request may take in all, unless its answer may
-// take longer (streamhttp.WithLongAnswer).
+// take longer (streamhttp.WithAnswerLimit).
 const requestBudget = 10 * time.Minute
 
 func init() {
