@@ -122,20 +122,21 @@ func TestServeOneMessagesCapturedClaudeCodeSystemRole(t *testing.T) {
 	}
 }
 
-// A system entry the gateway cannot carry as text is refused before the
-// control plane authorizes anything or a provider is called.
-func TestServeOneMessagesRefusesNonTextSystemEntry(t *testing.T) {
-	for name, entry := range map[string]string{
-		"tool change block": `{"role":"system","content":[{"type":"tool_addition","name":"x"}]}`,
-		"null content":      `{"role":"system","content":null}`,
-		"unknown role":      `{"role":"developer","content":"x"}`,
+// A system entry the gateway cannot carry as text, or a tool it cannot serve,
+// is refused before the control plane authorizes anything or a provider is
+// called.
+func TestServeOneMessagesRefusesWhatItCannotCarry(t *testing.T) {
+	const user = `{"role":"user","content":"U"}`
+	for name, tc := range map[string]struct{ fields, wantMessage string }{
+		"tool change block": {`"messages":[` + user + `,{"role":"system","content":[{"type":"tool_addition","name":"x"}]}]`, "unsupported system message content"},
+		"null content":      {`"messages":[` + user + `,{"role":"system","content":null}]`, "unsupported system message content"},
+		"unknown role":      {`"messages":[` + user + `,{"role":"developer","content":"x"}]`, "unsupported role"},
+		"tool run by Anthropic": {`"messages":[` + user + `],"tools":[{"type":"web_fetch_20250910","name":"web_fetch"}]`,
+			`tools.0: the tool type "web_fetch_20250910" is not supported`},
 	} {
 		t.Run(name, func(t *testing.T) {
-			wantMessage := "unsupported system message content"
-			if name == "unknown role" {
-				wantMessage = "unsupported role"
-			}
-			request := `{"model":"anthropic/claude-opus-5.5","max_tokens":16,"messages":[{"role":"user","content":"U"},` + entry + `]}`
+			wantMessage := tc.wantMessage
+			request := `{"model":"anthropic/claude-opus-5.5","max_tokens":16,` + tc.fields + `}`
 			gateway := trustedrouter.New("http://127.0.0.1", "test-token", &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 				if r.URL.Path == "/internal/gateway/validate" {
 					payload := `{"data":{"workspace_id":"ws_system","api_key_hash":"key_system"}}`
