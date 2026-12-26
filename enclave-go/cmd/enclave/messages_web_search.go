@@ -4,6 +4,7 @@ import (
 	"io"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/adapter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
@@ -60,7 +61,7 @@ func applyClaudeSearch(usage *trustedrouter.Usage, req *types.OpenAIChatRequest,
 		return
 	}
 	reserved := req.AdditionalCostReservationMicrodollars / claudeSearchPrice()
-	usage.AdditionalCostMicrodollars = min(max(result.Usage.WebSearchRequests, 0), reserved) * claudeSearchPrice()
+	usage.AdditionalCostMicrodollars = min(result.Usage.WebSearchRequests, reserved) * claudeSearchPrice()
 }
 
 // claudeSearchPrice is what a caller pays for one search.
@@ -73,15 +74,30 @@ func claudeSearchPrice() int {
 // searches last, so a client that left in between would have had them for
 // nothing. The request is settled as if it had not been streamed: that one, too,
 // runs to its end whether or not the client waits.
+//
+// A client is gone when a write to it fails, or when the writes have waited for
+// it for responseWriteTimeout in all. One that reads just fast enough for every
+// single write would otherwise hold the relay up until the provider's connection
+// times out, which refunds the request.
 type finishingWriter struct {
 	client io.Writer
+	// abort leaves the reply visibly incomplete and fails every later write.
+	abort  func()
+	now    func() time.Time
+	waited time.Duration
 	gone   bool
 }
 
 func (w *finishingWriter) Write(p []byte) (int, error) {
-	if !w.gone {
-		_, err := w.client.Write(p)
-		w.gone = err != nil
+	if w.gone {
+		return len(p), nil
+	}
+	start := w.now()
+	_, err := w.client.Write(p)
+	w.waited += w.now().Sub(start)
+	if err != nil || w.waited >= responseWriteTimeout {
+		w.gone = true
+		w.abort()
 	}
 	return len(p), nil
 }

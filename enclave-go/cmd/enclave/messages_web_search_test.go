@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"reflect"
 	"strings"
 	"testing"
@@ -32,12 +33,15 @@ var claudeSearchStream = sseEvents(
 	`{"type":"content_block_stop","index":1}`,
 	`{"type":"content_block_start","index":2,"content_block":{"type":"web_search_tool_result","tool_use_id":"srvtoolu_1","content":[{"type":"web_search_result","url":"https://go.dev","title":"Go","encrypted_content":"abc","page_age":null}]}}`,
 	`{"type":"content_block_stop","index":2}`,
-	`{"type":"content_block_start","index":3,"content_block":{"type":"web_search_tool_result","tool_use_id":"srvtoolu_2","content":{"type":"web_search_tool_result_error","error_code":"unavailable"}}}`,
+	`{"type":"content_block_start","index":3,"content_block":{"type":"server_tool_use","id":"srvtoolu_2","name":"web_search","input":{}}}`,
+	`{"type":"content_block_delta","index":3,"delta":{"type":"input_json_delta","partial_json":"{\"query\":\"go\"}"}}`,
 	`{"type":"content_block_stop","index":3}`,
-	`{"type":"content_block_start","index":4,"content_block":{"type":"text","text":"","citations":[]}}`,
-	`{"type":"content_block_delta","index":4,"delta":{"type":"citations_delta","citation":{"type":"web_search_result_location","url":"https://go.dev","encrypted_index":"xyz"}}}`,
-	`{"type":"content_block_delta","index":4,"delta":{"type":"text_delta","text":"Go 1.27."}}`,
+	`{"type":"content_block_start","index":4,"content_block":{"type":"web_search_tool_result","tool_use_id":"srvtoolu_2","content":{"type":"web_search_tool_result_error","error_code":"unavailable"}}}`,
 	`{"type":"content_block_stop","index":4}`,
+	`{"type":"content_block_start","index":5,"content_block":{"type":"text","text":"","citations":[]}}`,
+	`{"type":"content_block_delta","index":5,"delta":{"type":"citations_delta","citation":{"type":"web_search_result_location","url":"https://go.dev","encrypted_index":"xyz"}}}`,
+	`{"type":"content_block_delta","index":5,"delta":{"type":"text_delta","text":"Go 1.27."}}`,
+	`{"type":"content_block_stop","index":5}`,
 	`{"type":"message_delta","delta":{"stop_reason":"pause_turn","stop_sequence":null},"usage":{"input_tokens":9000,"output_tokens":40,"server_tool_use":{"web_search_requests":1}}}`,
 	`{"type":"message_stop"}`,
 )
@@ -46,6 +50,7 @@ const claudeSearchContent = `[
 	{"type":"text","text":"I will search."},
 	{"type":"server_tool_use","id":"srvtoolu_1","name":"web_search","input":{"query":"go release"}},
 	{"type":"web_search_tool_result","tool_use_id":"srvtoolu_1","content":[{"type":"web_search_result","url":"https://go.dev","title":"Go","encrypted_content":"abc","page_age":null}]},
+	{"type":"server_tool_use","id":"srvtoolu_2","name":"web_search","input":{"query":"go"}},
 	{"type":"web_search_tool_result","tool_use_id":"srvtoolu_2","content":{"type":"web_search_tool_result_error","error_code":"unavailable"}},
 	{"type":"text","text":"Go 1.27.","citations":[{"type":"web_search_result_location","url":"https://go.dev","encrypted_index":"xyz"}]}]`
 
@@ -63,6 +68,7 @@ func sseEvents(events ...string) string {
 	return out.String()
 }
 
+// claudeSearchLLM fails after a stream that has no end, as the real one does.
 type claudeSearchLLM struct {
 	stream string
 	body   *types.AnthropicMessagesRequest
@@ -71,6 +77,9 @@ type claudeSearchLLM struct {
 func (s *claudeSearchLLM) InvokeStreaming(_ context.Context, _ *types.OpenAIChatRequest, body *types.AnthropicMessagesRequest, out io.Writer, _ ...llm.InvokeOptions) error {
 	s.body = body
 	_, err := io.WriteString(out, s.stream)
+	if err == nil && !strings.Contains(s.stream, "event: message_stop") {
+		err = io.ErrUnexpectedEOF
+	}
 	return err
 }
 
@@ -78,11 +87,24 @@ func (s *claudeSearchLLM) InvokeStreaming(_ context.Context, _ *types.OpenAIChat
 // returns the reply with the bodies of the authorize and settle calls.
 func claudeSearchCall(t *testing.T, fields, stream string) (status int, reply []byte, authorize, settle map[string]any, provider *claudeSearchLLM) {
 	t.Helper()
-	return claudeSearchCallUntil(t, fields, stream, "")
+	exchange := claudeSearchExchange(t, fields, stream, "", nil)
+	if exchange.readErr != nil || exchange.refund != nil {
+		t.Fatalf("read error %v, refund %v", exchange.readErr, exchange.refund)
+	}
+	return exchange.status, exchange.reply, exchange.authorize, exchange.settle, exchange.provider
 }
 
-// claudeSearchCallUntil hangs up as soon as the reply holds last, if it is set.
-func claudeSearchCallUntil(t *testing.T, fields, stream, last string) (status int, reply []byte, authorize, settle map[string]any, provider *claudeSearchLLM) {
+type claudeSearchResult struct {
+	status                    int
+	reply                     []byte
+	readErr                   error
+	authorize, settle, refund map[string]any
+	provider                  *claudeSearchLLM
+}
+
+// claudeSearchExchange is claudeSearchCall for a client that hangs up as soon as
+// the reply holds last, if that is set, and for a connection of its own.
+func claudeSearchExchange(t *testing.T, fields, stream, last string, conn func(net.Conn) net.Conn) (out claudeSearchResult) {
 	t.Helper()
 	calls := make(chan [2]any, 8)
 	gateway := trustedrouter.New("http://127.0.0.1", "test-token", &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
@@ -103,9 +125,12 @@ func claudeSearchCallUntil(t *testing.T, fields, stream, last string) (status in
 		payload, err := json.Marshal(map[string]any{"data": data})
 		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(string(payload)))}, err
 	})})
-	provider = &claudeSearchLLM{stream: stream}
+	provider := &claudeSearchLLM{stream: stream}
 	server, client := net.Pipe()
 	defer client.Close()
+	if conn != nil {
+		server = conn(server)
+	}
 	if err := client.SetDeadline(time.Now().Add(hang)); err != nil {
 		t.Fatal(err)
 	}
@@ -123,15 +148,15 @@ func claudeSearchCallUntil(t *testing.T, fields, stream, last string) (status in
 		t.Fatal(err)
 	}
 	defer response.Body.Close()
-	for last == "" || !strings.Contains(string(reply), last) {
+	for last == "" || !strings.Contains(string(out.reply), last) {
 		var part [512]byte
 		n, err := response.Body.Read(part[:])
-		reply = append(reply, part[:n]...)
-		if err == io.EOF {
-			break
-		}
+		out.reply = append(out.reply, part[:n]...)
 		if err != nil {
-			t.Fatal(err)
+			if err != io.EOF {
+				out.readErr = err
+			}
+			break
 		}
 	}
 	_ = client.Close()
@@ -144,15 +169,21 @@ func claudeSearchCallUntil(t *testing.T, fields, stream, last string) (status in
 	for call := range calls {
 		switch body := call[1].(map[string]any); call[0] {
 		case "/internal/gateway/authorize":
-			authorize = body
+			out.authorize = body
 		case "/internal/gateway/settle":
-			settle = body
+			if out.settle != nil {
+				t.Error("settled twice")
+			}
+			out.settle = body
+		case "/internal/gateway/refund":
+			out.refund = body
 		case "/internal/gateway/validate":
 		default:
 			t.Errorf("unexpected control-plane call %s", call[0])
 		}
 	}
-	return response.StatusCode, reply, authorize, settle, provider
+	out.status, out.provider = response.StatusCode, provider
+	return out
 }
 
 func TestMessagesClaudeSearchReservesTheLimitAndSettlesTheCount(t *testing.T) {
@@ -216,13 +247,78 @@ func TestMessagesClaudeSearchReservesTheLimitAndSettlesTheCount(t *testing.T) {
 // that leaves with them pays like one that stays.
 func TestMessagesClaudeSearchIsSettledWhenTheClientHangsUp(t *testing.T) {
 	const search = `"stream":true,"tools":[{"type":"web_search_20250305","name":"web_search"}]`
-	_, reply, _, settle, _ := claudeSearchCallUntil(t, search, claudeSearchStream, `"encrypted_content":"abc"`)
-	if strings.Contains(string(reply), "message_delta") {
-		t.Fatalf("the client read the end of the answer: %s", reply)
+	check := func(t *testing.T, got claudeSearchResult) {
+		t.Helper()
+		if strings.Contains(string(got.reply), "message_delta") {
+			t.Fatalf("the client read the end of the answer: %s", got.reply)
+		}
+		if got.refund != nil || got.settle["additional_cost_microdollars"] != float64(10_550) || got.settle["actual_input_tokens"] != float64(9_000) || got.settle["actual_output_tokens"] != float64(40) {
+			t.Fatalf("settled %v, refunded %v", got.settle, got.refund)
+		}
 	}
-	if settle["additional_cost_microdollars"] != float64(10_550) || settle["actual_input_tokens"] != float64(9_000) || settle["actual_output_tokens"] != float64(40) {
-		t.Fatalf("settled %v", settle)
+	t.Run("closed", func(t *testing.T) {
+		check(t, claudeSearchExchange(t, search, claudeSearchStream, `"encrypted_content":"abc"`, nil))
+	})
+	t.Run("one write timed out", func(t *testing.T) {
+		got := claudeSearchExchange(t, search, claudeSearchStream, "", func(conn net.Conn) net.Conn {
+			return &stallingConn{Conn: conn, after: `"encrypted_content":"abc"`}
+		})
+		check(t, got)
+		if got.readErr != io.ErrUnexpectedEOF {
+			t.Fatalf("the cut reply ends with %v, want an unexpected EOF", got.readErr)
+		}
+	})
+	t.Run("then the provider fails", func(t *testing.T) {
+		broken := claudeSearchStream[:strings.Index(claudeSearchStream, "event: message_delta")]
+		got := claudeSearchExchange(t, search, broken, `"encrypted_content":"abc"`, nil)
+		if got.settle != nil || got.refund == nil || got.refund["error_type"] == "client_write_failed" {
+			t.Fatalf("settled %v, refunded %v", got.settle, got.refund)
+		}
+	})
+}
+
+// stallingConn fails one write, the next after it wrote after: the client did
+// not read for as long as a write may take.
+type stallingConn struct {
+	net.Conn
+	after       string
+	due, failed bool
+}
+
+func (c *stallingConn) Write(p []byte) (int, error) {
+	// The end of the chunk comes first, so that the cut is between two chunks.
+	if c.due && !c.failed && string(p) != "\r\n" {
+		c.failed = true
+		return 0, os.ErrDeadlineExceeded
 	}
+	c.due = c.due || strings.Contains(string(p), c.after)
+	return c.Conn.Write(p)
+}
+
+func TestFinishingWriterLimitsTheTimeItWaits(t *testing.T) {
+	now, aborts := time.Unix(0, 0), 0
+	client := &slowClient{wait: func() { now = now.Add(responseWriteTimeout / 3) }}
+	w := &finishingWriter{client: client, abort: func() { aborts++ }, now: func() time.Time { return now }}
+	for i := range 5 {
+		if n, err := w.Write([]byte("event")); n != 5 || err != nil {
+			t.Fatalf("write %d = %d, %v", i, n, err)
+		}
+		now = now.Add(time.Hour) // the provider's pauses do not count
+	}
+	if client.writes != 3 || aborts != 1 {
+		t.Fatalf("%d writes reached the client and it was given up %d times, want 3 and 1", client.writes, aborts)
+	}
+}
+
+type slowClient struct {
+	wait   func()
+	writes int
+}
+
+func (c *slowClient) Write(p []byte) (int, error) {
+	c.writes++
+	c.wait()
+	return len(p), nil
 }
 
 func TestMessagesClaudeSearchLimits(t *testing.T) {

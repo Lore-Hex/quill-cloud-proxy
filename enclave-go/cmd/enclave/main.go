@@ -3265,9 +3265,10 @@ func serveMessages(
 	// Private-proxy and custom-model routes hide what serves them, as their
 	// chat, Responses and JSON Messages replies already do: a native
 	// message_start carries the gateway's message ID and public model name.
-	relayW := io.Writer(statsW)
+	relayW, clientErr := io.Writer(statsW), statsW.ClientWriteErr
 	if req.AdditionalCostReservationMicrodollars > 0 {
-		relayW = &finishingWriter{client: statsW}
+		relayW = &finishingWriter{client: statsW, abort: chunkW.Abort, now: time.Now}
+		clientErr = func() error { return nil } // only the provider can fail this relay
 	}
 	result, err := adapter.RelayAnthropicStreamWithOptions(pr, relayW, messageID, responseModel, adapter.AnthropicRelayOptions{
 		BeforeTerminal:       beforeTerminal,
@@ -3276,7 +3277,7 @@ func serveMessages(
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "enclave.messages_relay_failed model=%q err=%v\n", req.Model, errorClass(err))
 		if trEnabled && !settledBeforeTerminal {
-			status, reason := streamRefundCause(err, statsW.ClientWriteErr())
+			status, reason := streamRefundCause(err, clientErr())
 			refundHold(ctx, trGateway, authorization, status, reason, time.Since(requestStarted).Seconds(), req.Metadata)
 		}
 		if writeErr := writeStreamingProviderErrorAs(statsW, "messages", messageID, responseModel, err, streamErrorVisibility(authorization), nil); writeErr == nil {
