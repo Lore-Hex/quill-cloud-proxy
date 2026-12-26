@@ -1488,6 +1488,14 @@ func directModelID(provider, model, upstreamModel string) string {
 	}
 	model = stripOpenRouterModelVariant(model)
 	upstreamModel = stripOpenRouterModelVariant(strings.TrimSpace(upstreamModel))
+	if provider == "thinkingmachines" && model == "thinkingmachines/inkling-small" {
+		// Its ID carries its precision, and each precision has a price. Only the
+		// authorized endpoint names the one that was priced: guess none.
+		if strings.HasPrefix(upstreamModel, "thinkingmachines/Inkling-Small:") {
+			return upstreamModel
+		}
+		return ""
+	}
 	const phalaQwen4Uncensored = "phala/qwen4-35b-a3b-uncensored"
 	if provider == "phala" && (model == phalaQwen4Uncensored || upstreamModel == phalaQwen4Uncensored) {
 		// This is Phala's own derivative, not an alias for stock Qwen.
@@ -2022,8 +2030,7 @@ var telnyxModelMap = map[string]string{
 	"z-ai/glm-5.2":                      "zai-org/GLM-5.2",
 }
 
-// Inkling Small has no entry: its ID carries its precision, each precision has
-// a price, and the authorized endpoint names the one that was priced.
+// Inkling Small has no entry: directModelID takes only its authorized ID.
 var thinkingMachinesModelMap = map[string]string{
 	"thinkingmachines/inkling": "thinkingmachines/Inkling:peft:262144",
 	"z-ai/glm-5.3":             "zai-org/GLM-5.3:peft:262144",

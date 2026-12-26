@@ -831,6 +831,16 @@ func TestDirectModelIDResolvesMixedCaseUpstreamID(t *testing.T) {
 	}
 }
 
+// Without an authorized ID the control plane's own model name takes its place
+// (cmd/enclave/settlement.go), and nobody priced what the provider makes of it.
+func TestDirectModelIDSendsNoGuessedInklingSmall(t *testing.T) {
+	for _, upstream := range []string{"", "  ", "thinkingmachines/inkling-small", "inkling-small", "thinkingmachines/Inkling:peft:262144"} {
+		if got := directModelID("thinkingmachines", "thinkingmachines/inkling-small", upstream); got != "" {
+			t.Errorf("directModelID with upstream %q = %q, want none", upstream, got)
+		}
+	}
+}
+
 func TestDirectModelIDUsesNewlyDiscoveredAuthorizedUpstreamID(t *testing.T) {
 	cases := []struct {
 		provider, model, upstream string
