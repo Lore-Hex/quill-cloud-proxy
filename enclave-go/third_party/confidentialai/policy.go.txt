@@ -23,14 +23,14 @@ import (
 const (
 	nodesHash     = "747dac5b8cdd2e627c84218c783a3dc78342b0f6e55adae1a9309819f97d6a8a"
 	meshHash      = "2700bccc12fa5aff66baf9d8a368f69752fb39efae8b60c62de80338a07b214a"
-	currentPolicy = "8f76959869bf341ff1f127f462149d4af0cc649263ddcd8b249d3f02bd432ec0"
+	currentPolicy = "c510a081cef3127c98af56e5b634c6baf44d5eb2729ba497fba5466dc77d09cc"
 	firstRoute    = "1ab1c6765fc395aa1f6e73c39f54ac0dd9f6376ef5491d0a854281955f1db8c5"
 	firstRevision = 1798016380
-	firstSeq      = 26
-	firstHead     = "a4b0810725c8404ecd256b656996f8e673caa8ef541323ac5bdb4800d9bd781f"
-	// Canonical JSON of the reviewed seq 24 allowlist minus its gateways,
+	firstSeq      = 30
+	firstHead     = "494c82934e7544ba42202fa1f6380f56c2b08da6ac2ac3aeaf584b434b71debe"
+	// Canonical JSON of the reviewed seq 30 allowlist (gateway-a only) minus its gateway,
 	// and dual-model gateway-a minus only the four release fields checked below.
-	baseShape    = "2be3959077f3ce5d3cc0307a19c1509af81730e2f08e5d48794a7458d571a096"
+	baseShape    = "5a763707c4bd0cfaa7d2b4f03039d22b9f2b8678fdbe392477611119b6917e1e"
 	gatewayShape = "b22b09ed9fe15ad1d0f6237146b1b6f80a66e1d09353a409bdc7c709378ba794"
 	firstImage   = "sha256:9e9693428b1b64bf63b6894ef1ecc5304855f80d1c0e28249902d3b69feb6186"
 	firstBundle  = "sha256:a0d6afa72c304850661b025a013a0425673bca15a4d1d6f69e6f10a532f290c1"
@@ -48,6 +48,10 @@ var history = []string{
 	"sha256:9b0b4011a67c894b01a603d2f29b9bdebccee715f9727c266a8c734437dd6597",
 	"sha256:6735051a8c2d69c4173146b325f46190dad4cfda3308361a6cde48754896cccd",
 	"sha256:f2490c8c454d7a86df6b2a34ed7dc16446250acf569ff03fad766aa18e613a6d",
+	"sha256:8f76959869bf341ff1f127f462149d4af0cc649263ddcd8b249d3f02bd432ec0",
+	"sha256:772322dac4fe7390dcc3a29c324f3bec9dae2f0e110ef6ad470e81b678401183",
+	"sha256:701ff332171d807b63e05efa10f612dc5a9fc97b3b1a64aa9a3cda169df2520e",
+	"sha256:b97632ed30925eb0b3260343ee9ddc747e15709b6ed4b73b1da1148804440624",
 	"sha256:" + currentPolicy,
 }
 
@@ -189,14 +193,7 @@ func trCollector(workloads map[string]any, releases []string) bool {
 	return false
 }
 
-func trApprovedSlots(raw []byte) []string {
-	// The exact rollout policy retains the 1017-only gateway-b. Neither
-	// host may route there. New policies must use the dual-model shape.
-	if trHash(raw) == currentPolicy {
-		return []string{"gateway-a"}
-	}
-	return trSlots(raw, gatewayShape, baseShape)
-}
+func trApprovedSlots(raw []byte) []string { return trSlots(raw, gatewayShape, baseShape) }
 
 // Keep the rest of the policy byte-for-byte equivalent after JSON
 // normalization, including commands, mounts, secrets and egress rules.
