@@ -366,63 +366,6 @@ func TestRunwayProviderUsesVersionedNativeContractAndExactQuote(t *testing.T) {
 	}
 }
 
-func TestOpenAIVideoProviderUsesMultipartContentAndDeletesAsset(t *testing.T) {
-	request := resolvedVideoRequest(t, CreateRequest{
-		Model: "openai/sora-2", Prompt: "move", Duration: 4,
-		Resolution: "720p", AspectRatio: "9:16",
-	})
-	deleted := false
-	client := NewOpenAIVideoClient("openai-secret", &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
-		if req.Header.Get("Authorization") != "Bearer openai-secret" {
-			t.Fatal("missing OpenAI authorization")
-		}
-		switch {
-		case req.Method == http.MethodPost && req.URL.Path == "/v1/videos":
-			if err := req.ParseMultipartForm(1 << 20); err != nil {
-				t.Fatal(err)
-			}
-			if req.FormValue("model") != "sora-2" || req.FormValue("prompt") != "move" ||
-				req.FormValue("seconds") != "4" || req.FormValue("size") != "720x1280" {
-				t.Fatalf("bad OpenAI multipart form: %#v", req.MultipartForm.Value)
-			}
-			return response(200, "application/json", `{"id":"video-openai"}`), nil
-		case req.Method == http.MethodGet && req.URL.Path == "/v1/videos/video-openai":
-			return response(200, "application/json", `{"status":"completed"}`), nil
-		case req.Method == http.MethodGet && req.URL.Path == "/v1/videos/video-openai/content":
-			return response(200, "video/mp4", "sora-video"), nil
-		case req.Method == http.MethodDelete && req.URL.Path == "/v1/videos/video-openai":
-			deleted = true
-			return response(200, "application/json", `{"deleted":true}`), nil
-		default:
-			t.Fatalf("unexpected OpenAI request %s %q", req.Method, req.URL.Path)
-			return nil, nil
-		}
-	})})
-	quoted, err := client.QuoteResolved(context.Background(), request)
-	if err != nil || quoted != 480_000 {
-		t.Fatalf("quote=%d err=%v, want 480000", quoted, err)
-	}
-	queued, err := client.QueueResolved(context.Background(), request)
-	if err != nil || queued.QueueID != "video-openai" || queued.ProviderModel != "sora-2" {
-		t.Fatalf("queued=%#v err=%v", queued, err)
-	}
-	poll, err := client.Retrieve(context.Background(), queued.ProviderModel, queued.QueueID)
-	if err != nil || poll.State != PollCompleted || poll.DownloadURL != "openai-video:video-openai" {
-		t.Fatalf("poll=%#v err=%v", poll, err)
-	}
-	download, err := client.Download(context.Background(), poll.DownloadURL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	download.Body.Close()
-	if err := client.Complete(context.Background(), queued.ProviderModel, queued.QueueID); err != nil {
-		t.Fatal(err)
-	}
-	if !deleted {
-		t.Fatal("OpenAI generated asset was not deleted after relay")
-	}
-}
-
 func TestKlingProviderUsesCurrentV3ContractAndExactQuote(t *testing.T) {
 	generateAudio := true
 	request := resolvedVideoRequest(t, CreateRequest{
@@ -487,7 +430,7 @@ func TestKlingProviderUsesCurrentV3ContractAndExactQuote(t *testing.T) {
 func TestKlingOmniAliasUsesCurrentOmniEndpoint(t *testing.T) {
 	request := resolvedVideoRequest(t, CreateRequest{
 		Model: "kling/o3-pro", Prompt: "move", Duration: 3,
-		Resolution: "720p", AspectRatio: "1:1",
+		AspectRatio: "1:1",
 	})
 	client := NewKlingClient("kling-secret", &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		if req.URL.Path != "/omni-video/kling-3.0-omni" {

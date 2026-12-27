@@ -375,7 +375,7 @@ func serveNativeImageAuthorized(
 				status = providerErr.StatusCode
 			}
 		}
-		refundImageGeneration(ctx, trGateway, authorization, status, "image_provider_error", started, req.Metadata)
+		refundImageGeneration(ctx, trGateway, authorization, status, imageFailureReason(err), started, req.Metadata)
 		fmt.Fprintf(
 			os.Stderr,
 			"enclave.images_native_failed model=%q provider=%q provider_status=%d error_class=%q\n",
@@ -384,7 +384,11 @@ func serveNativeImageAuthorized(
 			providerStatus,
 			fmt.Sprintf("%T", err),
 		)
-		writeProviderError(conn, status, "image generation failed")
+		message := "image generation failed"
+		if providerErr != nil && providerErr.Reason == imagegen.ReasonJobRefused {
+			message = "the image provider refused this request under its content rules"
+		}
+		writeProviderError(conn, status, message)
 		return
 	}
 	if nativeRequest.Spec.Pricing == imagegen.PricingOpenAITokens &&
@@ -471,6 +475,21 @@ func nativeImageRequestForRoute(
 	}
 	clone.Spec.UpstreamID = upstreamModel
 	return &clone, nil
+}
+
+// imageFailureReason says in a fixed code why a generation failed. Nothing
+// this process logs leaves the enclave, so the refund's reason is the only
+// place an operator can see it.
+func imageFailureReason(err error) string {
+	var upstream *imagegen.ProviderError
+	switch {
+	case !errors.As(err, &upstream):
+		return "image_provider_error"
+	case upstream.Reason != "":
+		return "image_provider_" + upstream.Reason
+	default:
+		return fmt.Sprintf("image_provider_http_%d", upstream.StatusCode)
+	}
 }
 
 func refundImageGeneration(

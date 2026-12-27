@@ -161,6 +161,16 @@ type ProviderError struct{ Status int }
 
 func (e *ProviderError) Error() string { return "speech provider failed" }
 
+// ErrNotConfigured means this gateway holds no key for the model's provider.
+var ErrNotConfigured = errors.New("speech provider is not configured")
+
+// ResponseError is an answer the provider called a success but whose audio or
+// usage failed our checks. Err says which check, never any of the content.
+type ResponseError struct{ Err error }
+
+func (e *ResponseError) Error() string { return e.Err.Error() }
+func (e *ResponseError) Unwrap() error { return e.Err }
+
 type Client struct {
 	http              *http.Client
 	keys              map[string]string
@@ -188,7 +198,7 @@ func (c *Client) Generate(ctx context.Context, req *Request) (*Result, error) {
 	}
 	key := c.keys[spec.Provider]
 	if key == "" {
-		return nil, &ProviderError{Status: 503}
+		return nil, ErrNotConfigured
 	}
 	if spec.Provider == "minimax" {
 		return c.generateMiniMax(ctx, spec, req, key)
@@ -311,8 +321,17 @@ func (c *Client) Generate(ctx context.Context, req *Request) (*Result, error) {
 	if resp.StatusCode != http.StatusOK {
 		return nil, &ProviderError{Status: resp.StatusCode}
 	}
-	// Mistral wraps audio in base64 JSON; xAI returns binary. Buffer before
-	// charging so truncated/error payloads cannot become successful generations.
+	result, err := readAudio(resp, req, spec, legacy)
+	if err != nil {
+		return nil, &ResponseError{Err: err}
+	}
+	return result, nil
+}
+
+// readAudio checks a successful answer and takes the audio out of it. Mistral
+// wraps audio in base64 JSON; xAI returns binary. It is buffered before
+// charging so truncated/error payloads cannot become successful generations.
+func readAudio(resp *http.Response, req *Request, spec Spec, legacy bool) (*Result, error) {
 	limit := int64(MaxAudioBytes)
 	if spec.Provider == "mistral" || spec.Provider == "deepinfra" || spec.TokenBilled() {
 		limit = MaxAudioBytes*4/3 + 65536

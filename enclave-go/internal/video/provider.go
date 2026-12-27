@@ -84,7 +84,6 @@ type ProviderKeys struct {
 	Alibaba        string
 	LTX            string
 	Runway         string
-	OpenAI         string
 	Kling          string
 	Decart         string
 	// VertexProject/VertexLocation enable Veo on Vertex AI using the
@@ -115,7 +114,6 @@ func NewRegistry(keys ProviderKeys, httpc *http.Client) *Registry {
 		NewAlibabaClient(keys.Alibaba, httpc),
 		NewLTXClient(keys.LTX, httpc),
 		NewRunwayClient(keys.Runway, httpc),
-		NewOpenAIVideoClient(keys.OpenAI, httpc),
 		NewKlingClient(keys.Kling, httpc),
 		NewDecartVideoClient(keys.Decart, httpc),
 		NewVeniceClient(keys.Venice, httpc),
@@ -280,8 +278,6 @@ func directProviderForModel(modelID string) string {
 		return "ltx"
 	case "runway/gen-4.5", "kling/v4":
 		return "runway"
-	case "openai/sora-2", "openai/sora-2-pro":
-		return "openai"
 	case "kling/v3-pro", "kling/o3-pro":
 		return "kling"
 	case "decart/lucy-2.5", "decart/lucy-vton-3.5", "decart/lucy-restyle-2":

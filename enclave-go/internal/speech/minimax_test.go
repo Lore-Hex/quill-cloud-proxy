@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"testing"
@@ -61,8 +62,8 @@ func TestMiniMaxContract(t *testing.T) {
 					if err != nil || !bytes.Equal(res.Audio, audio) || res.ContentType != "audio/mpeg" {
 						t.Fatal("valid MP3 rejected", err)
 					}
-				} else if err == nil {
-					t.Fatal("invalid response accepted")
+				} else if response := (*ResponseError)(nil); !errors.As(err, &response) {
+					t.Fatal("invalid response not reported as one", err)
 				}
 			})
 		}

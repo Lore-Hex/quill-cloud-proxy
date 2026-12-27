@@ -108,7 +108,6 @@ func providerRedirectProbes(t *testing.T) []providerRedirectProbe {
 		"krea-image":           "https://api.krea.ai/generate/image/krea-2-medium",
 		"riverflow-image":      "https://design-api.sourceful.com/v2/generations/t2i",
 		"fal-image":            "https://fal.run/fal-ai/flux/schnell",
-		"openai-video":         "https://api.openai.com/v1/videos",
 		"xai-video":            "https://api.x.ai/v1/videos/generations",
 		"minimax-video":        "https://api.minimax.io/v2/video_generation",
 		"ltx-video":            "https://api.ltx.io/v2/text-to-video",

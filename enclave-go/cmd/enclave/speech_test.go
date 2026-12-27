@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -18,15 +19,15 @@ import (
 
 type fakeSpeech struct {
 	called       int
-	fail         bool
+	fail         error
 	inputTokens  int
 	outputTokens int
 }
 
 func (f *fakeSpeech) Generate(_ context.Context, r *speech.Request) (*speech.Result, error) {
 	f.called++
-	if f.fail {
-		return nil, errors.New("private upstream error")
+	if f.fail != nil {
+		return nil, f.fail
 	}
 	return &speech.Result{Audio: []byte("ID3audio"), ContentType: "audio/mpeg", InputTokens: f.inputTokens, OutputTokens: f.outputTokens}, nil
 }
@@ -113,11 +114,23 @@ func TestSpeechLifecycle(t *testing.T) {
 
 func testSpeechLifecycle(t *testing.T, model string) {
 	spec := speech.Models[model]
-	for _, scenario := range []string{"success", "failure", "replay", "quote-missing", "route-mismatch", "denied"} {
+	failures := map[string]struct {
+		err    error
+		reason string
+		status string
+	}{
+		"failure": {errors.New("private upstream error"), "speech_provider_error", "502"},
+		// Our account with the provider is empty: the caller's is not.
+		"refused":   {&speech.ProviderError{Status: 402}, "speech_provider_http_402", "502"},
+		"busy":      {&speech.ProviderError{Status: 429}, "speech_provider_http_429", "429"},
+		"bad-audio": {&speech.ResponseError{Err: errors.New("private upstream detail")}, "speech_provider_invalid_response", "502"},
+		"no-key":    {speech.ErrNotConfigured, "speech_provider_not_configured", "503"},
+	}
+	for _, scenario := range []string{"success", "failure", "refused", "busy", "bad-audio", "no-key", "replay", "quote-missing", "route-mismatch", "denied"} {
 		t.Run(scenario, func(t *testing.T) {
 			var mu sync.Mutex
 			var seen []string
-			var authBody, settleBody map[string]any
+			var authBody, settleBody, refundBody map[string]any
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				mu.Lock()
 				defer mu.Unlock()
@@ -153,6 +166,7 @@ func testSpeechLifecycle(t *testing.T, model string) {
 					settleBody = body
 					io.WriteString(w, `{"data":{"generation_id":"gen_speech","cost_microdollars":100,"cost":0.0001,"settled":true}}`)
 				case "/internal/gateway/refund":
+					refundBody = body
 					io.WriteString(w, `{"data":{"settled":true}}`)
 				default:
 					t.Errorf("unexpected path %s", r.URL.Path)
@@ -160,7 +174,7 @@ func testSpeechLifecycle(t *testing.T, model string) {
 				}
 			}))
 			defer server.Close()
-			generator := &fakeSpeech{fail: scenario == "failure"}
+			generator := &fakeSpeech{fail: failures[scenario].err}
 			old := speechProviderGateway
 			speechProviderGateway = generator
 			t.Cleanup(func() { speechProviderGateway = old })
@@ -195,14 +209,15 @@ func testSpeechLifecycle(t *testing.T, model string) {
 				if strings.Contains(out.String(), "ID3audio") || strings.Contains(out.String(), "private upstream") || settleBody != nil {
 					t.Fatal("failed request returned or billed audio")
 				}
-				if scenario != "failure" && generator.called != 0 {
+				failure, failed := failures[scenario]
+				if !failed && generator.called != 0 {
 					t.Fatal("unauthorized upstream call")
 				}
 				if scenario == "replay" && len(seen) != 1 {
 					t.Fatal("replay touched existing hold")
 				}
-				if scenario == "failure" && seen[len(seen)-1] != "/internal/gateway/refund" {
-					t.Fatal("failure did not refund")
+				if failed && (refundBody["error_type"] != failure.reason || fmt.Sprint(refundBody["error_status"]) != failure.status || !strings.HasPrefix(out.String(), "HTTP/1.1 "+failure.status)) {
+					t.Fatalf("refund %v, answer %s", refundBody, out.String())
 				}
 			}
 		})
