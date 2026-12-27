@@ -50,19 +50,19 @@ type previewBudget struct {
 
 type peanutScheduler struct {
 	*previewBudget
-	args  []string
-	idle  func() bool // only inspect after acquiring peanutSlot
-	start func(context.Context, []byte) (*peanutProcess, error)
+	walnut bool
+	idle   func() bool // only inspect after acquiring peanutSlot
+	start  func(context.Context, []byte) (*peanutProcess, error)
 }
 
 // Separate unused processes, one CPU slot and preview budget. An authorized
 // call can preempt the other model's speculative work but cannot adopt it.
 var localPreview previewBudget
-var peanutCPU = newLocalScheduler()
-var walnutCPU = newLocalScheduler("walnut")
+var peanutCPU = newLocalScheduler(false)
+var walnutCPU = newLocalScheduler(true)
 
-func newLocalScheduler(args ...string) *peanutScheduler {
-	s := &peanutScheduler{previewBudget: &localPreview, args: args}
+func newLocalScheduler(walnut bool) *peanutScheduler {
+	s := &peanutScheduler{previewBudget: &localPreview, walnut: walnut}
 	s.start = s.startCold
 	return s
 }

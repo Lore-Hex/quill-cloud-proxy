@@ -129,7 +129,12 @@ func invokePeanut(ctx context.Context, req *qtypes.OpenAIChatRequest, out io.Wri
 }
 
 func (s *peanutScheduler) command(ctx context.Context) *exec.Cmd {
-	cmd := exec.CommandContext(ctx, "/peanut", s.args...)
+	var cmd *exec.Cmd
+	if s.walnut {
+		cmd = exec.CommandContext(ctx, "/peanut", "walnut")
+	} else {
+		cmd = exec.CommandContext(ctx, "/peanut")
+	}
 	cmd.Env = []string{}
 	return cmd
 }
