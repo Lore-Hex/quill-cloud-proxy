@@ -474,6 +474,10 @@ func invokeProviderStream(
 				if providerCircuits.Tripped(circuitTicket) {
 					break
 				}
+				// Another provider may be available again since the first wait.
+				if laterCandidateAllowed(options[i+1:], req.Model, tenant) {
+					break
+				}
 				backoff, needed = quotaMinuteWait(time.Now()), providerQuotaMinAttempt
 			}
 			if time.Until(candidateDeadline) <= backoff+needed {
@@ -496,8 +500,8 @@ func invokeProviderStream(
 					err = gone
 					break
 				}
-				// Another provider may be available again by now.
-				if laterCandidateAllowed(options[i+1:], req.Model, tenant) {
+				// The provider may have gone down for others in the meantime.
+				if providerCircuits.Tripped(circuitTicket) {
 					break
 				}
 			}
@@ -537,6 +541,9 @@ func invokeProviderStream(
 		}
 		attemptErr := withInvokeAttemptError(err, option)
 		lastErr = preferredProviderError(lastErr, attemptErr)
+		if gone, _ := answerGone(err); gone != nil {
+			lastErr = attemptErr // no earlier provider's error ended the request
+		}
 		if !trEnabled || candidateWriter.ResponseCommitted() || !laterCandidateAllowed(options[i+1:], req.Model, tenant) || !retryableInvokeError(err) {
 			fmt.Fprintf(os.Stderr,
 				"enclave.invoke_complete request_log_id=%q request_id=%q outcome=fail attempts=%d fallbacks=%d total_ms=%d last_err=%q\n",

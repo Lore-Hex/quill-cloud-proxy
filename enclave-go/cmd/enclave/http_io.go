@@ -1582,6 +1582,9 @@ func clientInputErrorMessage(err error) (string, bool) {
 }
 
 func failureReason(err error) string {
+	if _, code := answerGone(err); code != "" {
+		return code
+	}
 	if isClientInputError(err) {
 		return "client_error"
 	}

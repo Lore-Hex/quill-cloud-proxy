@@ -141,10 +141,11 @@ func TestOtherRetriesKeepTheShortWait(t *testing.T) {
 		provider string
 		err      error
 	}{
-		"another provider's limit": {t.Context(), "maple", errQuotaRefused},
-		"Privatemode's own error":  {t.Context(), "privatemode", errors.New("llm/upstream: http 503: overloaded")},
-		"an account without funds": {t.Context(), "privatemode", errors.New(`llm/upstream: http 429: {"error":{"code":"insufficient_quota"}}`)},
-		"a batch item":             {batch, "privatemode", errQuotaRefused},
+		"another provider's limit":  {t.Context(), "maple", errQuotaRefused},
+		"Privatemode's own error":   {t.Context(), "privatemode", errors.New("llm/upstream: http 503: overloaded")},
+		"an account without funds":  {t.Context(), "privatemode", errors.New(`llm/upstream: http 429: {"error":{"code":"insufficient_quota"}}`)},
+		"the gateway's own refusal": {t.Context(), "privatemode", &upstreamerror.Local{Err: errQuotaRefused}},
+		"a batch item":              {batch, "privatemode", errQuotaRefused},
 	} {
 		got := waitsBeforeRetries(t, c.ctx, c.provider, c.err)
 		if len(got) != 2 || got[0] != time.Second || got[1] != 2*time.Second {
@@ -228,28 +229,64 @@ func TestMinuteQuotaWaitLeavesTimeForTheRetry(t *testing.T) {
 	})(t)
 }
 
-func TestMinuteQuotaWaitEndsWhenAnotherProviderIsBack(t *testing.T) {
+// The other provider's circuit is open for a minute, so it takes requests again
+// after the first wait. The new minute is used first, and there is no second wait.
+func TestMinuteQuotaWaitIsNotRepeatedWhenAnotherProviderIsBack(t *testing.T) {
 	onTestClock(func(t *testing.T) {
 		circuits := isolateProviderCircuits(t)
 		other := llm.InvokeOptions{Model: "m", Provider: "other", EndpointID: "second"}
 		openCircuit(t, circuits, other)
-		// The other circuit is open for a minute, so it lets a request through
-		// only after the wait.
-		var endpoints []string
 		begun := time.Now()
+		var endpoints []string
 		body, err := askOnTestClock(t, "privatemode", func(_ context.Context, out io.Writer, option llm.InvokeOptions) error {
 			endpoints = append(endpoints, option.EndpointID)
 			if option.EndpointID == "first" {
 				return errQuotaRefused
 			}
-			if time.Since(begun) < circuits.openFor {
-				t.Errorf("control: the other provider was asked after %s", time.Since(begun))
-			}
 			_, err := io.WriteString(out, providerStreamTestResponse)
 			return err
 		}, other)
-		if err != nil || string(body) != providerStreamTestResponse || strings.Join(endpoints, ",") != "first,second" {
+		if err != nil || string(body) != providerStreamTestResponse || strings.Join(endpoints, ",") != "first,first,second" {
 			t.Fatalf("body=%q err=%v endpoints=%v", body, err, endpoints)
+		}
+		if waited := time.Since(begun); waited >= time.Minute+providerQuotaMargin+providerQuotaSpread {
+			t.Fatalf("waited %s, more than once", waited)
+		}
+	})(t)
+}
+
+func TestMinuteQuotaWaitEndsWhenTheProviderWentDown(t *testing.T) {
+	onTestClock(func(t *testing.T) {
+		circuits := isolateProviderCircuits(t)
+		time.AfterFunc(30*time.Second, func() {
+			openCircuit(t, circuits, llm.InvokeOptions{Model: "m", Provider: "privatemode", EndpointID: "first"})
+		})
+		var asked []time.Time
+		if _, err := askOnTestClock(t, "privatemode", quotaProvider(1, &asked)); err == nil || len(asked) != 1 {
+			t.Fatalf("asked %d times, err %v", len(asked), err)
+		}
+	})(t)
+}
+
+// The refund says that the client left, whatever an earlier provider answered.
+func TestAClientThatLeftIsTheReasonForTheRefund(t *testing.T) {
+	onTestClock(func(t *testing.T) {
+		isolateProviderCircuits(t)
+		watchedClient(t, time.Second, 0)
+		ctx, end := limitAnswer(t.Context(), io.Discard, true)
+		defer end()
+		invocation := startProviderInvocation(ctx, streamingProviderFunc(func(_ context.Context, _ io.Writer, option llm.InvokeOptions) error {
+			if option.Provider == "other" {
+				return errors.New(`llm/upstream: http 404: {"error":{"message":"no such model"}}`)
+			}
+			return errQuotaRefused
+		}), &types.OpenAIChatRequest{Model: "m"}, nil, []llm.InvokeOptions{
+			{Model: "m", Provider: "other", EndpointID: "first"}, {Model: "m", Provider: "privatemode", EndpointID: "second"},
+		}, true, nil, "quota-test")
+		_, err := io.ReadAll(invocation.reader)
+		invocation.join()
+		if status, _ := upstreamErrorResponse(err); status != 499 || failureReason(err) != "client_closed" {
+			t.Fatalf("status %d, reason %q, err %v", status, failureReason(err), err)
 		}
 	})(t)
 }
