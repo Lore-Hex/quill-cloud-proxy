@@ -12,7 +12,9 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/spendlease"
 )
 
-type authorizeReply struct {
+// Keep the envelope anonymous: encoding/json includes its name in legacy
+// decoding errors, which are part of the existing control-plane contract.
+type authorizeReply = struct {
 	Data     Authorization   `json:"data"`
 	Opening  json.RawMessage `json:"peanut_open_v1"`
 	Delivery json.RawMessage `json:"peanut_delivery_v1"`
