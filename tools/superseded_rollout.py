@@ -22,13 +22,17 @@ dispatch deploys exactly what was asked.
 
 `rescue` (the `rescue-skipped` job, run on pushes unless the run was
 cancelled) closes the gap a skip leaves: if this run did not skip and
-promoted no region (it failed at CI, build, trust publication, admission or
-its first canary), it re-runs the newest older run that yielded to this very
+promoted no region (it failed at CI, build, trust publication or its first
+canary), it re-runs the newest older run that yielded to this very
 run (each skip logs `train-yielded-to-run=<id>`) since the last rollout of
 any run, dispatches included. That re-run decides again, finds this run did
 not roll out, and deploys its own commit, which includes every older commit
 that yielded to this run. A cancelled run rescues nothing, so one cancel
-stops the chain.
+stops the chain. A run that stopped at the TLS admission step of
+`admit-cloud` rescues nothing either: every new image stops there until its
+digest is approved, and then re-running that job ships this commit with every
+one that yielded to it. An older run would need the same approval, and while
+it runs it blocks this one's. Any other failure in `admit-cloud` still rescues.
 """
 from __future__ import annotations
 
@@ -43,6 +47,9 @@ from collections.abc import Callable
 from typing import Any, NamedTuple
 
 LIVE = frozenset({"queued", "pending", "waiting", "requested", "in_progress"})
+# Where each new image waits for approval; the tests pin both names too.
+ADMISSION_JOB = "admit-cloud"
+ADMISSION_STEP = "Check measured TLS cache admission before reserving or draining GCP"
 # The first promotion in a rollout: us-central1 re-enters canonical DNS on the
 # new image. Once it succeeds the newer commit serves, even if a later region
 # fails. tools/test_superseded_rollout.py pins this step name to the workflow.
@@ -192,14 +199,25 @@ def rolled_out(github: Any, run_id: int) -> bool:
     return False
 
 
-def latest_attempt(jobs: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
-    attempt = max((int(job.get("run_attempt") or 1) for job in jobs), default=1)
-    return {str(job.get("name")): job for job in jobs if int(job.get("run_attempt") or 1) == attempt}
+def latest_jobs(jobs: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """The newest attempt of each job.
+
+    Re-running only some jobs gives only those a new attempt, so the newest
+    attempt of the run does not tell what the other jobs did.
+    """
+    return {str(job.get("name")): job for job in sorted(jobs, key=lambda job: int(job.get("run_attempt") or 1))}
+
+
+def waits_for_approval(github: Any, run_id: int) -> bool:
+    """Whether a run's newest admission stopped at the TLS admission step."""
+    job = latest_jobs(github.jobs(run_id)).get(ADMISSION_JOB, {})
+    return any(isinstance(step, dict) and step.get("name") == ADMISSION_STEP and step.get("conclusion") == "failure"
+               for step in job.get("steps") or [])
 
 
 def yielded_to(github: Any, run_id: int) -> int | None:
-    """The run this run's latest attempt skipped in favor of, if it skipped."""
-    jobs = latest_attempt(github.jobs(run_id))
+    """The run this run's latest decision skipped in favor of, if it skipped."""
+    jobs = latest_jobs(github.jobs(run_id))
     train, build = jobs.get("train"), jobs.get("build-and-release")
     if not train or train.get("conclusion") != "success" or not build or build.get("conclusion") != "skipped":
         return None
@@ -279,6 +297,8 @@ def rescue(github: Any, workflow: str, run_id: int, sha: str, event: str,
         return "this run was cancelled; a cancel stops the train, nothing is re-run"
     if rolled_out(github, run_id):
         return "this run promoted at least one region; the commits that yielded to it are serving"
+    if waits_for_approval(github, run_id):
+        return "this run is built and waits for approval; re-running that job ships every commit that yielded to it"
     runs = github.runs(workflow)
     mine = next((r for r in runs if isinstance(r, dict) and r.get("id") == run_id), None)
     if mine is None or not isinstance(mine.get("run_number"), int):
