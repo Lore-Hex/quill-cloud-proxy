@@ -4,6 +4,7 @@ package llm
 
 import (
 	"context"
+	"errors"
 	"io"
 	"os"
 	"os/exec"
@@ -11,6 +12,17 @@ import (
 	"testing"
 	"time"
 )
+
+func TestWalnutNoIdleWorker(t *testing.T) {
+	missing := errors.New("cold walnut")
+	s := peanutScheduler{start: func(context.Context, []byte) (*peanutProcess, error) {
+		return nil, missing
+	}}
+	s.preload(func() *unusedPeanut { return nil })
+	if _, err := s.start(t.Context(), nil); !errors.Is(err, missing) {
+		t.Fatal("empty preload must retain the selected model's own cold starter")
+	}
+}
 
 // A real pipe and a fresh process per request, without the model weights.
 func TestPeanutPipeChild(t *testing.T) {

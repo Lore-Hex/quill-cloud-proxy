@@ -1772,11 +1772,11 @@ func serveOneRequest(
 					statsConn.mu.Unlock()
 				}
 			}
-			if req.Model == trustedrouter.PeanutModel && len(req.Models) == 0 && req.Stream &&
+			if trustedrouter.LocalEndpoint(req.Model) != "" && len(req.Models) == 0 && req.Stream &&
 				routeType == "chat.completions" && !sealedItem && !strictRequest &&
 				!attribution.IdempotencyPresent && req.IdempotencyKey == "" && !req.RampartApplied &&
 				!req.InferenceReceipt.Requested && !trustedrouter.HasAuctionGrant(ctx) && stageDConfigFromEnv().usageHeartbeat {
-				ctx = trGateway.WithPeanutOpening(ctx, requestStarted, trustedrouter.EstimateInputTokens(&req))
+				ctx = trGateway.WithLocalOpening(ctx, req.Model, requestStarted, trustedrouter.EstimateInputTokens(&req))
 				// Bounded local work can overlap authorization. A cold start
 				// needs an idle worker; output stays in the pipe until dispatch.
 				if local, ok := br.(interface {

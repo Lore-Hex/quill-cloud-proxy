@@ -11,6 +11,16 @@ const (
 	WalnutEndpoint = WalnutModel + "@trustedrouter/prepaid"
 )
 
+func LocalNative(model string) string {
+	switch model {
+	case PeanutModel:
+		return PeanutNative
+	case WalnutModel:
+		return WalnutNative
+	}
+	return ""
+}
+
 func LocalEndpoint(model string) string {
 	switch model {
 	case PeanutModel:
@@ -29,7 +39,7 @@ func LocalRoute(model, native, endpoint string) bool {
 
 func LocalIdentity(provider, model, native, endpoint, usage string) bool {
 	return provider == "trustedrouter" && usage == "Credits" && endpoint == LocalEndpoint(model) &&
-		((model == PeanutModel && native == PeanutNative) || (model == WalnutModel && native == WalnutNative))
+		native != "" && native == LocalNative(model)
 }
 
 func validLocalAuthorization(a *Authorization) bool {

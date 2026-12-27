@@ -24,7 +24,10 @@ type peanutProcess struct {
 
 type peanutRequestKey struct{}
 
-type peanutRequest struct{ policy string }
+type peanutRequest struct {
+	policy string
+	worker *peanutScheduler
+}
 
 type peanutPending struct {
 	request *peanutRequest
@@ -36,35 +39,46 @@ type peanutPending struct {
 // The digest is the gateway's credential + routing-policy digest, not a
 // credential or a reusable authorization. Successful local generations earn
 // a single repeat start; first calls share a separate per-gateway budget.
-type peanutScheduler struct {
+type previewBudget struct {
 	mu       sync.Mutex
 	policy   string
+	last     *peanutScheduler
 	expires  time.Time
 	nextCold time.Time
-	idle     func() bool // only inspect after acquiring peanutSlot
 	pending  *peanutPending
-	start    func(context.Context, []byte) (*peanutProcess, error)
 }
 
-var peanutCPU = peanutScheduler{start: startPeanut}
+type peanutScheduler struct {
+	*previewBudget
+	idle  func() bool // only inspect after acquiring peanutSlot
+	start func(context.Context, []byte) (*peanutProcess, error)
+}
 
-// Share the single admission slot, never a speculative Peanut job.
-var walnutCPU = peanutScheduler{start: startWalnut}
+// Separate unused processes, one CPU slot and preview budget. An authorized
+// call can preempt the other model's speculative work but cannot adopt it.
+var localPreview previewBudget
+var peanutCPU = peanutScheduler{previewBudget: &localPreview, start: startPeanut}
+var walnutCPU = peanutScheduler{previewBudget: &localPreview, start: startWalnut}
 
 func (*multiClient) PreparePeanut(ctx context.Context, req *qtypes.OpenAIChatRequest, policy string) (context.Context, func()) {
 	// The head start runs before authorize, which is where the standard-only
 	// rule is applied.
-	if !peanutEnabled || trustedrouter.StandardOnly(ctx) || policy == "" || req == nil || !req.Stream || req.Model != trustedrouter.PeanutModel || len(req.Models) != 0 ||
+	if !peanutEnabled || trustedrouter.StandardOnly(ctx) || policy == "" || req == nil || !req.Stream || len(req.Models) != 0 ||
+		trustedrouter.LocalEndpoint(req.Model) == "" || (req.Model == trustedrouter.WalnutModel && !walnutEnabled) ||
 		trustedrouter.ValidateHostRouting(ctx, req.Provider) != nil ||
-		!trustedrouter.PrivateEndpointDispatchAllowed(ctx, "trustedrouter", trustedrouter.PeanutModel,
-			trustedrouter.PeanutNative, trustedrouter.PeanutEndpoint, "Credits", false) {
+		!trustedrouter.PrivateEndpointDispatchAllowed(ctx, "trustedrouter", req.Model,
+			trustedrouter.LocalNative(req.Model), trustedrouter.LocalEndpoint(req.Model), "Credits", false) {
 		return ctx, func() {}
 	}
 	input, _, err := peanutInput(req)
 	if err != nil || len(input) > 2048 {
 		return ctx, func() {}
 	}
-	return peanutCPU.prepare(ctx, policy, input, len(input) <= 1024 && peanutColdEligible(req.Provider))
+	cpu := &peanutCPU
+	if req.Model == trustedrouter.WalnutModel {
+		cpu = &walnutCPU
+	}
+	return cpu.prepare(ctx, policy, input, len(input) <= 1024 && peanutColdEligible(req.Provider))
 }
 
 // Only the local, managed text route can use the idle worker. Leave requests
@@ -85,15 +99,15 @@ func peanutColdEligible(p *qtypes.ProviderRouting) bool {
 }
 
 func (s *peanutScheduler) remember(ctx context.Context) {
-	if r, _ := ctx.Value(peanutRequestKey{}).(*peanutRequest); r != nil {
+	if r, _ := ctx.Value(peanutRequestKey{}).(*peanutRequest); r != nil && r.worker == s {
 		s.mu.Lock()
-		s.policy, s.expires = r.policy, time.Now().Add(30*time.Second)
+		s.last, s.policy, s.expires = s, r.policy, time.Now().Add(30*time.Second)
 		s.mu.Unlock()
 	}
 }
 
 func (s *peanutScheduler) prepare(ctx context.Context, policy string, input []byte, coldEligible bool) (context.Context, func()) {
-	r := &peanutRequest{policy: policy}
+	r := &peanutRequest{policy: policy, worker: s}
 	next := context.WithValue(ctx, peanutRequestKey{}, r)
 	// Never delay authorization behind another request reaping a worker.
 	if ctx.Err() != nil || !s.mu.TryLock() {
@@ -101,7 +115,7 @@ func (s *peanutScheduler) prepare(ctx context.Context, policy string, input []by
 	}
 	defer s.mu.Unlock()
 	now := time.Now()
-	repeat := policy == s.policy && now.Before(s.expires)
+	repeat := s.last == s && policy == s.policy && now.Before(s.expires)
 	if !repeat && (!coldEligible || s.idle == nil || now.Before(s.nextCold)) {
 		return next, func() {}
 	}
@@ -160,6 +174,9 @@ func (s *peanutScheduler) claim(ctx context.Context, input []byte) (*peanutProce
 		return nil, err
 	}
 	r, _ := ctx.Value(peanutRequestKey{}).(*peanutRequest)
+	if r != nil && r.worker != s {
+		return nil, errPeanut
+	}
 	if p := s.pending; p != nil {
 		if p.request == r {
 			if !bytes.Equal(p.input, input) {

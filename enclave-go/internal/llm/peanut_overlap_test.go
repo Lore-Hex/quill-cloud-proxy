@@ -20,15 +20,24 @@ import (
 
 func TestPeanutOverlap(t *testing.T) { synctest.Test(t, testPeanutOverlap) }
 
-func testPeanutOverlap(t *testing.T) {
+func TestWalnutOverlap(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) { testLocalOverlap(t, &walnutCPU, &peanutCPU) })
+}
+
+func testPeanutOverlap(t *testing.T) { testLocalOverlap(t, &peanutCPU, &walnutCPU) }
+
+func testLocalOverlap(t *testing.T, cpu, other *peanutScheduler) {
 	// Use the actual input, dispatch and framing code, substituting only exec.
 	var starts, waits atomic.Int32
 	var child *peanutProcess
 	var unread *bytes.Reader
-	old := peanutEnabled
-	oldIdle, oldNextCold := peanutCPU.idle, peanutCPU.nextCold
+	old, oldW := peanutEnabled, walnutEnabled
+	oldStart, oldOtherIdle := cpu.start, other.idle
+	oldPolicy, oldLast, oldExpiry := cpu.policy, cpu.last, cpu.expires
+	walnutEnabled = true
+	oldIdle, oldNextCold := cpu.idle, cpu.nextCold
 	peanutEnabled = true
-	peanutCPU.start = func(ctx context.Context, input []byte) (*peanutProcess, error) {
+	cpu.start = func(ctx context.Context, input []byte) (*peanutProcess, error) {
 		starts.Add(1)
 		ctx, cancel := context.WithCancel(ctx)
 		data := binary.BigEndian.AppendUint32(nil, 12)
@@ -42,15 +51,15 @@ func testPeanutOverlap(t *testing.T) {
 		return child, nil
 	}
 	defer func() {
-		peanutCPU.mu.Lock()
-		defer peanutCPU.mu.Unlock()
-		if peanutCPU.pending != nil {
-			peanutCPU.discardLocked()
+		cpu.mu.Lock()
+		defer cpu.mu.Unlock()
+		if cpu.pending != nil {
+			cpu.discardLocked()
 		}
-		peanutEnabled = old
-		peanutCPU.idle, peanutCPU.nextCold = oldIdle, oldNextCold
-		peanutCPU.policy = ""
-		peanutCPU.start = startPeanut
+		peanutEnabled, walnutEnabled = old, oldW
+		cpu.idle, cpu.nextCold = oldIdle, oldNextCold
+		cpu.policy, cpu.last, cpu.expires = oldPolicy, oldLast, oldExpiry
+		cpu.start, other.idle = oldStart, oldOtherIdle
 		if starts.Load() != waits.Load() || len(peanutSlot) != 0 {
 			t.Error("worker or slot leaked")
 		}
@@ -59,6 +68,10 @@ func testPeanutOverlap(t *testing.T) {
 	m := &multiClient{}
 	req, option := peanutExample()
 	req.Stream = true
+	if cpu == &walnutCPU {
+		req.Model = trustedrouter.WalnutModel
+		option.Model, option.UpstreamModel, option.EndpointID = req.Model, trustedrouter.WalnutNative, trustedrouter.WalnutEndpoint
+	}
 	run := func(ctx context.Context) {
 		t.Helper()
 		if err := m.InvokeStreaming(ctx, req, nil, io.Discard, option); err != nil {
@@ -93,6 +106,9 @@ func testPeanutOverlap(t *testing.T) {
 	warm, discard := prepare("a", true)
 	if unread.Len() != 13 {
 		t.Fatal("read a worker frame before authorization")
+	}
+	if job, err := other.claim(warm, cpu.pending.input); job != nil || !errors.Is(err, errPeanut) {
+		t.Fatal("cross-model preview handoff")
 	}
 	run(warm)
 	discard()
@@ -151,7 +167,7 @@ func testPeanutOverlap(t *testing.T) {
 	// No previous success for this policy. Do not create a process on
 	// demand, queue for the slot, or wait behind cleanup before billing.
 	idle := false
-	peanutCPU.idle = func() bool { return idle }
+	cpu.idle = func() bool { return idle }
 	_, discard = prepare("first", false)
 	discard()
 	idle = true
@@ -159,9 +175,9 @@ func testPeanutOverlap(t *testing.T) {
 	_, discard = prepare("first", false)
 	discard()
 	<-peanutSlot
-	peanutCPU.mu.Lock()
+	cpu.mu.Lock()
 	_, discard = m.PreparePeanut(t.Context(), req, "first")
-	peanutCPU.mu.Unlock()
+	cpu.mu.Unlock()
 	discard()
 	req.Messages[0].Content = strings.Repeat("x", 1024)
 	_, discard = prepare("first", false)
@@ -185,6 +201,16 @@ func testPeanutOverlap(t *testing.T) {
 	discard()
 	if child.ctx.Err() == nil || unread.Len() != 13 || len(peanutSlot) != 0 {
 		t.Fatal("denied first request returned data or leaked the worker")
+	}
+	other.idle = func() bool { return true }
+	if cpu.previewBudget != other.previewBudget {
+		t.Fatal("models must share one budget")
+	}
+	nextCold := cpu.nextCold
+	_, deniedCold := other.prepare(t.Context(), "rotation", []byte("other"), true)
+	deniedCold()
+	if other.nextCold != nextCold || len(peanutSlot) != 0 {
+		t.Fatal("preview budget differs across local models")
 	}
 	time.Sleep(10*time.Second - time.Nanosecond)
 	_, discard = prepare("rotated", false)

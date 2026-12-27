@@ -78,11 +78,15 @@ func (c *peanutClock) offset(start time.Time) time.Duration {
 	return s.offset
 }
 
-// WithPeanutOpening offers a sequence-one reservation, never authorization to send text.
-func (c *Client) WithPeanutOpening(ctx context.Context, start time.Time, prompt int) context.Context {
+// WithLocalOpening offers a sequence-one reservation, never authorization to send text.
+func (c *Client) WithLocalOpening(ctx context.Context, model string, start time.Time, prompt int) context.Context {
+	endpoint := LocalEndpoint(model)
+	if endpoint == "" {
+		return ctx
+	}
 	wireStart := start.Add(c.peanutTime.offset(start))
 	return context.WithValue(ctx, openKey{}, &opening{start: start, offer: HeartbeatRequest{
-		Seq: 1, StartedAtMS: wireStart.UnixMilli(), SelectedEndpointID: PeanutEndpoint,
+		Seq: 1, StartedAtMS: wireStart.UnixMilli(), SelectedEndpointID: endpoint,
 		Usage: HeartbeatUsage{InputTokens: prompt}, Stream: true,
 	}})
 }
@@ -100,16 +104,16 @@ func (o *opening) bind(a *Authorization, payload []byte, nonce string, ack json.
 	var proof openProof
 	digest := sha256.Sum256(payload)
 	if a == nil || a.AuthorizationID == "" || a.IdempotentReplay || a.InvocationNonce != nonce || a.CreditReservationID == "" || !a.StageD.Eligible ||
-		a.CapMicro <= 0 || a.Model != PeanutModel || !validLocalAuthorization(a) ||
+		a.CapMicro <= 0 || LocalEndpoint(a.Model) == "" || a.EndpointID != o.offer.SelectedEndpointID || !validLocalAuthorization(a) ||
 		o.proof != nil || len(nonce) != 32 || json.Unmarshal(ack, &proof) != nil ||
-		!proof.Accepted || proof.Seq != 1 || proof.Endpoint != PeanutEndpoint ||
+		!proof.Accepted || proof.Seq != 1 || proof.Endpoint != o.offer.SelectedEndpointID ||
 		proof.StartedAtMS != o.offer.StartedAtMS || proof.Digest != hex.EncodeToString(digest[:]) || proof.Nonce != nonce ||
 		proof.AuthorizationID != a.AuthorizationID || proof.Usage != o.offer.Usage ||
 		proof.CapMicro != a.CapMicro || proof.RunningMicro <= 0 || proof.RunningMicro > a.CapMicro ||
 		o.expiresTooSoon(proof.ExpiresAtMS) {
 		return errOpening
 	}
-	price, ok := a.CandidatePrice(PeanutEndpoint)
+	price, ok := a.CandidatePrice(o.offer.SelectedEndpointID)
 	if !ok || price.Rounding != "half_up_per_million" || price.incompleteSnapshot || price.PriceHistoryVersion != 1 {
 		return errOpening
 	}
