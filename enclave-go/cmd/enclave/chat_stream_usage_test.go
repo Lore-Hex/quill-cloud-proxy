@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -152,4 +153,34 @@ func TestChatTerminalUsageCountsTheWholePrompt(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCutResponsesUsageCountsCachedTokensAsInput(t *testing.T) {
+	reported := trustedrouter.Usage{InputTokens: 14, OutputTokens: 5, ReasoningTokens: 3, CacheReadInputTokens: 6, CacheCreationInputTokens: 2}
+	for _, tc := range []struct {
+		name                       string
+		excludesCache, isEstimated bool
+		wantInput                  int
+	}{
+		{"count without the cached tokens", true, false, 22},
+		{"count with the cached tokens", false, false, 14},
+		{"estimate", true, true, 14},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			usage := reported
+			usage.InputExcludesCache, usage.UsageEstimated = tc.excludesCache, tc.isEstimated
+			fields := map[string]any{"cost_microdollars": 7}
+			annotateCutResponsesUsage(fields, usage)
+			want := map[string]any{
+				"cost_microdollars": 7,
+				"input_tokens":      tc.wantInput, "input_tokens_details": map[string]any{"cached_tokens": 6},
+				"output_tokens": 5, "output_tokens_details": map[string]any{"reasoning_tokens": 3},
+				"total_tokens": tc.wantInput + 5,
+			}
+			if !reflect.DeepEqual(fields, want) {
+				t.Fatalf("usage %v, want %v", fields, want)
+			}
+		})
+	}
+	annotateCutResponsesUsage(nil, reported) // a stream that shows no usage
 }
