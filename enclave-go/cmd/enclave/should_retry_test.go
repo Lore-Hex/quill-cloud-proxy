@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/auth"
@@ -115,5 +116,38 @@ func TestSettlementFailureAfterGenerationIsNotRetryable(t *testing.T) {
 	if got := resp.Header.Get("x-should-retry"); got != "false" {
 		t.Fatalf("x-should-retry = %q, want %q: a client will move this billed "+
 			"request to another domain and pay for a second generation", got, "false")
+	}
+}
+
+// Whichever function writes the error of a request that has been charged for
+// something, another try is not free.
+func TestErrorsOfAChargedRequestRefuseARetry(t *testing.T) {
+	free := map[string]string{"Retry-After": "30", shouldRetryHeader: "true"}
+	for name, write := range map[string]func(w io.Writer, status int){
+		"plain":     func(w io.Writer, status int) { writeErrorWithSourceHeaders(w, status, "no", "", free) },
+		"openai":    func(w io.Writer, status int) { writeOpenAIErrorWithHeaders(w, status, "no", "", "", "", free) },
+		"anthropic": func(w io.Writer, status int) { writeAnthropicErrorWithSourceHeaders(w, status, "no", "", free) },
+		"json":      func(w io.Writer, status int) { writeJSONResponseWithHeaders(w, status, []byte("{}"), free) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			wire := newScriptedConn("", nil)
+			conn := &responseStatsConn{Conn: wire}
+			for _, tt := range []struct {
+				charged bool
+				status  int
+				retry   []string
+			}{{true, 503, []string{"false"}}, {true, 200, []string{"true"}}, {false, 503, []string{"true"}}} {
+				wire.writes.Reset()
+				conn.BeginRequest("")
+				if tt.charged { // else the charge of the request before is forgotten
+					conn.SetCharged(func() bool { return true })
+				}
+				write(conn, tt.status)
+				response, _ := readRawHTTPResponse(t, wire.writes.Bytes())
+				if got := response.Header.Values(shouldRetryHeader); !slices.Equal(got, tt.retry) || response.Header.Get("Retry-After") != "30" {
+					t.Errorf("charged %t, status %d: %v, want x-should-retry: %v", tt.charged, tt.status, response.Header, tt.retry)
+				}
+			}
+		})
 	}
 }

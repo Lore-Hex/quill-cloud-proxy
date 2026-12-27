@@ -149,6 +149,8 @@ type slowLedger struct {
 	bill        time.Duration // and settling
 	billLost    bool          // the answer to a settlement does not arrive
 	refundsFail bool          // and leave the hold open
+	refuses     bool          // no authorization but for the choice of a model
+	heartbeat   bool          // a stream has to say what it uses, and cannot
 }
 
 func (l *slowLedger) close(hold any, call string) {
@@ -179,14 +181,19 @@ func slowGateway(*testing.T) (*trustedrouter.Client, *slowLedger) {
 			_ = json.NewDecoder(r.Body).Decode(&body)
 		}
 		data := map[string]any{"workspace_id": "ws", "api_key_hash": "key"}
-		switch r.URL.Path {
-		case "/v1/models", "/models":
+		switch strings.TrimPrefix(r.URL.Path, "/v1") { // a second attempt has it
+		case "/models":
 			catalog := `{"data":[{"id":"anthropic/claude-haiku-4.5","trustedrouter":{"supports_chat":true,"prepaid_available":true}}]}`
 			return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(catalog))}, nil
 		case "/internal/gateway/validate":
 			time.Sleep(ledger.check)
 			data["lenient"] = true
+		case "/internal/gateway/usage-heartbeat":
+			return nil, errors.New("the control plane is not there")
 		case "/internal/gateway/authorize":
+			if ledger.refuses && body["route_type"] != polyphemusSelectRoute {
+				return &http.Response{StatusCode: 503, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"error":{"message":"unavailable"}}`))}, nil
+			}
 			ledger.mu.Lock()
 			hold := fmt.Sprintf("auth%d", len(ledger.open)+len(ledger.calls))
 			ledger.open[hold] = true
@@ -199,6 +206,9 @@ func slowGateway(*testing.T) (*trustedrouter.Client, *slowLedger) {
 			data = map[string]any{"authorization_id": hold, "workspace_id": "ws", "api_key_hash": "key", "model": "anthropic/claude-haiku-4.5",
 				"endpoint_id": "anthropic/claude-haiku-4.5@anthropic/prepaid", "provider": "anthropic", "usage_type": "Credits", "limit_usage_type": "Credits",
 				"route_candidates": []any{}, "additional_cost_reservation_microdollars": body["additional_cost_reservation_microdollars"]}
+			if ledger.heartbeat {
+				data["stage_d"] = map[string]any{"eligible": true}
+			}
 			if body["route_type"] == polyphemusSelectRoute {
 				data["model"], data["provider"], data["endpoint_id"] = polyphemusModel, "telluvian", "selector"
 			}
@@ -551,36 +561,50 @@ func TestClientThatHangsUpRightAfterAnEvent(t *testing.T) {
 	}
 }
 
-// Polyphemus bills the selection of a model before that model answers. So an error
-// has to say that another try costs that again.
+// Polyphemus bills the selection of a model before that model answers. So every
+// error after it has to say that another try costs that again.
 func TestPaidSelectionIsNotRepeated(t *testing.T) {
-	t.Setenv("QUILL_USAGE_HEARTBEAT", "off")
+	const schema = `,"text":{"format":{"type":"json_schema","name":"x","schema":{"type":"object"}}}`
 	for _, tt := range []struct {
-		name, model string
-		stream      bool
-		words       int
-		leaves      time.Duration
-		status      int
-		retry       string
-		billing     string
+		name    string
+		model   string // Polyphemus, if not set
+		more    string // of the request
+		words   int
+		lacks   string // what the control plane does not do
+		broken  bool   // no model can be selected
+		watched bool
+		status  int
+		retry   string
+		billing string
 	}{
-		{"client cannot be watched", polyphemusModel, false, 45, 0, 504, "false", "settle, refund 504 client_unwatched"},
-		{"longer than an hour", polyphemusModel, false, 90, time.Hour * 2, 502, "false", "settle, refund 502 provider_error"},
-		{"provider refuses", polyphemusModel, false, -1, 0, 502, "false", "settle, refund 502 provider_error"},
-		{"streamed, provider refuses", polyphemusModel, true, -1, 0, 502, "false", "settle, refund 502 provider_error"},
-		{"no selection", "anthropic/claude-haiku-4.5", false, 45, 0, 504, "", "refund 504 client_unwatched"},
+		{name: "client cannot be watched", words: 45, status: 504, retry: "false", billing: "settle, refund 504 client_unwatched"},
+		{name: "longer than an hour", words: 90, watched: true, status: 502, retry: "false", billing: "settle, refund 502 provider_error"},
+		{name: "provider refuses", words: -1, status: 502, retry: "false", billing: "settle, refund 502 provider_error"},
+		{name: "streamed, provider refuses", more: `,"stream":true`, words: -1, status: 502, retry: "false", billing: "settle, refund 502 provider_error"},
+		{name: "answer is not authorized", lacks: "authorize", status: 503, retry: "false", billing: "settle"},
+		{name: "streamed, no heartbeat", more: `,"stream":true`, words: 3, lacks: "heartbeat", status: 503, retry: "false", billing: "settle, refund 503 heartbeat_unavailable"},
+		{name: "answer has another form", more: schema, words: 3, status: 502, retry: "false", billing: "settle, refund 502 provider_structured_output_error"},
+		{name: "long answer has another form", more: schema, words: 12, watched: true, status: 502, retry: "false", billing: "settle, refund 502 provider_structured_output_error"},
+		{name: "bill of the selection is lost", lacks: "settle", status: 502, retry: "false", billing: "settle"},
+		{name: "nothing is selected", words: -1, broken: true, status: 502, billing: "refund 502 model_selection_failed, refund 502 provider_error"},
+		{name: "no selection", model: "anthropic/claude-haiku-4.5", words: 45, status: 504, billing: "refund 504 client_unwatched"},
 	} {
 		t.Run(tt.name, onTestClock(func(t *testing.T) {
+			t.Setenv("QUILL_USAGE_HEARTBEAT", map[bool]string{true: "on", false: "off"}[tt.lacks == "heartbeat"])
 			old := enclaveModelSelector
 			t.Cleanup(func() { enclaveModelSelector = old })
 			enclaveModelSelector = selectionStub(func(context.Context, string, llm.SelectionControls, string) (*llm.ModelSelection, error) {
+				if tt.broken {
+					return nil, errors.New("the selector is not there")
+				}
 				return &llm.ModelSelection{Model: "anthropic/claude-haiku-4.5"}, nil
 			})
-			if tt.leaves != 0 {
-				watchedClient(t, tt.leaves, 0)
+			if tt.watched {
+				watchedClient(t, 2*time.Hour, 0)
 			}
 			gateway, ledger := slowGateway(t)
-			reply := slowRequest(t, &slowProvider{words: tt.words}, gateway, "/v1/responses", fmt.Sprintf(`{"model":%q,"stream":%t,"input":"hi","max_output_tokens":2048}`, tt.model, tt.stream), 0)
+			ledger.refuses, ledger.heartbeat, ledger.billLost = tt.lacks == "authorize", tt.lacks == "heartbeat", tt.lacks == "settle"
+			reply := slowRequest(t, &slowProvider{words: tt.words}, gateway, "/v1/responses", fmt.Sprintf(`{"model":%q,"input":"hi","max_output_tokens":2048%s}`, cmp.Or(tt.model, polyphemusModel), tt.more), 0)
 			if billing := ledger.told(t); reply.err != nil || reply.status != tt.status || reply.retry != tt.retry || billing != tt.billing {
 				t.Errorf("%d, x-should-retry: %q, billing: %s, %v, %s", reply.status, reply.retry, billing, reply.err, end(reply.body))
 			}
@@ -860,33 +884,48 @@ func TestClaudeSearchIsChargedThoughTheClientHasLeft(t *testing.T) {
 // failingOnce fails one write, as a connection does whose deadline is over.
 type failingOnce struct {
 	bytes.Buffer
-	left int // before that write
+	left  int // before that write
+	takes int // bytes of it
 }
 
 func (w *failingOnce) Write(p []byte) (int, error) {
 	if w.left--; w.left == -1 {
-		return 0, os.ErrDeadlineExceeded
+		n, _ := w.Buffer.Write(p[:w.takes])
+		return n, os.ErrDeadlineExceeded
 	}
 	return w.Buffer.Write(p)
 }
 
-// Whatever comes after a chunk whose end is missing would be read as part of it.
+// Whatever comes after a chunk that is not whole would be read as part of it.
 func TestChunkedWriterWritesNothingAfterABrokenChunk(t *testing.T) {
-	for payload, want := range map[string]error{"data: 1\n\n": os.ErrDeadlineExceeded, "data: 1\n\ndata: [DONE]\n\n": nil} {
-		conn := &failingOnce{left: 2} // the length, the chunk and its end
-		chunked := newChunkedWriter(conn)
-		if n, err := chunked.Write([]byte(payload)); n != len(payload) || !errors.Is(err, want) {
-			t.Errorf("%q: %d, %v, want %v", payload, n, err, want)
-		}
-		if n, err := chunked.Write([]byte("next")); n != 0 || !errors.Is(err, os.ErrDeadlineExceeded) {
-			t.Errorf("next: %d, %v", n, err)
-		}
-		if err := chunked.Complete(); !errors.Is(err, os.ErrDeadlineExceeded) {
-			t.Errorf("complete: %v", err)
-		}
-		if got := conn.String(); got != fmt.Sprintf("%x\r\n%s", len(payload), payload) {
-			t.Errorf("wrote %q", got)
-		}
+	const event, last = "data: 1\n\n", "data: 1\n\ndata: [DONE]\n\n"
+	for _, tt := range []struct {
+		name, payload string
+		conn          failingOnce
+		n             int
+		err           error
+		wire          string
+	}{
+		{"length", event, failingOnce{left: 0, takes: 1}, 0, os.ErrDeadlineExceeded, "9"},
+		{"payload", event, failingOnce{left: 1, takes: 4}, 4, os.ErrDeadlineExceeded, "9\r\ndata"},
+		{"end", event, failingOnce{left: 2, takes: 1}, len(event), os.ErrDeadlineExceeded, "9\r\n" + event + "\r"},
+		{"end of the last event", last, failingOnce{left: 2}, len(last), nil, "17\r\n" + last},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			chunked := newChunkedWriter(&tt.conn)
+			if n, err := chunked.Write([]byte(tt.payload)); n != tt.n || !errors.Is(err, tt.err) {
+				t.Errorf("%d, %v, want %d, %v", n, err, tt.n, tt.err)
+			}
+			if n, err := chunked.Write([]byte("next")); n != 0 || !errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Errorf("next: %d, %v", n, err)
+			}
+			if err := chunked.Complete(); !errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Errorf("complete: %v", err)
+			}
+			if got := tt.conn.String(); got != tt.wire {
+				t.Errorf("wrote %q, want %q", got, tt.wire)
+			}
+		})
 	}
 }
 

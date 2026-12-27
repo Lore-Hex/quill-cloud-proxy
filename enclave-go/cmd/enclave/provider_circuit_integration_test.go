@@ -15,7 +15,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/adapter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/auth"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/decide"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/llm"
@@ -801,7 +800,7 @@ func TestProviderCircuitWebSearchRefusesBeforeAuthorize(t *testing.T) {
 	}
 }
 
-// A failure at the final stage comes after the planner settled, so re-sending
+// A refusal at the final stage comes after the planner settled, so re-sending
 // the request is not free. Other failures keep their existing rendering.
 func TestWebSearchFailureRendersCircuitRefusal(t *testing.T) {
 	refused := &fusionRefundedProviderError{err: &orchestrationCallError{err: &providerCircuitOpenError{retryAfter: 20 * time.Second}}}
@@ -816,12 +815,6 @@ func TestWebSearchFailureRendersCircuitRefusal(t *testing.T) {
 	if response.StatusCode != http.StatusServiceUnavailable || response.Header.Get("Retry-After") != "20" || response.Header.Get("X-Should-Retry") != "false" {
 		t.Fatalf("final refusal after a settled planner: status=%d retry-after=%q x-should-retry=%q body=%s",
 			response.StatusCode, response.Header.Get("Retry-After"), response.Header.Get("X-Should-Retry"), body)
-	}
-
-	out.Reset()
-	writeResponsesWebSearchFailure(&out, responsesWebSearchOutcome{ModelCalls: []fusionCallResult{webSearchPlannerCall("q")}}, &adapter.AdapterError{Status: 502, Message: "failed"})
-	if !strings.HasPrefix(out.String(), "HTTP/1.1 502 ") || !strings.Contains(out.String(), "x-should-retry: false\r\n") {
-		t.Fatalf("failure after a settled call = %q", out.String())
 	}
 
 	out.Reset()

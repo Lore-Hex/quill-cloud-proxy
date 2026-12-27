@@ -587,7 +587,7 @@ func TestProviderCircuitRefusalAfterAChargedSelectionIsNotFreeToRetry(t *testing
 			[]llm.InvokeOptions{option}, true, authorization, newSelectedRouteTracker(), "polyphemus-circuit", true, true)
 		_, err := io.ReadAll(pr)
 		var out bytes.Buffer
-		writeUpstreamError(t.Context(), &out, "responses", err, authorization)
+		writeUpstreamError(&out, "responses", err, authorization)
 		response, body := readRawHTTPResponse(t, out.Bytes())
 		want := "true"
 		if charged {

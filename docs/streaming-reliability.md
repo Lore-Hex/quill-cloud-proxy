@@ -28,11 +28,14 @@ of Claude models are taken over whole, so there the first event or comment count
 
 A refund is sent once, as before. If it does not get through, the hold ends by
 itself. Three kinds of refund are repeated, as before: those of `/v1/chat/completions`
-and `/v1/responses` streams that are one model call, those of the model selection
-of Polyphemus, and those of later attempts at an item of a sealed batch.
+and `/v1/responses` streams that are one model call, those of Polyphemus when it
+falls back because it could not select a model, and those of later attempts at an
+item of a sealed batch.
 
-If a request to Polyphemus fails after the model was selected, the selection stays
-charged. An error that comes with its own status then says `x-should-retry: false`.
+A part of a request can be charged although the request fails later: the plan and
+the searches of a web search, or the selection of a model by Polyphemus. An error
+that comes with its own status then says `x-should-retry: false`, since another try
+would cost that again. So it does if the charge could not be confirmed.
 
 A client that is not streaming gets that time only while it is connected. From
 minute 10 on, the gateway looks at the connection four times a second and once
@@ -67,9 +70,7 @@ the model that runs inside the gateway 15 seconds.
 With the gateway's own web search on `/v1/chat/completions` and `/v1/responses`,
 planning, searching and writing are one answer and share the 60 minutes. Each
 model call is billed on its own, so a plan and its searches stay charged when a
-later call fails or the client leaves during it. If it is not streamed, the error
-then says `x-should-retry: false`, since another try would cost that again. No
-call begins once the client is known to be gone or the time is over. A streamed
+later call fails or the client leaves during it. No call begins once the client is known to be gone or the time is over. A streamed
 search sends its status 200 and first events before anything is authorized, so a
 refusal arrives as an error event. Comments keep the stream alive while the model
 plans, and tell the gateway when the client is gone. The gateway also writes one

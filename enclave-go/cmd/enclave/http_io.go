@@ -77,6 +77,8 @@ type responseStatsConn struct {
 	// ignoredParameters is the header-safe list a lenient request dropped. It
 	// is injected into the first response head, like the request ID.
 	ignoredParameters string
+	// charged tells whether the request has been charged for something by now.
+	charged func() bool
 }
 
 func (c *responseStatsConn) deliverBy(end time.Time) {
@@ -195,6 +197,7 @@ func (c *responseStatsConn) BeginRequest(requestID string) {
 	c.requestID = requestID
 	c.browserCORS = false
 	c.ignoredParameters = ""
+	c.charged = nil
 	c.keepAlive = false
 	c.reusable = false
 	c.lastWrite = time.Time{}
@@ -213,6 +216,14 @@ func (c *responseStatsConn) SetIgnoredParameters(dropped []string) {
 	// A cached insufficient-credit reply is replayed before parsing, so it
 	// could not name the dropped parameters. Such a request is not cached.
 	c.billingDenial = nil
+}
+
+// SetCharged tells the errors of this request how to know whether another try
+// would cost something again.
+func (c *responseStatsConn) SetCharged(charged func() bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.charged = charged
 }
 
 func (c *responseStatsConn) SetBrowserCORS(enabled bool) {
@@ -943,6 +954,30 @@ func writeProviderError(w io.Writer, status int, message string) {
 // opposite behaviour.
 const shouldRetryHeader = "x-should-retry"
 
+// errorHeaders returns the headers of an answer to w. Those of an error say
+// x-should-retry: false if the request has been charged for something by now, such
+// as the plan of a web search or the choice of a model: another try would cost that
+// again. It counts, too, if the settlement failed and will be repeated.
+func errorHeaders(w io.Writer, status int, headers map[string]string) map[string]string {
+	conn, ok := w.(*responseStatsConn)
+	if !ok || status < 400 {
+		return headers
+	}
+	conn.mu.Lock()
+	charged := conn.charged
+	conn.mu.Unlock()
+	if charged == nil || !charged() {
+		return headers
+	}
+	told := map[string]string{shouldRetryHeader: "false"}
+	for name, value := range headers {
+		if !strings.EqualFold(name, shouldRetryHeader) {
+			told[name] = value
+		}
+	}
+	return told
+}
+
 // writeSpentError reports a failure that happened AFTER a provider produced —
 // and we paid for — a result. Re-sending regenerates it.
 //
@@ -1001,7 +1036,7 @@ func writeErrorWithSourceHeaders(w io.Writer, status int, message, source string
 	})
 	fmt.Fprintf(w, "HTTP/1.1 %d %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: %s\r\n",
 		status, statusText(status), len(body), responseConnection(w))
-	for name, value := range extra {
+	for name, value := range errorHeaders(w, status, extra) {
 		if value != "" {
 			fmt.Fprintf(w, "%s: %s\r\n", name, value)
 		}
@@ -1045,17 +1080,13 @@ func publicErrorCode(status int, message string) string {
 }
 
 func writeAdapterOpenAIError(w io.Writer, err *adapter.AdapterError) {
-	writeAdapterOpenAIErrorWithHeaders(w, err, nil)
-}
-
-func writeAdapterOpenAIErrorWithHeaders(w io.Writer, err *adapter.AdapterError, extra map[string]string) {
 	errType := "invalid_request_error"
 	code := "bad_request"
 	if err.Status == 501 {
 		errType = "not_supported_in_alpha"
 		code = "not_supported_in_alpha"
 	}
-	writeOpenAIErrorWithHeaders(w, err.Status, err.Message, errType, code, err.Context, extra)
+	writeOpenAIError(w, err.Status, err.Message, errType, code, err.Context)
 }
 
 func writeOpenAIError(w io.Writer, status int, message, errType, code, param string) {
@@ -1092,7 +1123,7 @@ func writeOpenAIErrorFull(w io.Writer, status int, message, errType, code, param
 	})
 	fmt.Fprintf(w, "HTTP/1.1 %d %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: %s\r\n",
 		status, statusText(status), len(body), responseConnection(w))
-	for name, value := range extra {
+	for name, value := range errorHeaders(w, status, extra) {
 		if name != "" && value != "" && !strings.ContainsAny(name+value, "\r\n") {
 			fmt.Fprintf(w, "%s: %s\r\n", name, value)
 		}
@@ -1191,6 +1222,7 @@ func jsonHead(w io.Writer, status, length int) []byte {
 func writeJSONResponseWithHeaders(w io.Writer, status int, body []byte, headers map[string]string) {
 	fmt.Fprintf(w, "HTTP/1.1 %d %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\n",
 		status, statusText(status), len(body))
+	headers = errorHeaders(w, status, headers)
 	names := make([]string, 0, len(headers))
 	for name := range headers {
 		names = append(names, name)
@@ -1279,7 +1311,7 @@ type chunkedWriter struct {
 	requireCleanComplete bool
 	complete             bool
 	closed               bool
-	broken               error // the connection failed between two chunks
+	broken               error // the connection failed before the end of a chunk
 }
 
 func newChunkedWriter(w io.Writer) *chunkedWriter {
@@ -1298,14 +1330,15 @@ func (c *chunkedWriter) Write(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
-	if _, err := fmt.Fprintf(c.w, "%x\r\n", len(p)); err != nil {
-		return 0, err
+	if _, c.broken = fmt.Fprintf(c.w, "%x\r\n", len(p)); c.broken != nil {
+		return 0, c.broken
 	}
 	n, err := c.w.Write(p)
 	if err == nil && n != len(p) {
 		err = io.ErrShortWrite
 	}
 	if err != nil {
+		c.broken = err
 		return n, err
 	}
 	// The client has all of p. It may hang up as soon as p was the last event of
@@ -1494,10 +1527,7 @@ func providerErrorBody(err error, authorization *trustedrouter.Authorization) (i
 	return d.Status, body
 }
 
-// writeUpstreamError tells the caller why the provider call failed. If the request
-// has already paid for a model selection, x-should-retry: false says that another
-// try would cost that again.
-func writeUpstreamError(ctx context.Context, w io.Writer, route string, err error, authorization *trustedrouter.Authorization) {
+func writeUpstreamError(w io.Writer, route string, err error, authorization *trustedrouter.Authorization) {
 	status, detail := providerErrorBody(err, authorization)
 	body := map[string]any{"error": detail}
 	if route == "messages" {
@@ -1519,11 +1549,7 @@ func writeUpstreamError(ctx context.Context, w io.Writer, route string, err erro
 		writeJSONResponseWithHeaders(w, status, encoded, providerCircuitRetryHeaders(circuitErr))
 		return
 	}
-	var headers map[string]string
-	if polyphemusSelectionCharged(ctx) {
-		headers = map[string]string{shouldRetryHeader: "false"}
-	}
-	writeJSONResponseWithHeaders(w, status, encoded, headers)
+	writeJSONResponseWithHeaders(w, status, encoded, nil)
 }
 
 func publicProviderErrorMessage(
@@ -1605,7 +1631,7 @@ func writeAnthropicErrorWithSourceHeaders(
 	})
 	fmt.Fprintf(w, "HTTP/1.1 %d %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: %s\r\n",
 		status, statusText(status), len(body), responseConnection(w))
-	for name, value := range extra {
+	for name, value := range errorHeaders(w, status, extra) {
 		if value != "" {
 			fmt.Fprintf(w, "%s: %s\r\n", name, value)
 		}

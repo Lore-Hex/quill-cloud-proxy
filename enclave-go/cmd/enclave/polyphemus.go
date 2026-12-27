@@ -433,6 +433,8 @@ func preparePolyphemus(ctx context.Context, req *types.OpenAIChatRequest, gatewa
 		User: req.User, SessionID: req.SessionID, Trace: req.Trace, Metadata: req.Metadata,
 	}
 	applyUsageAttribution(&usage, req)
+	// As in settleAndBroadcast: settled now, or by the retry queue.
+	markRequestCharged(ctx)
 	finalCtx, cancel := finalizeContext(ctx)
 	var settlement *trustedrouter.SettleResult
 	if live, ok := gateway.(*trustedrouter.Client); ok && live != nil && live.Enabled() && auth != nil {

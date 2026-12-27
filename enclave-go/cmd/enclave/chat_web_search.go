@@ -44,7 +44,7 @@ func maybeServeChatWebSearch(
 		return true
 	}
 	if err := preflightResponsesWebSearchPrivacy(ctx, req, trGateway, bearer); err != nil {
-		writeResponsesWebSearchError(conn, err, nil)
+		writeResponsesWebSearchError(conn, err)
 		return true
 	}
 
