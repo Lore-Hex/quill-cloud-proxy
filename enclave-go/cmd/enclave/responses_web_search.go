@@ -116,6 +116,7 @@ type responsesWebSearchModelRunner interface {
 
 type webSearchEmitter interface {
 	SearchStarted(index int, callID, query string) error
+	// SearchCompleted writes the results. It comes after the settlement.
 	SearchCompleted(index int, call types.ResponseWebSearchCall) error
 	Observe(delta adapter.StreamDelta)
 	// Replay writes an answer that was not observed.
@@ -410,6 +411,14 @@ func executeResponsesWebSearch(
 		populateResponsesWebSearchUsage(&outcome)
 		return outcome, nil
 	}
+	if emitter != nil {
+		// The results can be all that the client wants, so they are billed first.
+		for index, call := range webCalls {
+			if err := emitter.SearchCompleted(index, call); err != nil {
+				return outcome, err
+			}
+		}
+	}
 	finalReq := webSearchFinalRequest(req, planner.Result, queries, searchResults)
 	pinWebSearchContinuation(finalReq, planner)
 	finalReq.Metadata = webSearchStageMetadata(finalReq.Metadata, "final")
@@ -546,11 +555,6 @@ func runPlannedWebSearch(
 		}
 		publicCall := publicWebSearchCall(query.PublicID, query.Query, searchResults[index])
 		webCalls = append(webCalls, publicCall)
-		if emitter != nil {
-			if err := emitter.SearchCompleted(index, publicCall); err != nil {
-				return nil, webSearchCharge{}, elapsedMS, nil, nil, err
-			}
-		}
 	}
 	return searchResults, charge, elapsedMS, requestIDs, webCalls, nil
 }

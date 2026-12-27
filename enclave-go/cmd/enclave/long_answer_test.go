@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -179,6 +180,9 @@ func slowGateway(*testing.T) (*trustedrouter.Client, *slowLedger) {
 		}
 		data := map[string]any{"workspace_id": "ws", "api_key_hash": "key"}
 		switch r.URL.Path {
+		case "/v1/models", "/models":
+			catalog := `{"data":[{"id":"anthropic/claude-haiku-4.5","trustedrouter":{"supports_chat":true,"prepaid_available":true}}]}`
+			return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(catalog))}, nil
 		case "/internal/gateway/validate":
 			time.Sleep(ledger.check)
 			data["lenient"] = true
@@ -195,6 +199,9 @@ func slowGateway(*testing.T) (*trustedrouter.Client, *slowLedger) {
 			data = map[string]any{"authorization_id": hold, "workspace_id": "ws", "api_key_hash": "key", "model": "anthropic/claude-haiku-4.5",
 				"endpoint_id": "anthropic/claude-haiku-4.5@anthropic/prepaid", "provider": "anthropic", "usage_type": "Credits", "limit_usage_type": "Credits",
 				"route_candidates": []any{}, "additional_cost_reservation_microdollars": body["additional_cost_reservation_microdollars"]}
+			if body["route_type"] == polyphemusSelectRoute {
+				data["model"], data["provider"], data["endpoint_id"] = polyphemusModel, "telluvian", "selector"
+			}
 		case "/internal/gateway/settle":
 			ledger.close(body["authorization_id"], "settle")
 			time.Sleep(ledger.bill)
@@ -500,7 +507,8 @@ func TestClientThatHangsUpRightAfterAnEvent(t *testing.T) {
 		{"last, no space in the event before", "/v1/messages", messages, slowProvider{words: 3, edits: []string{"event: message_delta", "event:message_delta"}}, "message_stop", 2, 4 * time.Minute, "settle"},
 		{"last, no frame", "/v1/messages", messages, slowProvider{words: 3, edits: []string{"event: message_start", "event: ping", `"type":"message_start"`, `"type":"ping"`, `"stop_reason":"end_turn"`, `"stop_reason":null`}}, "message_stop", 2, 4 * time.Minute, "settle"},
 		{"text before the bill", "/v1/chat/completions", chat + search, slowProvider{words: 3}, "word ", 3, 4 * time.Minute, "refund 499 client_closed"},
-		{"text before the bill", "/v1/responses", `"input":"hi"` + search, slowProvider{words: 3}, "word ", 3, 4 * time.Minute, "refund 499 client_closed"},
+		{"text before the bill", "/v1/responses", `"input":"hi"` + search, slowProvider{words: 3}, `"delta":"word word word "`, 1, 4 * time.Minute, "refund 499 client_closed"},
+		{"results of a search", "/v1/responses", `"input":"hi","include":["web_search_call.action.sources"]` + search, slowProvider{words: 3, plans: true}, "https://example.com/found", 1, 4 * time.Minute, "settle"},
 		{"function before the bill", "/v1/chat/completions", chat + `,"tools":[{"type":"web_search"},{"type":"function","function":{"name":"get_weather"}}]`, slowProvider{asks: true}, "Oslo", 1, time.Minute, "refund 499 client_closed"},
 		{"function before the bill", "/v1/responses", `"input":"hi","tools":[{"type":"web_search"},{"type":"function","name":"get_weather"}]`, slowProvider{asks: true}, "Oslo", 1, time.Minute, "refund 499 client_closed"},
 		{"function after a search, before the bill", "/v1/chat/completions", chat + `,"tools":[{"type":"web_search"},{"type":"function","function":{"name":"get_weather"}}]`, slowProvider{asks: true, after: []*slowProvider{{plans: true}}}, "Oslo", 1, time.Minute, "settle, refund 499 client_closed"},
@@ -511,7 +519,7 @@ func TestClientThatHangsUpRightAfterAnEvent(t *testing.T) {
 	} {
 		t.Run(tt.path+"/"+tt.name, onTestClock(func(t *testing.T) {
 			old := enclaveWebSearchClient
-			enclaveWebSearchClient = &fakeResponsesWebSearcher{results: []websearch.Result{{CostMicrodollars: 7000}}}
+			enclaveWebSearchClient = &fakeResponsesWebSearcher{results: []websearch.Result{{CostMicrodollars: 7000, Sources: []websearch.Source{{URL: "https://example.com/found"}}}}}
 			t.Cleanup(func() { enclaveWebSearchClient = old })
 			gateway, ledger := slowGateway(t)
 			server, client := net.Pipe()
@@ -538,6 +546,43 @@ func TestClientThatHangsUpRightAfterAnEvent(t *testing.T) {
 			<-done
 			if billing := ledger.told(t); billing != tt.billing || provider.calls != 1 || provider.ended != tt.ends {
 				t.Errorf("billing: %s after %d calls and %s, want %s after %s", billing, provider.calls, provider.ended, tt.billing, tt.ends)
+			}
+		}))
+	}
+}
+
+// Polyphemus bills the selection of a model before that model answers. So an error
+// has to say that another try costs that again.
+func TestPaidSelectionIsNotRepeated(t *testing.T) {
+	t.Setenv("QUILL_USAGE_HEARTBEAT", "off")
+	for _, tt := range []struct {
+		name, model string
+		stream      bool
+		words       int
+		leaves      time.Duration
+		status      int
+		retry       string
+		billing     string
+	}{
+		{"client cannot be watched", polyphemusModel, false, 45, 0, 504, "false", "settle, refund 504 client_unwatched"},
+		{"longer than an hour", polyphemusModel, false, 90, time.Hour * 2, 502, "false", "settle, refund 502 provider_error"},
+		{"provider refuses", polyphemusModel, false, -1, 0, 502, "false", "settle, refund 502 provider_error"},
+		{"streamed, provider refuses", polyphemusModel, true, -1, 0, 502, "false", "settle, refund 502 provider_error"},
+		{"no selection", "anthropic/claude-haiku-4.5", false, 45, 0, 504, "", "refund 504 client_unwatched"},
+	} {
+		t.Run(tt.name, onTestClock(func(t *testing.T) {
+			old := enclaveModelSelector
+			t.Cleanup(func() { enclaveModelSelector = old })
+			enclaveModelSelector = selectionStub(func(context.Context, string, llm.SelectionControls, string) (*llm.ModelSelection, error) {
+				return &llm.ModelSelection{Model: "anthropic/claude-haiku-4.5"}, nil
+			})
+			if tt.leaves != 0 {
+				watchedClient(t, tt.leaves, 0)
+			}
+			gateway, ledger := slowGateway(t)
+			reply := slowRequest(t, &slowProvider{words: tt.words}, gateway, "/v1/responses", fmt.Sprintf(`{"model":%q,"stream":%t,"input":"hi","max_output_tokens":2048}`, tt.model, tt.stream), 0)
+			if billing := ledger.told(t); reply.err != nil || reply.status != tt.status || reply.retry != tt.retry || billing != tt.billing {
+				t.Errorf("%d, x-should-retry: %q, billing: %s, %v, %s", reply.status, reply.retry, billing, reply.err, end(reply.body))
 			}
 		}))
 	}
@@ -1077,7 +1122,11 @@ func TestWebSearchAnswersThatTakeLongerThanTenMinutes(t *testing.T) {
 				if tt.unthought {
 					words = 0
 				}
-				if whole != (strings.Count(reply.body, "word ") >= words && !strings.Contains(reply.body, `"error":{`)) {
+				said := reply.body
+				if tt.stream && api.path == "/v1/responses" { // the last events repeat it
+					said = strings.Join(regexp.MustCompile(`event: response\.output_text\.delta\ndata: .*`).FindAllString(said, -1), "")
+				}
+				if whole != (strings.Count(said, "word ") >= words && !strings.Contains(reply.body, `"error":{`)) {
 					t.Errorf("reply: %s", end(reply.body))
 				}
 				if !whole && !tt.stream && reply.status < 400 || !whole && !tt.stream && strings.Contains(tt.billing, "refund") && !saysWhy(reply.body, tt.billing) {

@@ -23,13 +23,16 @@ status.
 The provider has 5 minutes to accept the request, or 20 seconds if another one can
 take over. If the answer is not streamed, and for both model calls of a web search
 even if it is, the provider also has to say something within that time that the
-gateway passes on. That is mostly the first word or readable thought. A comment in
-the provider's stream is not enough, but a ping of Anthropic's is.
+gateway takes over. That is mostly the first word or readable thought. The streams
+of Claude models are taken over whole, so there the first event or comment counts.
 
 A refund is sent once, as before. If it does not get through, the hold ends by
 itself. Three kinds of refund are repeated, as before: those of `/v1/chat/completions`
 and `/v1/responses` streams that are one model call, those of the model selection
 of Polyphemus, and those of later attempts at an item of a sealed batch.
+
+If a request to Polyphemus fails after the model was selected, the selection stays
+charged. An error that comes with its own status then says `x-should-retry: false`.
 
 A client that is not streaming gets that time only while it is connected. From
 minute 10 on, the gateway looks at the connection four times a second and once
@@ -72,7 +75,8 @@ refusal arrives as an error event. Comments keep the stream alive while the mode
 plans, and tell the gateway when the client is gone. The gateway also writes one
 before it bills a model call or begins the next step: always from minute 10 on,
 before that only after a silence. The text of an answer and its calls of the
-caller's functions are written before the model call that made them is billed.
+caller's functions are written before the model call that made them is billed. The
+results of a search are written after its bill.
 Citations of a chat, usage and the last event follow.
 
 Claude's own web search on `/v1/messages` is one call to the provider. The

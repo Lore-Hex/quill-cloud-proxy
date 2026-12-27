@@ -1494,7 +1494,10 @@ func providerErrorBody(err error, authorization *trustedrouter.Authorization) (i
 	return d.Status, body
 }
 
-func writeUpstreamError(w io.Writer, route string, err error, authorization *trustedrouter.Authorization) {
+// writeUpstreamError tells the caller why the provider call failed. If the request
+// has already paid for a model selection, x-should-retry: false says that another
+// try would cost that again.
+func writeUpstreamError(ctx context.Context, w io.Writer, route string, err error, authorization *trustedrouter.Authorization) {
 	status, detail := providerErrorBody(err, authorization)
 	body := map[string]any{"error": detail}
 	if route == "messages" {
@@ -1516,7 +1519,11 @@ func writeUpstreamError(w io.Writer, route string, err error, authorization *tru
 		writeJSONResponseWithHeaders(w, status, encoded, providerCircuitRetryHeaders(circuitErr))
 		return
 	}
-	writeJSONResponse(w, status, encoded)
+	var headers map[string]string
+	if polyphemusSelectionCharged(ctx) {
+		headers = map[string]string{shouldRetryHeader: "false"}
+	}
+	writeJSONResponseWithHeaders(w, status, encoded, headers)
 }
 
 func publicProviderErrorMessage(

@@ -2182,7 +2182,7 @@ func serveResponsesNonStreaming(
 	result, err := adapter.CollectAnthropicText(pr)
 	_ = pr.Close()
 	if gone := refundIfGone(ctx, trGateway, authorization, requestStarted, req.Metadata); gone != nil {
-		writeUpstreamError(conn, "responses", gone, authorization)
+		writeUpstreamError(ctx, conn, "responses", gone, authorization)
 		return
 	}
 	if err != nil {
@@ -2192,7 +2192,7 @@ func serveResponsesNonStreaming(
 		if trGateway != nil && trGateway.Enabled() {
 			refundHold(ctx, trGateway, authorization, status, failureReason(err), time.Since(requestStarted).Seconds(), req.Metadata)
 		}
-		writeUpstreamError(conn, "responses", err, authorization)
+		writeUpstreamError(ctx, conn, "responses", err, authorization)
 		return
 	}
 	if len(result.ToolCalls) == 0 {
@@ -2330,7 +2330,7 @@ func serveChatNonStreaming(
 	result, err := adapter.CollectAnthropicText(pr)
 	_ = pr.Close()
 	if gone := refundIfGone(ctx, trGateway, authorization, requestStarted, req.Metadata); gone != nil {
-		writeUpstreamError(conn, "chat.completions", gone, authorization)
+		writeUpstreamError(ctx, conn, "chat.completions", gone, authorization)
 		return
 	}
 	if err != nil {
@@ -2342,7 +2342,7 @@ func serveChatNonStreaming(
 		if trGateway != nil && trGateway.Enabled() {
 			refundHold(ctx, trGateway, authorization, status, failureReason(err), time.Since(requestStarted).Seconds(), req.Metadata)
 		}
-		writeUpstreamError(conn, "chat.completions", err, authorization)
+		writeUpstreamError(ctx, conn, "chat.completions", err, authorization)
 		return
 	}
 	usageAvailableAt := time.Now()
@@ -2494,7 +2494,7 @@ func serveStreaming(
 		_ = pr.Close()
 		status, _ := upstreamErrorResponse(err)
 		refundSelectedStream(status, failureReason(err))
-		writeUpstreamError(conn, routeType, err, authorization)
+		writeUpstreamError(ctx, conn, routeType, err, authorization)
 	}
 	if err := selectedRoute.Failure(); err != nil {
 		failBeforeHead(err)
@@ -3129,7 +3129,7 @@ func serveMessages(
 		result, err := collect(pr)
 		_ = pr.Close()
 		if gone := refundIfGone(ctx, trGateway, authorization, requestStarted, req.Metadata); gone != nil {
-			writeUpstreamError(conn, "messages", gone, authorization)
+			writeUpstreamError(ctx, conn, "messages", gone, authorization)
 			return
 		}
 		if err != nil {
@@ -3138,7 +3138,7 @@ func serveMessages(
 			if trEnabled {
 				refundHold(ctx, trGateway, authorization, status, failureReason(err), time.Since(requestStarted).Seconds(), req.Metadata)
 			}
-			writeUpstreamError(conn, "messages", err, authorization)
+			writeUpstreamError(ctx, conn, "messages", err, authorization)
 			return
 		}
 		usageAvailableAt := time.Now()
@@ -3220,7 +3220,7 @@ func serveMessages(
 		if trEnabled {
 			refundHold(ctx, trGateway, authorization, status, failureReason(providerErr), time.Since(requestStarted).Seconds(), req.Metadata)
 		}
-		writeUpstreamError(conn, "messages", providerErr, authorization)
+		writeUpstreamError(ctx, conn, "messages", providerErr, authorization)
 		return
 	}
 	if headErr != nil {
