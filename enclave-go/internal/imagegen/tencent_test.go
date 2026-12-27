@@ -76,6 +76,82 @@ func TestTencentSquareImage(t *testing.T) {
 	}
 }
 
+func TestTencentSeedream(t *testing.T) {
+	png := testPNG(t, 1024, 1024)
+	for _, contract := range []struct {
+		native, checkpoint string
+		tokens, price      int
+	}{
+		{"seedream-image-v5.0-flash", "doubao-seedream-5-0-flash-260915", 11250, 18000},
+		{"seedream-image-v5.5", "doubao-seedream-5-5-261028", 12500, 20000},
+	} {
+		request := func(n int) []byte {
+			return []byte(fmt.Sprintf(`{"model":"tencent/%s","prompt":%q}`, contract.native, strings.Repeat("\u4e00", n)))
+		}
+		if _, err := Parse(request(601)); err == nil {
+			t.Fatal("overlong prompt accepted")
+		}
+		resolved, err := Parse(request(600))
+		if err != nil || resolved.Spec.FixedOutputPrices["1k"] != contract.price {
+			t.Fatal("wrong quote", err)
+		}
+		for _, mode := range []string{"valid", "meter", "checkpoint", "format", "pixels", "missing", "multiple", "error", "redirect", "byok"} {
+			t.Run(contract.native+"/"+mode, func(t *testing.T) {
+				calls := 0
+				client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					calls++
+					var body map[string]string
+					if calls != 1 || r.Method != "POST" || r.URL.String() != "https://tokenhub-intl.tencentcloudmaas.com/v1/wand/si-image/generation" ||
+						r.Header.Get("Authorization") != "Bearer fixture" || json.NewDecoder(r.Body).Decode(&body) != nil || len(body) != 5 ||
+						body["model"] != contract.native || body["prompt"] != resolved.Request.Prompt || body["size"] != "1024x1024" ||
+						body["response_format"] != "b64_json" || body["output_format"] != "png" {
+						t.Fatal("unexpected Seedream request")
+					}
+					version, tokens, status := contract.checkpoint, contract.tokens, http.StatusOK
+					item := map[string]string{"output_format": "png", "size": "1024x1024", "b64_json": png}
+					output := []map[string]string{item}
+					switch mode {
+					case "meter":
+						tokens++
+					case "checkpoint":
+						version = "other"
+					case "format":
+						item["output_format"] = "jpeg"
+					case "pixels":
+						item["b64_json"] = testPNG(t, 32, 1024)
+					case "missing":
+						delete(item, "b64_json")
+						item["url"] = "https://invalid.example"
+					case "multiple":
+						output = append(output, item)
+					case "error":
+						item["error"] = "fixture-only"
+					case "redirect":
+						status = 302
+					}
+					data, err := json.Marshal(map[string]any{"model": version, "tokenhub_usage": map[string]int{"total_tokens": tokens}, "data": output})
+					if err != nil {
+						t.Fatal(err)
+					}
+					return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(string(data)))}, nil
+				})}
+				key := ""
+				if mode == "byok" {
+					key = "byok"
+				}
+				got, err := NewRegistry(ProviderKeys{Tencent: "fixture"}, client).Generate(t.Context(), resolved, key, "id")
+				if mode == "valid" {
+					if err != nil || got == nil || len(got.Images) != 1 || calls != 1 || got.Images[0].B64 != png {
+						t.Fatal("missing Seedream output", err)
+					}
+				} else if err == nil || strings.Contains(err.Error(), "fixture-only") || (mode == "byok" && calls != 0) {
+					t.Fatal("unsafe Seedream failure")
+				}
+			})
+		}
+	}
+}
+
 func TestTencentGAImage(t *testing.T) {
 	resolved, err := Parse([]byte(`{"model":"tencent/hy-image-v3.5","prompt":"square"}`))
 	if err != nil || resolved.Spec.FixedOutputPrices["1k"] != 24000 {
