@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -25,6 +26,7 @@ func testPeanutOverlap(t *testing.T) {
 	var child *peanutProcess
 	var unread *bytes.Reader
 	old := peanutEnabled
+	oldIdle, oldNextCold := peanutCPU.idle, peanutCPU.nextCold
 	peanutEnabled = true
 	peanutCPU.start = func(ctx context.Context, input []byte) (*peanutProcess, error) {
 		starts.Add(1)
@@ -46,6 +48,7 @@ func testPeanutOverlap(t *testing.T) {
 			peanutCPU.discardLocked()
 		}
 		peanutEnabled = old
+		peanutCPU.idle, peanutCPU.nextCold = oldIdle, oldNextCold
 		peanutCPU.policy = ""
 		peanutCPU.start = startPeanut
 		if starts.Load() != waits.Load() || len(peanutSlot) != 0 {
@@ -144,4 +147,71 @@ func testPeanutOverlap(t *testing.T) {
 	if unread.Len() != 13 {
 		t.Fatal("timed-out worker drained")
 	}
+
+	// No previous success for this policy. Do not create a process on
+	// demand, queue for the slot, or wait behind cleanup before billing.
+	idle := false
+	peanutCPU.idle = func() bool { return idle }
+	_, discard = prepare("first", false)
+	discard()
+	idle = true
+	peanutSlot <- struct{}{}
+	_, discard = prepare("first", false)
+	discard()
+	<-peanutSlot
+	peanutCPU.mu.Lock()
+	_, discard = m.PreparePeanut(t.Context(), req, "first")
+	peanutCPU.mu.Unlock()
+	discard()
+	req.Messages[0].Content = strings.Repeat("x", 1024)
+	_, discard = prepare("first", false)
+	discard()
+	req.Messages[0].Content = "short"
+	for _, p := range []*qtypes.ProviderRouting{
+		{Only: []string{"other"}}, {Ignore: []string{"hixtube"}},
+		{Billing: "BYOK"}, {Usage: "byok"}, {UsageType: "pool"}, {Country: "ca"},
+	} {
+		req.Provider = p
+		_, discard = prepare("first", false)
+		discard()
+	}
+	req.Provider = &qtypes.ProviderRouting{Only: []string{"hixtube"}, Usage: "credits"}
+	// Only the measured Linux GCP build registers this Trusted route.
+	if trustedrouter.PrivateEndpointDispatchAllowed(trustedrouter.WithTrustedOnly(t.Context()),
+		option.Provider, option.Model, option.UpstreamModel, option.EndpointID, option.UsageType, false) {
+		req.Provider.MinPrivacy = "trusted"
+	}
+	_, discard = prepare("first", true)
+	discard()
+	if child.ctx.Err() == nil || unread.Len() != 13 || len(peanutSlot) != 0 {
+		t.Fatal("denied first request returned data or leaked the worker")
+	}
+	time.Sleep(10*time.Second - time.Nanosecond)
+	_, discard = prepare("rotated", false)
+	discard()
+	time.Sleep(time.Nanosecond)
+	cold, discard = prepare("rotated", true)
+	before := starts.Load()
+	time.Sleep(100 * time.Millisecond)
+	if unread.Len() != 13 {
+		t.Fatal("first request read from pipe before authorization")
+	}
+	run(cold)
+	discard()
+	if starts.Load() != before || unread.Len() != 0 {
+		t.Fatal("first dispatch did not adopt its own worker")
+	}
+	// The first successful call still earns its usual repeat start.
+	_, discard = prepare("rotated", true)
+	discard()
+	_, discard = prepare("different", false)
+	discard()
+	time.Sleep(10 * time.Second)
+	_, discard = prepare("another", true)
+	time.Sleep(250 * time.Millisecond)
+	synctest.Wait()
+	if child.ctx.Err() == nil || unread.Len() != 13 || len(peanutSlot) != 0 {
+		t.Fatal("expired first request was not discarded unread")
+	}
+	discard()
 }
