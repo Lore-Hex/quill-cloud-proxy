@@ -287,6 +287,7 @@ func invokeProviderStream(
 		var attemptDuration time.Duration
 		var ttfbMs int64
 		var ttfbExpired bool
+		var failedAt time.Time // when the last request failed, not when the wait after it ended
 		// How the last request ended that was not held back, for the provider's
 		// circuit: err, unless the check refused a later one. sentWriter is nil as
 		// long as there was none.
@@ -396,6 +397,7 @@ func invokeProviderStream(
 					authorization.RecordAuctionProviderAttempt(attempt)
 				}
 			}
+			failedAt = time.Now()
 			phases.InvokeComplete(candidateWriter.invocation)
 			if candidateWriter.shadow != nil {
 				candidateWriter.shadow.ProviderEnd(err == nil)
@@ -539,7 +541,7 @@ func invokeProviderStream(
 			_ = pw.Close()
 			return
 		}
-		attemptErr := withInvokeAttemptError(err, option)
+		attemptErr := withInvokeAttemptErrorAt(err, option, failedAt)
 		lastErr = preferredProviderError(lastErr, attemptErr)
 		if gone, _ := answerGone(err); gone != nil {
 			lastErr = attemptErr // no earlier provider's error ended the request
@@ -613,6 +615,10 @@ func (e *invokeAttemptError) Unwrap() error {
 }
 
 func withInvokeAttemptError(err error, option llm.InvokeOptions) error {
+	return withInvokeAttemptErrorAt(err, option, time.Now())
+}
+
+func withInvokeAttemptErrorAt(err error, option llm.InvokeOptions, at time.Time) error {
 	if err == nil {
 		return nil
 	}
@@ -620,7 +626,7 @@ func withInvokeAttemptError(err error, option llm.InvokeOptions) error {
 	if errors.As(err, &existing) {
 		return err
 	}
-	return &invokeAttemptError{err: err, option: option, at: time.Now()}
+	return &invokeAttemptError{err: err, option: option, at: at}
 }
 
 func invokeAttemptOption(err error) (llm.InvokeOptions, bool) {

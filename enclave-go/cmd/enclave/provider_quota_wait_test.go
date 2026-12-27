@@ -264,6 +264,8 @@ func TestMinuteQuotaWaitEndsWhenTheProviderWentDown(t *testing.T) {
 		var asked []time.Time
 		if _, err := askOnTestClock(t, "privatemode", quotaProvider(1, &asked)); err == nil || len(asked) != 1 {
 			t.Fatalf("asked %d times, err %v", len(asked), err)
+		} else if _, got := retryAfter("messages", err, nil); got != "1" {
+			t.Fatalf("Retry-After %q, want 1: the refusal was in the minute before", got)
 		}
 	})(t)
 }
