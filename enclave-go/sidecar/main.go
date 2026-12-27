@@ -646,7 +646,7 @@ func main() {
 	s := &state{}
 	go reverifyLoop(ctx, s, *flagEnclaveHost, *flagCodeRepo, *flagReverifyEvery)
 	go custodyListAttestor.refreshLoop(ctx)
-	startPrivatemodeRelease(ctx, privatemodeRelease, privatemodeAutoReleaseEnabled())
+	startPrivatemodeRelease(ctx, privatemodeRelease, privatemodeAutoReleaseEnabled)
 
 	// If using a path-based socket, remove any stale entry from a
 	// crashed previous run. Abstract sockets (@-prefix) don't need
@@ -825,17 +825,13 @@ func isUnsupportedPeercred(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "only supported on Linux")
 }
 
-// privatemodeAutoReleaseEnabled reports whether automatic Privatemode release
-// polling and GitHub trust-root refreshes are enabled. The measured
-// QUILL_PRIVATEMODE_AUTO_RELEASE variable can only disable them ("off").
-func privatemodeAutoReleaseEnabled() bool {
-	return os.Getenv("QUILL_PRIVATEMODE_AUTO_RELEASE") != "off"
-}
+// No environment override. New manifest bytes require a reviewed measured image.
+const privatemodeAutoReleaseEnabled = false
 
 func startPrivatemodeRelease(ctx context.Context, watcher *privatemodeReleaseWatcher, enabled bool) {
 	if !enabled {
 		watcher.markDisabled()
-		log.Printf("privatemode release: disabled by QUILL_PRIVATEMODE_AUTO_RELEASE=off")
+		log.Printf("privatemode release: compiled manifest only")
 		return
 	}
 	go watcher.root.refreshLoop(ctx)

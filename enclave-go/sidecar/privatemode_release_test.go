@@ -1315,19 +1315,8 @@ func TestPrivatemodeReleaseWatcherGitHubQuotaProtection(t *testing.T) {
 	})
 }
 
-func TestPrivatemodeAutoReleaseOffDisablesSidecarPollingAndTUFRoot(t *testing.T) {
-	// Variable can ONLY disable when exact "off".
-	for _, val := range []string{"", "on", "true", "1", "OFF", "https://evil.example"} {
-		t.Setenv("QUILL_PRIVATEMODE_AUTO_RELEASE", val)
-		if !privatemodeAutoReleaseEnabled() {
-			t.Fatalf("QUILL_PRIVATEMODE_AUTO_RELEASE=%q unexpectedly disabled auto release", val)
-		}
-	}
-	t.Setenv("QUILL_PRIVATEMODE_AUTO_RELEASE", "off")
-	if privatemodeAutoReleaseEnabled() {
-		t.Fatal("QUILL_PRIVATEMODE_AUTO_RELEASE=off did not disable auto release")
-	}
-
+func TestPrivatemodeCompiledOnlyDisablesSidecarPollingAndTUFRoot(t *testing.T) {
+	t.Setenv("QUILL_PRIVATEMODE_AUTO_RELEASE", "on")
 	httpCalls := 0
 	tufCalls := 0
 	client := &http.Client{
@@ -1347,7 +1336,7 @@ func TestPrivatemodeAutoReleaseOffDisablesSidecarPollingAndTUFRoot(t *testing.T)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	startPrivatemodeRelease(ctx, w, privatemodeAutoReleaseEnabled())
+	startPrivatemodeRelease(ctx, w, privatemodeAutoReleaseEnabled)
 
 	if httpCalls != 0 || tufCalls != 0 {
 		t.Fatalf("disabled sidecar made network/TUF calls: http=%d tuf=%d", httpCalls, tufCalls)
@@ -1873,7 +1862,7 @@ func TestPrivatemodeReleaseIsWiredAndReadsNoEnvironment(t *testing.T) {
 	}
 	for _, line := range []string{
 		"\tprivatemodeRelease := newPrivatemodeReleaseWatcher()\n",
-		"\tstartPrivatemodeRelease(ctx, privatemodeRelease, privatemodeAutoReleaseEnabled())\n",
+		"\tstartPrivatemodeRelease(ctx, privatemodeRelease, privatemodeAutoReleaseEnabled)\n",
 		"\tmux.HandleFunc(\"/privatemode-release\", privatemodeRelease.handle)\n",
 	} {
 		if strings.Count(string(mainSource), line) != 1 {

@@ -425,17 +425,6 @@ func TestPrivatemodeProxiesOutliveSignalDuringGraceAndStopWhenGraceEnds(t *testi
 	})
 }
 
-func TestPrivatemodeAutoReleaseOffSwitch(t *testing.T) {
-	t.Setenv("QUILL_PRIVATEMODE_AUTO_RELEASE", "")
-	if !privatemodeAutoReleaseEnabled() {
-		t.Fatal("auto release should be enabled by default")
-	}
-	t.Setenv("QUILL_PRIVATEMODE_AUTO_RELEASE", "off")
-	if privatemodeAutoReleaseEnabled() {
-		t.Fatal("QUILL_PRIVATEMODE_AUTO_RELEASE=off did not disable auto release")
-	}
-}
-
 func TestPrivatemodeSupervisorGoroutinePassesSignalContextAsArgument(t *testing.T) {
 	fset := token.NewFileSet()
 	file, err := parser.ParseFile(fset, "main.go", nil, parser.SkipObjectResolution)
@@ -503,6 +492,9 @@ func TestPrivatemodeSupervisorGoroutinePassesSignalContextAsArgument(t *testing.
 
 		pollFieldMatches := false
 		ast.Inspect(fnLit.Body, func(inner ast.Node) bool {
+			if id, ok := inner.(*ast.Ident); ok && id.Name == "SidecarClient" {
+				t.Fatal("gateway startup must not supply a runtime PrivateMode release client")
+			}
 			if id, ok := inner.(*ast.Ident); ok && id.Name == "ctx" && pollParam != "ctx" {
 				t.Errorf("SuperviseWithReleases goroutine references outer reassigned ctx (want param %q)", pollParam)
 			}

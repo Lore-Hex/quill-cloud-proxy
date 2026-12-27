@@ -290,16 +290,9 @@ func main() {
 	deviceBlob, _ := json.Marshal(boot.Devices)
 	var privatemodeLife *privatemodeLifecycle
 	if strings.TrimSpace(boot.ProviderAPIKeys["privatemode"]) != "" {
-		var sidecarClient *http.Client
-		if privatemodeAutoReleaseEnabled() {
-			if client, sidecarErr := llm.PinnedSidecarHTTPClient(); sidecarErr != nil {
-				fmt.Fprintln(os.Stderr, "privatemode.auto_release_unavailable reason=no_sidecar")
-			} else {
-				sidecarClient = client
-			}
-		} else {
-			fmt.Fprintln(os.Stderr, "privatemode.auto_release_disabled reason=env_off")
-		}
+		// The measured image is the trust boundary. A vendor signature alone
+		// cannot authorize a new deployment or recovery owner.
+		fmt.Fprintln(os.Stderr, "privatemode.auto_release_disabled reason=compiled_only")
 		privatemodeLife = newPrivatemodeLifecycle(ctx)
 		defer privatemodeLife.stop()
 		probeRunner := newPrivatemodeProbeRunner(ctx, boot.ProviderAPIKeys["privatemode"])
@@ -307,7 +300,6 @@ func main() {
 			defer close(privatemodeLife.done)
 			privatemode.SuperviseWithReleases(privatemodeLife.proxyCtx, privatemode.SuperviseOptions{
 				PollContext:   pollCtx,
-				SidecarClient: sidecarClient,
 				PublishClient: llm.ConfigurePrivatemode,
 				PublishRelease: func(status privatemode.ReleaseStatus, switched bool) {
 					probeRunner.publishRelease(status, switched, os.Getenv("QUILL_PRIVATEMODE_BOOT_PROBE") != "off")

@@ -5,6 +5,7 @@ on:
     paths:
       - '.github/workflows/reproduce-privatemode-v170.yml'
       - 'docs/evidence/privatemode-v170-candidate-manifest.json'
+      - 'docs/runbooks/privatemode-v170-review-2026-12-27.md'
   workflow_dispatch:
 
 # Public-source evidence only. This workflow cannot publish pins or deploy.

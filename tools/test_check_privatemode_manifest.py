@@ -47,7 +47,7 @@ class ManifestDriftTests(unittest.TestCase):
         disc.assert_not_called()
         ver.assert_not_called()
 
-    def test_verified_newer_release_passes(self):
+    def test_verified_newer_release_requires_review(self):
         newer = edit_manifest(
             PINNED_BYTES,
             lambda d: [
@@ -63,8 +63,9 @@ class ManifestDriftTests(unittest.TestCase):
             patch.object(checker, "verify_asset_with_gh", return_value=True) as gh_mock,
         ):
             code, res = checker.check_manifest(PINNED_BYTES, newer, "v1.69.0")
-        self.assertEqual(code, 0)
-        self.assertEqual(res["status"], "verified_release")
+        self.assertEqual(code, 1)
+        self.assertEqual(res["status"], "review_required")
+        self.assertEqual(res["reason"], "signed_manifest_differs_from_compiled_pin")
         self.assertEqual(res["tag"], "v1.70.0")
         gh_mock.assert_called_once_with(newer, "v1.70.0")
 

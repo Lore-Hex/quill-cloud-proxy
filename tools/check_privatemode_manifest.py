@@ -1,13 +1,8 @@
 #!/usr/bin/env python3
-"""Check the live Privatemode manifest against the compiled pin or a verified
-immutable GitHub release that satisfies our compiled limits.
+"""Require an exact match to the compiled Privatemode manifest and limits.
 
-Fails (exit 1) only when:
-- the check cannot run (fetch/tooling error), OR
-- the live manifest is neither the compiled manifest nor a verified immutable
-  release of edgelesssys/privatemode-public (verified via `gh release
-  verify-asset`) with tag >= the compiled version, OR
-- the live manifest breaks any compiled limit.
+Verify signed releases for diagnostic evidence only. A signed change still
+requires independent reproduction and review before it can become a pin.
 """
 from __future__ import annotations
 
@@ -702,9 +697,10 @@ def check_manifest(pinned: bytes, live: bytes, min_version: str) -> tuple[int, d
     )
     for tag in eligible_tags:
         if verify_asset_with_gh(live, tag):
-            result["status"] = "verified_release"
+            result["status"] = "review_required"
+            result["reason"] = "signed_manifest_differs_from_compiled_pin"
             result["tag"] = tag
-            return 0, result
+            return 1, result
 
     result["status"] = "unverified_release"
     result["reason"] = "no_verified_release" if not tags or eligible_tags else "tag_below_compiled_version"
@@ -724,8 +720,8 @@ def main() -> int:
     if code != 0:
         reason = result.get("reason", "unknown")
         print(
-            f"::error::Privatemode live manifest is neither the compiled pin nor a "
-            f"verified release within compiled limits (reason={reason})."
+            f"::error::Privatemode compiled manifest check failed (reason={reason}). "
+            "Review and reproduce manifest changes before rotating the pin."
         )
     return code
 
