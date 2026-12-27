@@ -296,6 +296,7 @@ func TestCutStreamReportsTheUsageOfItsSettlement(t *testing.T) {
 		reported            string // by the provider, after the first piece
 		settlement          string
 		selector            *polyphemusReceipt
+		submitted           *counts // for settlement, if they are not what the client is told
 		want                counts
 		wantCost            any
 	}{
@@ -309,7 +310,11 @@ func TestCutStreamReportsTheUsageOfItsSettlement(t *testing.T) {
 			reported: `{"input_tokens":20,"cache_read_input_tokens":6,"output_tokens":70,"reasoning_tokens":60}`, want: counts{input: 20, cached: 6, output: 70, reasoning: 60}},
 		{name: "last heartbeat was billed", route: "responses", reason: "heartbeat_lost",
 			settlement: `{"data":{"settled":true,"already_settled":true,"disposition":"reaped_snapshot","cost_microdollars":31,"input_tokens":10,"cache_read_input_tokens":4,"output_tokens":21,"reasoning_tokens":7}}`,
-			want:       counts{input: 10, cached: 4, output: 21, reasoning: 7, estimated: true}, wantCost: 31},
+			submitted:  &counts{input: 1, output: 512, reasoning: 64, estimated: true}, want: counts{input: 10, cached: 4, output: 21, reasoning: 7, estimated: true}, wantCost: 31},
+		{name: "last heartbeat was billed, exact counts came later", route: "responses", reason: "heartbeat_lost",
+			reported:   `{"input_tokens":20,"output_tokens":310}`,
+			settlement: `{"data":{"settled":true,"already_settled":true,"disposition":"reaped_snapshot","cost_microdollars":257,"input_tokens":1,"output_tokens":256}}`,
+			submitted:  &counts{input: 20, output: 310}, want: counts{input: 1, output: 256, estimated: true}, wantCost: 257},
 		{name: "last heartbeat was billed, counts unknown", route: "responses", reason: "cap_reached", settlement: `{"data":{"settled":true,"already_settled":true,"disposition":"reaped_snapshot"}}`, want: metered},
 		{name: "selected model", route: "responses", reason: "cap_reached", settlement: settled, selector: &polyphemusReceipt{CostMicrodollars: 3, SelectorCalls: 1}, want: metered, wantCost: 102},
 	}
@@ -317,7 +322,23 @@ func TestCutStreamReportsTheUsageOfItsSettlement(t *testing.T) {
 		for _, async := range []string{"on", "off"} {
 			t.Run(tc.name+"/async "+async, onTestClock(func(t *testing.T) {
 				t.Setenv("TR_ASYNC_SETTLE_NEGOTIATE", async)
-				usage := cutStreamUsage(t, tc.route, tc.reason, tc.reported, tc.settlement, tc.selector)
+				usage, sent := cutStreamUsage(t, tc.route, tc.reason, tc.reported, tc.settlement, tc.selector)
+				submitted := tc.want
+				if tc.submitted != nil {
+					submitted = *tc.submitted
+				}
+				for name, value := range map[string]any{
+					"actual_input_tokens": submitted.input, "actual_output_tokens": submitted.output,
+					"reasoning_tokens": submitted.reasoning, "cache_read_input_tokens": submitted.cached, "usage_estimated": submitted.estimated,
+				} {
+					got := sent[name]
+					if got == nil && fmt.Sprint(value) == "0" {
+						got = 0 // the body leaves out a detail that is zero
+					}
+					if fmt.Sprint(got) != fmt.Sprint(value) {
+						t.Errorf("submitted %s = %v, want %v", name, got, value)
+					}
+				}
 				input, output := "input_tokens", "output_tokens"
 				if tc.route == "chat.completions" {
 					input, output = "prompt_tokens", "completion_tokens"
@@ -341,9 +362,9 @@ func TestCutStreamReportsTheUsageOfItsSettlement(t *testing.T) {
 }
 
 // cutStreamUsage serves a stream that the gateway cuts off for the reason given,
-// and returns the usage in its last event. Without a settlement the control plane
-// refuses it.
-func cutStreamUsage(t *testing.T, route, reason, reported, settlement string, selector *polyphemusReceipt) map[string]any {
+// and returns the usage in its last event and what was submitted for settlement.
+// Without a settlement the control plane refuses it.
+func cutStreamUsage(t *testing.T, route, reason, reported, settlement string, selector *polyphemusReceipt) (usage, submitted map[string]any) {
 	t.Helper()
 	public := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{1}, 32)).Public().(ed25519.PublicKey)
 	t.Setenv("TR_ASYNC_SETTLE_TICKET_PUBLIC_KEYS", `{"test":"router-fixture~`+base64.RawURLEncoding.EncodeToString(public)+`"}`)
@@ -373,6 +394,9 @@ func cutStreamUsage(t *testing.T, route, reason, reported, settlement string, se
 			_, _ = fmt.Fprintf(w, `{"accepted":true,"seq":%d,"expires_at_ms":1999999999999,"cap_micro":%d,"running_micro":0}`, heartbeats, authorized["cap_micro"])
 		case r.URL.Path == "/internal/gateway/settle":
 			settlements++
+			if err := json.NewDecoder(r.Body).Decode(&submitted); err != nil {
+				t.Error(err)
+			}
 			if settlement == "" {
 				w.WriteHeader(http.StatusConflict)
 				return
@@ -421,7 +445,7 @@ func cutStreamUsage(t *testing.T, route, reason, reported, settlement string, se
 	if settlements != 1 || !strings.Contains(wire, `"tr_finish_reason":"`+reason+`"`) {
 		t.Fatalf("%d settlements: %s", settlements, wire)
 	}
-	var usage map[string]any
+	var settled []any // the cost in each settlement event of a Responses stream
 	for _, line := range strings.Split(wire, "\n") {
 		var event struct {
 			Type     string         `json:"type"`
@@ -438,13 +462,14 @@ func cutStreamUsage(t *testing.T, route, reason, reported, settlement string, se
 			usage = event.Response.Usage
 		case event.Type == "" && event.Usage != nil:
 			usage = event.Usage
-		case event.Type == "trusted_router.settlement" && selector != nil:
-			if cost := event.Usage["cost_microdollars"]; cost != float64(99+selector.CostMicrodollars) {
-				t.Errorf("the settlement event says %v", cost)
-			}
+		case event.Type == "trusted_router.settlement":
+			settled = append(settled, event.Usage["cost_microdollars"])
 		}
 	}
-	return usage
+	if async := gateway.AsyncSettlementNegotiated(auth) && route == "responses"; async && (len(settled) != 1 || settled[0] != usage["cost_microdollars"]) || !async && len(settled) != 0 {
+		t.Errorf("settlement events with the costs %v, and the last event says %v", settled, usage["cost_microdollars"])
+	}
+	return usage, submitted
 }
 
 func TestAsyncPendingResponseMetadata(t *testing.T) {

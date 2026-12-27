@@ -32,6 +32,7 @@ func annotateCutResponsesUsage(fields map[string]any, settlement *trustedrouter.
 	prompt, cached, output, reasoning := fullPromptTokens(usage), usage.CacheReadInputTokens, usage.OutputTokens, usage.ReasoningTokens
 	if settlement != nil && settlement.Disposition == trustedrouter.DispositionReapedSnapshot && settlement.InputTokens+settlement.OutputTokens > 0 {
 		prompt, cached, output, reasoning = settlement.InputTokens, settlement.CacheReadInputTokens, settlement.OutputTokens, settlement.ReasoningTokens
+		fields["usage_estimated"] = true // a heartbeat counts the bytes of the output
 	}
 	fields["input_tokens"] = prompt
 	fields["input_tokens_details"] = map[string]any{"cached_tokens": cached}
