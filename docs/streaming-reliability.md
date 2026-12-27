@@ -20,8 +20,8 @@ credit lasts 2 hours. An answer that runs into either limit fails and is
 refunded: a streamed one ends with an error event, any other one gets an error
 status.
 
-A refund that does not get through waits in the retry queue, as far as that has
-room, in these cases: the request has run for 10 minutes or more, its client has
+A refund that does not get through waits in the retry queue, if that has room (it
+never takes the place of another entry), in these cases: the request has run for 10 minutes or more, its client has
 left, or it is a stream of one model call that failed on its way. Other refunds
 are sent once. That includes a web search that fails within 10 minutes, streamed
 or not, and at any time a new hold that the gateway cannot use and gives back at
@@ -45,10 +45,12 @@ also looks at the connection right before it bills the answer, and writes one mo
 comment. If it can look, a client that has closed only its sending side counts as
 gone, too. Claude's own web search is the exception (see below).
 
-These keep what the provider's client allows, mostly 10 minutes for each call:
-batch items, embeddings, rerank and other calls that do not write an answer.
-Fusion and advisor models keep limits of their own. Maple ends an answer after 90
-seconds of silence.
+Not all of this holds everywhere. Batch items, embeddings, rerank and models that do
+one task and answer in one piece, such as ScaleDown's and the decision models, keep
+the limits that they had, mostly 10 minutes for each call or less. So do Fusion,
+advisor and subagent requests, and the gateway does not look for their clients: who
+leaves pays for the calls that finish. Maple ends an answer after 90 seconds of
+silence.
 
 ### Web search
 

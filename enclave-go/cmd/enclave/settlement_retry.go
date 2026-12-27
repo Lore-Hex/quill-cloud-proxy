@@ -337,6 +337,12 @@ func (q *settlementRetryQueue) Enqueue(job settlementRetryJob) bool {
 	default:
 	}
 
+	// A refund that is lost costs its caller nothing in the end: the hold runs
+	// out. A lost settlement is an answer that nobody pays for. So a refund never
+	// takes the place of another job.
+	if job.kind == "refund" {
+		return q.dropNewest(job)
+	}
 	select {
 	case dropped := <-q.jobs:
 		fmt.Fprintf(os.Stderr,
@@ -365,18 +371,23 @@ func (q *settlementRetryQueue) Enqueue(job settlementRetryJob) bool {
 		)
 		return true
 	default:
-		fmt.Fprintf(os.Stderr,
-			"enclave.settlement_retry_drop request_log_id=%q request_id=%q auth_id=%q reason=%q queued=%d capacity=%d\n",
-			job.requestLogID,
-			job.usage.RequestID,
-			authorizationID(job.authorization),
-			"queue_full",
-			len(q.jobs),
-			cap(q.jobs),
-		)
-		q.park(job, "queue_full")
-		return false
+		return q.dropNewest(job)
 	}
+}
+
+// dropNewest gives up a job that the full queue has no room for.
+func (q *settlementRetryQueue) dropNewest(job settlementRetryJob) bool {
+	fmt.Fprintf(os.Stderr,
+		"enclave.settlement_retry_drop request_log_id=%q request_id=%q auth_id=%q reason=%q queued=%d capacity=%d\n",
+		job.requestLogID,
+		job.usage.RequestID,
+		authorizationID(job.authorization),
+		"queue_full",
+		len(q.jobs),
+		cap(q.jobs),
+	)
+	q.park(job, "queue_full")
+	return false
 }
 
 // releaseSignal returns the channel ReleaseDeferred closes, and whether it

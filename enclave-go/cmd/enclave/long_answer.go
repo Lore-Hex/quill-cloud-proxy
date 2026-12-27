@@ -81,11 +81,13 @@ func limitAnswer(ctx context.Context, conn io.Writer, streamed bool) (context.Co
 	watch := &answerWatch{streamed: streamed}
 	watch.gone, watch.leave = context.WithCancelCause(context.WithoutCancel(ctx))
 	end := func() { watch.leave(nil) }
-	long := !isBatchExecutionContext(ctx)
-	if long {
-		watch.conn, watch.from = conn, began.Add(unwatchedAnswer)
+	ctx = context.WithValue(ctx, answerWatchKey{}, watch)
+	if isBatchExecutionContext(ctx) {
+		return ctx, end
 	}
-	if long && !streamed {
+	long := true
+	watch.conn, watch.from = conn, began.Add(unwatchedAnswer)
+	if !streamed {
 		_, unwatched := clientConnected(conn)
 		long = unwatched == nil
 		looked := make(chan struct{})
@@ -100,7 +102,6 @@ func limitAnswer(ctx context.Context, conn io.Writer, streamed bool) (context.Co
 			}
 		}
 	}
-	ctx = context.WithValue(ctx, answerWatchKey{}, watch)
 	return streamhttp.WithAnswerLimit(ctx, began, long), end
 }
 

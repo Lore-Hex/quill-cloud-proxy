@@ -189,9 +189,10 @@ func messagesOracleEvents(stream string) map[string]int {
 // route and on a private-proxy one that hides what serves it: the same
 // settle (or refund) calls with the same bodies, from the same reading of
 // the stream. The oracle files were recorded by running this test with
-// GENERATE_MESSAGES_SETTLE_MAIN_ORACLE=1 on main (crlf, which ends without an
-// event that the relay reads, lost its first_token_seconds when the settlement
-// moved before the last event). There an event line
+// GENERATE_MESSAGES_SETTLE_MAIN_ORACLE=1 on main. Three were recorded again when
+// the settlement moved before the last event that a client reads: crlf, all of
+// which is that event, lost its first_token_seconds, and spaceless_stop and
+// unnamed_stop the usage that came after it. On main an event line
 // without the space after "event:", or none at all, is not a frame for
 // settlement, the terminal hold or the end of the stream; publication's own
 // reading of event names must not change that.

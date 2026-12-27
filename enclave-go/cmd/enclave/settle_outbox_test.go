@@ -258,6 +258,30 @@ func TestEvictedJobIsParked(t *testing.T) {
 	}
 }
 
+// A refund never takes the place of a settlement: the hold that it would give
+// back runs out by itself.
+func TestRefundDoesNotEvict(t *testing.T) {
+	gateway, _ := frozenRetryGateway(t, nil)
+	store := newOutboxTestStore()
+	q := &settlementRetryQueue{jobs: make(chan settlementRetryJob, 1), maxAttempts: 3}
+	q.SetOutbox(outboxTestWriter(t, store, nil))
+
+	settle, refund := outboxSettleJob(gateway), outboxSettleJob(gateway)
+	refund.kind, refund.refundStatus, refund.refundType = "refund", 502, "provider_error"
+	if !q.Enqueue(settle) || q.Enqueue(refund) {
+		t.Fatal("the settlement was refused, or the refund was not")
+	}
+	if objects := store.parked(t, 1); objects[0].Reason != "queue_full" || !bytes.Contains(objects[0].Body, []byte("provider_error")) {
+		t.Fatalf("parked object = %+v body = %s", objects[0], objects[0].Body)
+	}
+	if queued := <-q.jobs; queued.kind == "refund" {
+		t.Fatal("the refund evicted the settlement")
+	}
+	if !q.Enqueue(refund) {
+		t.Fatal("a refund was refused though there was room")
+	}
+}
+
 func TestDisabledQueueParks(t *testing.T) {
 	gateway, _ := frozenRetryGateway(t, nil)
 	store := newOutboxTestStore()

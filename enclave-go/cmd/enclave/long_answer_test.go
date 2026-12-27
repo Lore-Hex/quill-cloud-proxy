@@ -529,6 +529,7 @@ func TestClientThatHangsUpRightAfterAnEvent(t *testing.T) {
 		{"last before the bill", "/v1/messages", messages, slowProvider{words: 3}, `"type":"content_block_stop"`, 1, 4 * time.Minute, "refund 499 client_write_failed"},
 		{"last", "/v1/messages", messages, slowProvider{words: 3}, "message_stop", 2, 4 * time.Minute, "settle"},
 		{"last, no reason to stop", "/v1/messages", messages, slowProvider{words: 3, edits: []string{`"stop_reason":"end_turn"`, `"stop_reason":null`}}, "message_stop", 2, 4 * time.Minute, "settle"},
+		{"last, no space", "/v1/messages", messages, slowProvider{words: 3, edits: []string{"event: message_", "event:message_"}}, "message_stop", 2, 4 * time.Minute, "settle"},
 		{"last, no space in the event before", "/v1/messages", messages, slowProvider{words: 3, edits: []string{"event: message_delta", "event:message_delta"}}, "message_stop", 2, 4 * time.Minute, "settle"},
 		{"last, no frame", "/v1/messages", messages, slowProvider{words: 3, edits: []string{"event: message_start", "event: ping", `"type":"message_start"`, `"type":"ping"`, `"stop_reason":"end_turn"`, `"stop_reason":null`}}, "message_stop", 2, 4 * time.Minute, "settle"},
 		{"function before the bill", "/v1/chat/completions", chat + `,"tools":[{"type":"web_search"},{"type":"function","function":{"name":"get_weather"}}]`, slowProvider{asks: true}, "Oslo", 1, time.Minute, "refund 499 client_closed"},
@@ -712,6 +713,10 @@ func TestMessagesStreamIsBilledBeforeItsLastEvent(t *testing.T) {
 	}{
 		{"usual", nil, false, true},
 		{"no reason to stop", noReason, false, true},
+		{"no space", []string{"event: message_", "event:message_"}, false, true},
+		{"no space in the last one", []string{"event: message_stop", "event:message_stop"}, false, true},
+		{"no names", []string{"event: message_start\n", "", "event: message_delta\n", "", "event: message_stop\n", ""}, false, true},
+		{"last ones in crlf", []string{"event: content_block_stop\n", "event: ping\r\ndata: {}\r\n\r\nevent:content_block_stop\n", stop, strings.ReplaceAll("event: ping\ndata: {\"type\":\"ping\"}\n\n"+strings.Replace(stop, " ", "", 1), "\n", "\r\n") + "\n\n"}, false, true},
 		{"no last event", []string{stop, ""}, false, true},
 		{"neither", append([]string{stop, ""}, noReason...), false, false},
 		{"an end that the relay does not read", append([]string{stop, ""}, "event: message_delta", "event:message_delta"), false, false},
@@ -1054,18 +1059,21 @@ func TestBatchItemsKeepTheirTime(t *testing.T) {
 	} {
 		for _, streamed := range []bool{false, true} {
 			for _, tt := range []struct {
-				limit, ends time.Duration
-				billing     string
+				words            int
+				limit, ack, ends time.Duration
+				billing          string
 			}{
-				{10 * time.Minute, 10 * time.Minute, "refund 502 provider_error"},
-				{50 * time.Minute, 46 * time.Minute, "settle"},
+				{45, 10 * time.Minute, 0, 10 * time.Minute, "refund 502 provider_error"},
+				{45, 50 * time.Minute, 0, 46 * time.Minute, "settle"},
+				{59, 2 * time.Hour, 2 * time.Second, 60 * time.Minute, "settle"}, // over an hour in all
 			} {
 				t.Run(fmt.Sprintf("%s/streamed=%t/%s", api.name, streamed, tt.limit), onTestClock(func(t *testing.T) {
 					old := enclaveWebSearchClient
 					enclaveWebSearchClient = &fakeResponsesWebSearcher{}
 					t.Cleanup(func() { enclaveWebSearchClient = old })
-					provider := &slowProvider{words: 45, limit: tt.limit}
+					provider := &slowProvider{words: tt.words, limit: tt.limit}
 					gateway, ledger := slowGateway(t)
+					ledger.ack = tt.ack
 					executor := batchEnclaveExecutor{registry: registryForBearer(batchInternalBearer), backend: provider, gateway: gateway}
 					body := fmt.Sprintf(`{"model":"anthropic/claude-haiku-4.5",%s,"stream":%t}`, api.body, streamed)
 					if _, _, _, err := executor.Execute(t.Context(), strings.Repeat("a", 64), api.path, json.RawMessage(body), "batch-item"); err != nil {

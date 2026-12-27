@@ -775,12 +775,23 @@ func RelayAnthropicStreamWithOptions(r io.Reader, w io.Writer, messageID, model 
 				return StreamResult{}, err
 			}
 		}
+		// The settlement hook runs before a client can read the end, also if
+		// that is an event which the relay does not read as one.
+		ends := name == "message_stop" || !terminal && wantOut && endsAnthropicStream(out)
+		if ends {
+			if err := flushTerminal(); err != nil {
+				return StreamResult{}, err
+			}
+		}
 		if !modeChosen {
 			// A preamble event (a ping, say) precedes the first frame. Relay it
 			// and pick the mode at the first frame, so a native stream is never
 			// mistaken for one that needs synthetic framing.
 			if err := writeSSEBlock(w, out); err != nil {
 				return StreamResult{}, err
+			}
+			if ends {
+				return relayResult(captured.String(), finishReason, usage, toolCallsByIndex, toolOrder), nil
 			}
 			continue
 		}
@@ -803,14 +814,9 @@ func RelayAnthropicStreamWithOptions(r io.Reader, w io.Writer, messageID, model 
 			terminalHeld, terminalDelta, terminalRaw = true, pub, string(out)
 			continue
 		}
-		if name == "message_stop" {
-			if err := flushTerminal(); err != nil {
-				return StreamResult{}, err
-			}
-		}
 
 		if passthrough {
-			if name == "message_delta" && beforeTerminal != nil && !options.HideUpstreamIdentity {
+			if name == "message_delta" && !ends && beforeTerminal != nil && !options.HideUpstreamIdentity {
 				if err := writeEvent(name, pub); err != nil {
 					return StreamResult{}, err
 				}
@@ -821,7 +827,7 @@ func RelayAnthropicStreamWithOptions(r io.Reader, w io.Writer, messageID, model 
 			if err := writeSSEBlock(w, out); err != nil {
 				return StreamResult{}, err
 			}
-			if name == "message_stop" {
+			if ends {
 				return relayResult(captured.String(), finishReason, usage, toolCallsByIndex, toolOrder), nil
 			}
 			continue
@@ -935,6 +941,21 @@ func anthropicStructuralEvent(name string) bool {
 	switch name {
 	case "message_start", "content_block_start", "content_block_delta", "content_block_stop", "message_delta", "message_stop":
 		return true
+	}
+	return false
+}
+
+// endsAnthropicStream tells whether a client reads a message_stop in block, which
+// may hold several events if its line ends are not LF.
+func endsAnthropicStream(block []byte) bool {
+	const stop = "message_stop"
+	if !bytes.Contains(block, []byte(stop)) {
+		return false
+	}
+	for _, event := range sseEvents(block) {
+		if event.name == stop || event.name == "" && getString(event.payload(), "type") == stop {
+			return true
+		}
 	}
 	return false
 }
