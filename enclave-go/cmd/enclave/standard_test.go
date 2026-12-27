@@ -119,7 +119,7 @@ func TestStandardPathRefusesOtherAPIs(t *testing.T) {
 // on the wire, the request has to fail, and its hold has to be given back.
 func TestStandardRequestsAskTheControlPlane(t *testing.T) {
 	for _, route := range []string{"chat/completions", "messages", "responses"} {
-		for _, base := range []string{standardPathPrefix, oldStandardPathPrefix, "/v1/"} {
+		for _, base := range []string{standardPathPrefix, "/v1/"} {
 			standard := base != "/v1/"
 			t.Run(base+route, func(t *testing.T) {
 				var mu sync.Mutex
