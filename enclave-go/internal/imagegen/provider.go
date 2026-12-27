@@ -41,6 +41,8 @@ const falGenerationTimeout = 5 * time.Minute
 const (
 	bflInitialPollDelay = 500 * time.Millisecond
 	bflMaxPollDelay     = 8 * time.Second
+	// How long a job BFL accepted may be unknown to its result endpoint.
+	bflMissingJobGrace = 20 * time.Second
 )
 
 type ProviderKeys struct {
@@ -89,7 +91,18 @@ type Result struct {
 type ProviderError struct {
 	StatusCode int
 	Message    string
+	// Reason is a fixed code for a job that failed after it was accepted, when
+	// StatusCode is ours and not one the provider sent. It never holds text
+	// from the provider.
+	Reason string
 }
+
+const (
+	ReasonJobRefused = "job_refused" // The provider's content rules.
+	ReasonJobFailed  = "job_failed"
+	ReasonJobMissing = "job_missing"
+	ReasonJobStatus  = "job_status_unknown"
+)
 
 func (e *ProviderError) Error() string {
 	return fmt.Sprintf("image provider returned HTTP %d: %s", e.StatusCode, e.Message)
@@ -551,6 +564,7 @@ func (r *Registry) generateBFL(
 	}
 
 	pollDelay := bflInitialPollDelay
+	missing := time.Duration(0)
 	for {
 		if err := waitForImagePoll(ctx, pollDelay); err != nil {
 			return nil, err
@@ -574,7 +588,9 @@ func (r *Registry) generateBFL(
 				pollDelay = nextImagePollDelay(pollDelay)
 				continue
 			}
-			return nil, decodeProviderError(pollStatus, pollBody)
+			if pollStatus != http.StatusNotFound {
+				return nil, decodeProviderError(pollStatus, pollBody)
+			}
 		}
 		var poll struct {
 			Status string `json:"status"`
@@ -582,19 +598,35 @@ func (r *Registry) generateBFL(
 				Sample string `json:"sample"`
 			} `json:"result"`
 		}
-		if err := decodeExactJSON(pollBody, &poll); err != nil {
+		if pollStatus == http.StatusNotFound {
+			poll.Status = "task not found"
+		} else if err := decodeExactJSON(pollBody, &poll); err != nil {
 			return nil, fmt.Errorf("BFL returned an invalid poll response")
 		}
-		switch strings.ToLower(strings.TrimSpace(poll.Status)) {
+		status := strings.ToLower(strings.TrimSpace(poll.Status))
+		if status != "task not found" {
+			missing = 0
+		}
+		switch status {
 		case "ready":
 			return r.downloadBFLResult(ctx, poll.Result.Sample, resolved)
-		case "error", "failed", "request moderated", "content moderated":
-			return nil, &ProviderError{StatusCode: http.StatusBadGateway, Message: "BFL generation failed"}
+		case "request moderated", "content moderated":
+			return nil, &ProviderError{StatusCode: http.StatusBadRequest, Message: "BFL refused the request", Reason: ReasonJobRefused}
+		case "error", "failed":
+			return nil, &ProviderError{StatusCode: http.StatusBadGateway, Message: "BFL generation failed", Reason: ReasonJobFailed}
+		case "task not found":
+			// The result endpoint can lag behind the one that took the job. It
+			// was accepted and may be charged, so wait before giving up on it.
+			if missing += pollDelay; missing > bflMissingJobGrace {
+				return nil, &ProviderError{StatusCode: http.StatusBadGateway, Message: "BFL lost the job", Reason: ReasonJobMissing}
+			}
+			pollDelay = nextImagePollDelay(pollDelay)
+			continue
 		case "pending", "processing", "task not started", "reasoning", "generating":
 			pollDelay = nextImagePollDelay(pollDelay)
 			continue
 		default:
-			return nil, fmt.Errorf("BFL returned an unknown job status")
+			return nil, &ProviderError{StatusCode: http.StatusBadGateway, Message: "BFL returned an unknown job status", Reason: ReasonJobStatus}
 		}
 	}
 }
@@ -837,12 +869,12 @@ func (r *Registry) generateKrea(
 			if message == "" {
 				message = "Krea generation failed"
 			}
-			return nil, &ProviderError{StatusCode: http.StatusBadGateway, Message: message}
+			return nil, &ProviderError{StatusCode: http.StatusBadGateway, Message: message, Reason: ReasonJobFailed}
 		case "backlogged", "queued", "scheduled", "processing", "sampling", "intermediate-complete":
 			pollDelay = nextImagePollDelay(pollDelay)
 			continue
 		default:
-			return nil, fmt.Errorf("Krea returned an unknown job status")
+			return nil, &ProviderError{StatusCode: http.StatusBadGateway, Message: "Krea returned an unknown job status", Reason: ReasonJobStatus}
 		}
 	}
 }
@@ -1025,12 +1057,12 @@ func (r *Registry) generateRiverflow(
 			if message == "" {
 				message = "Riverflow generation failed"
 			}
-			return nil, &ProviderError{StatusCode: http.StatusBadGateway, Message: message}
+			return nil, &ProviderError{StatusCode: http.StatusBadGateway, Message: message, Reason: ReasonJobFailed}
 		case "created", "queued", "pending", "processing", "running", "generating":
 			pollDelay = nextImagePollDelay(pollDelay)
 			continue
 		default:
-			return nil, fmt.Errorf("Riverflow returned an unknown job status")
+			return nil, &ProviderError{StatusCode: http.StatusBadGateway, Message: "Riverflow returned an unknown job status", Reason: ReasonJobStatus}
 		}
 	}
 }

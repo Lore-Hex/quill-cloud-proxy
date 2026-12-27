@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"image"
 	"image/color"
 	"image/jpeg"
@@ -18,6 +19,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/llm"
@@ -1240,4 +1242,70 @@ func testJPEGBytes(t *testing.T, width, height int) []byte {
 		t.Fatal(err)
 	}
 	return out.Bytes()
+}
+
+// BFL's result endpoint can lag behind the one that took the job: it answers
+// "Task not found" for a job that is then delivered.
+func TestBFLJobOutcomes(t *testing.T) {
+	const missing = `{"status":"Task not found"}`
+	ready := `{"status":"Ready","result":{"sample":"https://delivery.bfl.ai/generated/job-one.jpg"}}`
+	picture := testJPEGBytes(t, 1024, 1024)
+	for name, tc := range map[string]struct {
+		polls  []string // The last one repeats. "404" is a bare not-found answer.
+		status int      // 0 is a picture.
+		reason string
+		waited time.Duration
+	}{
+		"found on the third look": {[]string{missing, "404", `{"status":"Pending"}`, ready}, 0, "", 7500 * time.Millisecond},
+		// Waiting starts over once BFL has shown it knows the job.
+		"lost and found twice":   {[]string{missing, missing, missing, missing, `{"status":"Pending"}`, missing, missing, ready}, 0, "", 39500 * time.Millisecond},
+		"never found":            {[]string{missing}, 502, ReasonJobMissing, 23500 * time.Millisecond},
+		"never found, by code":   {[]string{"404"}, 502, ReasonJobMissing, 23500 * time.Millisecond},
+		"prompt refused":         {[]string{`{"status":"Request Moderated"}`}, 400, ReasonJobRefused, 500 * time.Millisecond},
+		"picture refused":        {[]string{`{"status":"Content Moderated"}`}, 400, ReasonJobRefused, 500 * time.Millisecond},
+		"failed":                 {[]string{`{"status":"Error"}`}, 502, ReasonJobFailed, 500 * time.Millisecond},
+		"a status we don't know": {[]string{`{"status":"No Card Generated"}`}, 502, ReasonJobStatus, 500 * time.Millisecond},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				resolved, err := Parse([]byte(`{"model":"black-forest-labs/flux-2-max","prompt":"blue square"}`))
+				if err != nil {
+					t.Fatal(err)
+				}
+				submitted, polled := 0, 0
+				client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					status, body := 200, []byte(nil)
+					switch {
+					case req.Method == http.MethodPost:
+						submitted++
+						body = []byte(`{"id":"job-one","polling_url":"https://api.bfl.ai/v1/get_result?id=job-one"}`)
+					case req.URL.Host == "delivery.bfl.ai":
+						body = picture
+					default:
+						body = []byte(tc.polls[min(polled, len(tc.polls)-1)])
+						polled++
+						if string(body) == "404" {
+							status, body = 404, []byte(`{"detail":"private"}`)
+						}
+					}
+					return &http.Response{StatusCode: status, Body: io.NopCloser(bytes.NewReader(body)), Header: make(http.Header)}, nil
+				})}
+				started := time.Now()
+				result, err := NewRegistry(ProviderKeys{BFL: "bfl-key"}, client).Generate(t.Context(), resolved, "", "")
+				if waited := time.Since(started); waited != tc.waited || submitted != 1 {
+					t.Errorf("waited %v, submitted %d times", waited, submitted)
+				}
+				if tc.status == 0 {
+					if err != nil || len(result.Images) != 1 {
+						t.Fatal("no picture", err)
+					}
+					return
+				}
+				var failure *ProviderError
+				if !errors.As(err, &failure) || failure.StatusCode != tc.status || failure.Reason != tc.reason {
+					t.Fatalf("%#v", err)
+				}
+			})
+		})
+	}
 }

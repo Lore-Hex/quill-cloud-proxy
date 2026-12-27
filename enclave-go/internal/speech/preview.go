@@ -11,60 +11,73 @@ import (
 const wavHeaderBytes = 44
 
 // finishFishWAV returns Fish's audio as a plain 44.1 kHz mono 16-bit PCM WAV
-// with true sizes. Fish writes the header before it knows the length, so its
-// size fields hold placeholders, and which ones is up to its audio library. The
-// response is fully buffered here: a cut-off download failed before this. So
-// only the format is checked, and the sizes are computed from what arrived.
+// with true sizes, reusing b. Fish writes the header before it knows the
+// length, so its size fields hold placeholders, and which ones is up to its
+// audio library. The sizes are computed from what arrived instead.
 func finishFishWAV(b []byte) ([]byte, bool) {
 	if len(b) > MaxAudioBytes || len(b) < 12 || string(b[:4]) != "RIFF" || string(b[8:12]) != "WAVE" {
 		return nil, false
 	}
-	le := binary.LittleEndian
 	formatOK := false
 	for rest := b[12:]; len(rest) >= 8; {
-		id, size := string(rest[:4]), uint64(le.Uint32(rest[4:8]))
+		id, size := string(rest[:4]), uint64(binary.LittleEndian.Uint32(rest[4:8]))
 		rest = rest[8:]
 		if id == "data" {
-			// A size of nothing, or of more than arrived, is a placeholder.
-			if size > 0 && size < uint64(len(rest)) {
+			// Nothing, or more than we ever accept, is a placeholder. Any other
+			// size is a promise: fewer bytes than that is a clip cut short.
+			if size > 0 && size <= MaxAudioBytes {
+				if size > uint64(len(rest)) {
+					return nil, false
+				}
 				rest = rest[:size]
 			}
 			if !formatOK || len(rest) == 0 || len(rest)%2 != 0 {
 				return nil, false
 			}
-			return pcmWAV(rest), true
+			return plainFishWAV(b, rest), true
 		}
-		if size += size % 2; size > uint64(len(rest)) {
+		padded := size + size%2
+		if padded > uint64(len(rest)) {
 			return nil, false
 		}
 		if id == "fmt " {
-			formatOK = size >= 16 && (le.Uint16(rest) == 1 || extensiblePCM(rest[:size])) &&
-				le.Uint16(rest[2:]) == 1 && le.Uint32(rest[4:]) == 44100 && le.Uint16(rest[14:]) == 16
-			if !formatOK {
+			if formatOK || !fishPCM(rest[:size]) {
 				return nil, false
 			}
+			formatOK = true
 		}
-		rest = rest[size:]
+		rest = rest[padded:]
 	}
 	return nil, false
 }
 
-// extensiblePCM reports a WAVE_FORMAT_EXTENSIBLE chunk whose real format,
-// the start of its sub-format id, is PCM.
-func extensiblePCM(format []byte) bool {
+// fishPCM reports a "fmt " chunk that says 44.1 kHz mono 16-bit PCM, in the
+// plain form or the extensible one, whose real format is its sub-format id.
+func fishPCM(format []byte) bool {
+	const (
+		layout = "\x01\x00\x44\xac\x00\x00\x88\x58\x01\x00\x02\x00\x10\x00" // mono, 44100, 88200 bytes/s, 2 bytes, 16 bits
+		pcmID  = "\x01\x00\x00\x00\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71"
+	)
+	if len(format) < 16 || string(format[2:16]) != layout {
+		return false
+	}
 	le := binary.LittleEndian
-	return len(format) >= 40 && le.Uint16(format) == 0xfffe && le.Uint16(format[24:]) == 1
+	if le.Uint16(format) == 1 {
+		return true
+	}
+	return le.Uint16(format) == 0xfffe && len(format) >= 40 && le.Uint16(format[16:]) >= 22 &&
+		(le.Uint16(format[18:]) == 0 || le.Uint16(format[18:]) == 16) && string(format[24:40]) == pcmID
 }
 
-// pcmWAV puts a 44.1 kHz mono 16-bit header in front of the samples.
-func pcmWAV(samples []byte) []byte {
-	le := binary.LittleEndian
-	out := make([]byte, 0, wavHeaderBytes+len(samples))
-	out = append(out, "RIFF"...)
-	out = le.AppendUint32(out, uint32(wavHeaderBytes-8+len(samples)))
-	out = append(out, "WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x44\xac\x00\x00\x88\x58\x01\x00\x02\x00\x10\x00data"...)
-	out = le.AppendUint32(out, uint32(len(samples)))
-	return append(out, samples...)
+// plainFishWAV moves samples, which end somewhere inside b and never start
+// before the header's length, behind a 44-byte header at the start of b.
+func plainFishWAV(b, samples []byte) []byte {
+	size := len(samples)
+	copy(b[wavHeaderBytes:], samples)
+	copy(b, "RIFF\x00\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x44\xac\x00\x00\x88\x58\x01\x00\x02\x00\x10\x00data")
+	binary.LittleEndian.PutUint32(b[4:], uint32(wavHeaderBytes-8+size))
+	binary.LittleEndian.PutUint32(b[40:], uint32(size))
+	return b[:wavHeaderBytes+size]
 }
 
 // generateContent reports modality breakdowns rather than Interactions steps.

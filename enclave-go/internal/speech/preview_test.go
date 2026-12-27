@@ -40,7 +40,7 @@ func TestFishWAVGetsTrueSizes(t *testing.T) {
 		"extra chunk after":  wavFile(0, format, wavChunk("data", 4, "1234"), wavChunk("LIST", 4, "abcd")),
 		"extensible format":  wavFile(0, wavChunk("fmt ", 40, fishFormatLong), wavChunk("data", 0, "1234")),
 	} {
-		got, ok := finishFishWAV(b)
+		got, ok := finishFishWAV(bytes.Clone(b))
 		if !ok || !bytes.Equal(got, want) {
 			t.Errorf("%s: %v %x", name, ok, got)
 		}
@@ -65,7 +65,16 @@ func TestFishWAVGetsTrueSizes(t *testing.T) {
 		"stereo":             wavFile(0, wavChunk("fmt ", 16, flip(2)), data),
 		"other sample rate":  wavFile(0, wavChunk("fmt ", 16, flip(4)), data),
 		"other sample size":  wavFile(0, wavChunk("fmt ", 16, flip(14)), data),
+		"other byte rate":    wavFile(0, wavChunk("fmt ", 16, flip(8)), data),
+		"other frame size":   wavFile(0, wavChunk("fmt ", 16, flip(12)), data),
 		"short format":       wavFile(0, wavChunk("fmt ", 8, fishFormat[:8]), data),
+		"format of 15 bytes": wavFile(0, wavChunk("fmt ", 15, fishFormat[:15]+"\x00"), data),
+		"format twice":       wavFile(0, format, format, data),
+		"cut short":          wavFile(0, format, wavChunk("data", 8, "1234")),
+		"extensible, short":  wavFile(0, wavChunk("fmt ", 39, fishFormatLong[:39]+"\x00"), data),
+		"extensible, 8 bits": wavFile(0, wavChunk("fmt ", 40, strings.Replace(fishFormatLong, "\x16\x00\x10\x00", "\x16\x00\x08\x00", 1)), data),
+		"extensible, no id":  wavFile(0, wavChunk("fmt ", 40, strings.Replace(fishFormatLong, "\x16\x00\x10\x00", "\x00\x00\x10\x00", 1)), data),
+		"ambisonic":          wavFile(0, wavChunk("fmt ", 40, strings.Replace(fishFormatLong, "\x38\x9b\x71", "\x38\x9b\x72", 1)), data),
 		"extensible float":   wavFile(0, wavChunk("fmt ", 40, strings.Replace(fishFormatLong, "\x04\x00\x00\x00\x01", "\x04\x00\x00\x00\x03", 1)), data),
 		"chunk past the end": wavFile(0, format, wavChunk("LIST", 0xffffffff, "abcd"), data),
 	} {
@@ -77,6 +86,7 @@ func TestFishWAVGetsTrueSizes(t *testing.T) {
 
 func TestFishSpeechRequest(t *testing.T) {
 	b := wavFile(0xffffff24, wavChunk("fmt ", 16, fishFormat), wavChunk("data", 0xffffff00, "1234"))
+	want := wavFile(40, wavChunk("fmt ", 16, fishFormat), wavChunk("data", 4, "1234"))
 	contentType := "audio/wav"
 	for _, id := range []string{"s3-pro", "s2-pro", "s2.1-pro", "drama-3"} {
 		req, err := Parse([]byte(`{"model":"fish-audio/` + id + `","input":"café","voice":"default"}`))
@@ -95,7 +105,7 @@ func TestFishSpeechRequest(t *testing.T) {
 		})}, map[string]string{"fish-audio": "test"})
 		for _, contentType = range []string{"audio/wav", "audio/x-wav", "audio/wave"} {
 			got, err := c.Generate(context.Background(), req)
-			if err != nil || len(got.Audio) != len(b) || got.ContentType != "audio/wav" {
+			if err != nil || !bytes.Equal(got.Audio, want) || got.ContentType != "audio/wav" {
 				t.Fatal(id, contentType, err)
 			}
 		}

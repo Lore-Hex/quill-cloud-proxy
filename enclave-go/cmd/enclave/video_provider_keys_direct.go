@@ -15,8 +15,7 @@ func videoProviderKeys(boot *types.BootstrapData) video.ProviderKeys {
 		MiniMax: boot.MiniMaxAPIKey, XAI: boot.GrokAPIKey, Alibaba: boot.AlibabaAPIKey,
 		AtlasCloud: boot.AtlasCloudAPIKey,
 		LTX:        boot.LTXAPIKey, Runway: boot.RunwayAPIKey,
-		OpenAI: boot.OpenAIVideoAPIKey, Kling: boot.KlingAPIKey,
-		Decart:        boot.DecartAPIKey,
+		Kling: boot.KlingAPIKey, Decart: boot.DecartAPIKey,
 		VertexProject: vertexVideoProject(), VertexLocation: vertexVideoLocation(),
 	}
 }

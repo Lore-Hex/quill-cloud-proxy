@@ -13,8 +13,6 @@ func TestVideoModelsIncludeLaunchAndExpansionSet(t *testing.T) {
 		"bytedance/seedance-2.0-fast": false,
 		"google/veo-3.1":              false,
 		"google/veo-3.1-fast":         false,
-		"openai/sora-2":               false,
-		"openai/sora-2-pro":           false,
 		"runway/gen-4.5":              false,
 		"kling/v4":                    false,
 		"kling/v3-pro":                false,
@@ -62,8 +60,6 @@ func TestResolveExpandedModelsUsesExactDirectProviderIDs(t *testing.T) {
 		{model: "bytedance/seedance-2.5", want: "seedance-2-5-text-to-video-basic"},
 		{model: "google/veo-3.1", want: "veo3.1-full-text-to-video"},
 		{model: "google/veo-3.1-fast", want: "veo3.1-fast-text-to-video"},
-		{model: "openai/sora-2", want: "sora-2-text-to-video"},
-		{model: "openai/sora-2-pro", want: "sora-2-pro-text-to-video"},
 		{model: "runway/gen-4.5", want: "runway-gen4-5-text"},
 		{model: "kling/v4", want: "kling_4"},
 		{model: "kling/v3-pro", want: "kling-v3-pro-text-to-video"},
@@ -94,8 +90,6 @@ func TestResolveExpandedModelsUsesExactImageProviderIDs(t *testing.T) {
 		{model: "bytedance/seedance-2.5", want: "seedance-2-5-image-to-video-basic"},
 		{model: "google/veo-3.1", want: "veo3.1-full-image-to-video"},
 		{model: "google/veo-3.1-fast", want: "veo3.1-fast-image-to-video"},
-		{model: "openai/sora-2", want: "sora-2-image-to-video"},
-		{model: "openai/sora-2-pro", want: "sora-2-pro-image-to-video"},
 		{model: "runway/gen-4.5", want: "runway-gen4-5"},
 		{model: "kling/v4", want: "kling_4"},
 		{model: "kling/v3-pro", want: "kling-v3-pro-image-to-video"},
@@ -333,7 +327,7 @@ func TestModelsJSONIsTruthfulAboutProviderPrivacy(t *testing.T) {
 	if err := json.Unmarshal(body, &payload); err != nil {
 		t.Fatal(err)
 	}
-	wantCount := 23
+	wantCount := 21
 	if falMediaAvailable {
 		wantCount++
 	}
@@ -375,6 +369,88 @@ func TestModelsJSONIsTruthfulAboutProviderPrivacy(t *testing.T) {
 			if row.TrustedRouter["audio_mode"] != "always" {
 				t.Fatalf("H3 Max audio mode = %#v", row.TrustedRouter["audio_mode"])
 			}
+		}
+	}
+}
+
+// Venice's queue refuses a setting the model does not list, while its quote
+// ignores one, so a wrong field shows up only as every paid job failing. The
+// table is Venice's own list (GET /models?type=video), read 2026-12-27.
+func TestVeniceQueueSendsOnlyTheSettingsVeniceLists(t *testing.T) {
+	type listed struct{ aspect, resolution, audio bool }
+	venice := map[string]listed{
+		"seedance-2-5-text-to-video-basic":      {true, true, true},
+		"seedance-2-5-image-to-video-basic":     {false, true, true},
+		"seedance-2-5-reference-to-video-basic": {true, true, true},
+		"ltx-2-v2-3-full-text-to-video":         {true, true, true},
+		"ltx-2-v2-3-full-image-to-video":        {true, true, true},
+		"ltx-2-v2-3-fast-text-to-video":         {true, true, true},
+		"ltx-2-v2-3-fast-image-to-video":        {true, true, true},
+		"gemini-omni-flash-text-to-video":       {true, false, false},
+		"gemini-omni-flash-image-to-video":      {true, false, false},
+		"gemini-omni-flash-reference-to-video":  {true, false, false},
+		"minimax-h3-text-to-video":              {true, true, false},
+		"minimax-h3-image-to-video":             {false, true, false},
+		"minimax-h3-reference-to-video":         {true, true, false},
+		"veo3.1-full-text-to-video":             {true, true, true},
+		"veo3.1-full-image-to-video":            {false, true, true},
+		"veo3.1-fast-text-to-video":             {true, true, true},
+		"veo3.1-fast-image-to-video":            {false, true, true},
+		"runway-gen4-5-text":                    {true, false, false},
+		"runway-gen4-5":                         {true, false, false},
+		"kling-v3-pro-text-to-video":            {true, false, true},
+		"kling-v3-pro-image-to-video":           {false, false, true},
+		"kling-o3-pro-text-to-video":            {true, false, true},
+		"kling-o3-pro-image-to-video":           {false, false, true},
+		"wan-2-7-text-to-video":                 {true, true, false},
+		"wan-2-7-image-to-video":                {false, true, false},
+		"vidu-q3-text-to-video":                 {true, true, true},
+		"vidu-q3-image-to-video":                {false, true, true},
+		"pixverse-c1-text-to-video":             {true, true, true},
+		"pixverse-c1-image-to-video":            {false, true, true},
+	}
+	checked := 0
+	for _, model := range Models() {
+		requests := []*CreateRequest{{Model: model.ID, Prompt: "move"}}
+		if model.SupportsImage {
+			requests = append(requests, &CreateRequest{Model: model.ID, Prompt: "move", FrameImages: []FrameImage{{FrameType: "first_frame", ImageURL: "https://assets.example/frame.jpg"}}})
+		}
+		if model.SupportsReferences {
+			requests = append(requests, &CreateRequest{Model: model.ID, Prompt: "move", InputReferences: []InputReference{{Type: "image", URL: "https://assets.example/frame.jpg"}}})
+		}
+		for _, request := range requests {
+			_, queue, _, err := Resolve(request)
+			if err != nil {
+				continue // Not every model takes a text prompt alone.
+			}
+			want, ok := venice[queue["model"].(string)]
+			if !ok {
+				continue // Venice does not sell it.
+			}
+			checked++
+			_, aspect := queue["aspect_ratio"]
+			_, resolution := queue["resolution"]
+			_, audio := queue["audio"]
+			if aspect != want.aspect || resolution != want.resolution || audio && !want.audio {
+				t.Errorf("%s sends aspect_ratio=%v resolution=%v audio=%v, Venice lists %+v", queue["model"], aspect, resolution, audio, want)
+			}
+		}
+	}
+	if checked != len(venice) {
+		t.Errorf("checked %d of %d Venice models", checked, len(venice))
+	}
+}
+
+func TestKlingProOffersOnlyTheResolutionItsRouteDelivers(t *testing.T) {
+	for _, id := range []string{"kling/v3-pro", "kling/o3-pro"} {
+		for _, resolution := range []string{"720p", "4k"} {
+			if _, _, _, err := Resolve(&CreateRequest{Model: id, Prompt: "move", Resolution: resolution}); err == nil {
+				t.Errorf("%s accepted %s", id, resolution)
+			}
+		}
+		resolved, err := ResolveRequest(&CreateRequest{Model: id, Prompt: "move", Resolution: "1080p"})
+		if err != nil || resolved.Resolution != "1080p" {
+			t.Errorf("%s: %v %+v", id, err, resolved)
 		}
 	}
 }

@@ -161,6 +161,9 @@ type ProviderError struct{ Status int }
 
 func (e *ProviderError) Error() string { return "speech provider failed" }
 
+// ErrNotConfigured means this gateway holds no key for the model's provider.
+var ErrNotConfigured = errors.New("speech provider is not configured")
+
 // ResponseError is an answer the provider called a success but whose audio or
 // usage failed our checks. Err says which check, never any of the content.
 type ResponseError struct{ Err error }
@@ -195,7 +198,7 @@ func (c *Client) Generate(ctx context.Context, req *Request) (*Result, error) {
 	}
 	key := c.keys[spec.Provider]
 	if key == "" {
-		return nil, &ProviderError{Status: 503}
+		return nil, ErrNotConfigured
 	}
 	if spec.Provider == "minimax" {
 		return c.generateMiniMax(ctx, spec, req, key)

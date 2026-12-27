@@ -123,8 +123,9 @@ func testSpeechLifecycle(t *testing.T, model string) {
 		"refused":   {&speech.ProviderError{Status: 402}, "speech_provider_http_402", "502"},
 		"busy":      {&speech.ProviderError{Status: 429}, "speech_provider_http_429", "429"},
 		"bad-audio": {&speech.ResponseError{Err: errors.New("private upstream detail")}, "speech_provider_invalid_response", "502"},
+		"no-key":    {speech.ErrNotConfigured, "speech_provider_not_configured", "503"},
 	}
-	for _, scenario := range []string{"success", "failure", "refused", "busy", "bad-audio", "replay", "quote-missing", "route-mismatch", "denied"} {
+	for _, scenario := range []string{"success", "failure", "refused", "busy", "bad-audio", "no-key", "replay", "quote-missing", "route-mismatch", "denied"} {
 		t.Run(scenario, func(t *testing.T) {
 			var mu sync.Mutex
 			var seen []string

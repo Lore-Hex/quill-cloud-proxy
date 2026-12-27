@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -60,10 +61,20 @@ func transcriptionBody(model string, provider map[string]any) []byte {
 
 func TestTranscriptionLifecycle(t *testing.T) {
 	failures := map[string]error{
-		"provider-failure": errors.New("private upstream transcript"),
+		"provider-failure": errors.New("private transcript upstream"),
 		"provider-refused": &transcription.ProviderError{Status: 402},
+		"provider-busy":    &transcription.ProviderError{Status: 429},
 	}
-	for _, scenario := range []string{"success", "provider-failure", "provider-refused", "denied", "quote-missing", "route-mismatch", "replay", "settle-failure", "gpt-meter-match", "gpt-meter-mismatch"} {
+	refunds := map[string]struct {
+		status float64
+		reason string
+	}{
+		"provider-failure": {502, "transcription_provider_error"},
+		// Our account with the provider is empty: the caller's is not.
+		"provider-refused": {502, "transcription_provider_http_402"},
+		"provider-busy":    {429, "transcription_provider_http_429"},
+	}
+	for _, scenario := range []string{"success", "provider-failure", "provider-refused", "provider-busy", "denied", "quote-missing", "route-mismatch", "replay", "settle-failure", "gpt-meter-match", "gpt-meter-mismatch"} {
 		t.Run(scenario, func(t *testing.T) {
 			native := "whisper-1"
 			if strings.HasPrefix(scenario, "gpt-meter-") {
@@ -177,8 +188,9 @@ func TestTranscriptionLifecycle(t *testing.T) {
 			} else if strings.Contains(out.String(), "private transcript") || strings.HasPrefix(out.String(), "HTTP/1.1 200") {
 				t.Fatal("returned unbilled or failed transcript")
 			}
-			if want := map[string]string{"provider-failure": "transcription_provider_error", "provider-refused": "transcription_provider_http_402"}[scenario]; want != "" && refundBody["error_type"] != want {
-				t.Fatalf("refund %v", refundBody)
+			if want, ok := refunds[scenario]; ok && (refundBody["error_type"] != want.reason || refundBody["error_status"] != want.status ||
+				!strings.HasPrefix(out.String(), fmt.Sprintf("HTTP/1.1 %v ", want.status))) {
+				t.Fatalf("refund %v, answer %s", refundBody, out.String())
 			}
 			if failures[scenario] != nil || scenario == "route-mismatch" || scenario == "quote-missing" || scenario == "gpt-meter-mismatch" {
 				if events[len(events)-1] != "/internal/gateway/refund" {

@@ -106,7 +106,9 @@ func serveSpeech(ctx context.Context, conn io.Writer, raw []byte, gateway *trust
 	if err != nil {
 		status := http.StatusBadGateway
 		var upstream *speech.ProviderError
-		if errors.As(err, &upstream) {
+		if errors.Is(err, speech.ErrNotConfigured) {
+			status = http.StatusServiceUnavailable
+		} else if errors.As(err, &upstream) {
 			switch upstream.Status {
 			case 400, 403, 422, 429, 503:
 				status = upstream.Status
@@ -155,6 +157,8 @@ func speechFailureReason(err error) string {
 		return fmt.Sprintf("speech_provider_http_%d", upstream.Status)
 	case errors.As(err, &response):
 		return "speech_provider_invalid_response"
+	case errors.Is(err, speech.ErrNotConfigured):
+		return "speech_provider_not_configured"
 	default:
 		return "speech_provider_error"
 	}
