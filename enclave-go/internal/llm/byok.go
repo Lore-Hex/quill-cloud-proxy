@@ -1486,6 +1486,15 @@ func directModelID(provider, model, upstreamModel string) string {
 		// opaque. Only use the authorized endpoint_model_id, never an alias.
 		return strings.TrimSpace(upstreamModel)
 	}
+	if provider == "thinkingmachines" && stripOpenRouterModelVariant(strings.TrimSpace(model)) == "thinkingmachines/inkling-small" {
+		// Its ID carries its precision, and each precision has a price. Only the
+		// authorized endpoint names the one that was priced: send that, whole, and
+		// guess none.
+		if id := strings.TrimSpace(upstreamModel); strings.HasPrefix(id, "thinkingmachines/Inkling-Small:") {
+			return id
+		}
+		return ""
+	}
 	model = stripOpenRouterModelVariant(model)
 	upstreamModel = stripOpenRouterModelVariant(strings.TrimSpace(upstreamModel))
 	const phalaQwen4Uncensored = "phala/qwen4-35b-a3b-uncensored"
@@ -2022,10 +2031,10 @@ var telnyxModelMap = map[string]string{
 	"z-ai/glm-5.2":                      "zai-org/GLM-5.2",
 }
 
+// Inkling Small has no entry: directModelID takes only its authorized ID.
 var thinkingMachinesModelMap = map[string]string{
-	"thinkingmachines/inkling":       "thinkingmachines/Inkling:peft:262144",
-	"thinkingmachines/inkling-small": "thinkingmachines/Inkling-Small:peft:262144:sampling-nvfp4",
-	"z-ai/glm-5.3":                   "zai-org/GLM-5.3:peft:262144",
+	"thinkingmachines/inkling": "thinkingmachines/Inkling:peft:262144",
+	"z-ai/glm-5.3":             "zai-org/GLM-5.3:peft:262144",
 }
 
 // waferModelMap maps OR-canonical → Wafer native ids. Wafer's ids are short
