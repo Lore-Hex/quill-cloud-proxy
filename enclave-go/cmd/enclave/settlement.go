@@ -218,6 +218,7 @@ func invokeOptionsForAuthorization(
 			safetyID = callerID
 		}
 		options = append(options, llm.InvokeOptions{
+			LocalStreamMeter:       stageDLocalMeter(authorization, candidate.EndpointID),
 			ManagedKeyGeneration:   authorization.ManagedKeyGeneration(candidate.Provider, candidate.UsageType),
 			Model:                  candidate.Model,
 			UpstreamModel:          candidate.UpstreamModel,
