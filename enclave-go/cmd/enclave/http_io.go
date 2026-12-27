@@ -1549,7 +1549,7 @@ func writeUpstreamError(w io.Writer, route string, err error, authorization *tru
 		writeJSONResponseWithHeaders(w, status, encoded, providerCircuitRetryHeaders(circuitErr))
 		return
 	}
-	writeJSONResponseWithHeaders(w, status, encoded, nil)
+	writeJSONResponseWithHeaders(w, status, encoded, quotaRetryHeaders(err, time.Now()))
 }
 
 func publicProviderErrorMessage(

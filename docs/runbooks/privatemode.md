@@ -513,3 +513,18 @@ Primary references: [source and releases](https://github.com/edgelesssys/private
 [verification](https://docs.privatemode.ai/security/attestation/overview/),
 [encryption](https://docs.privatemode.ai/security/encryption/),
 [model controls](https://docs.privatemode.ai/models/overview/).
+
+## Rate limits (HTTP 429)
+
+Privatemode counts requests, input tokens and output tokens for our whole
+organization in fixed UTC minutes ([published limits](https://docs.privatemode.ai/rate-limits/)).
+It does not count connections: each gateway already sends everything through one
+attested proxy with kept-alive connections, so reusing more of them does not
+raise the limit.
+
+After a 429 the gateway goes to the next allowed provider at once. If Privatemode
+is the last one, it waits for the next UTC minute (plus 1 to 16 seconds, to
+spread the waiting requests) and asks again, at most twice. If that fails too,
+the caller gets the 429 with a `Retry-After` for the next minute. See
+`enclave-go/cmd/enclave/provider_quota_wait.go`. More traffic than the quota
+allows for several minutes needs a higher limit from Privatemode.

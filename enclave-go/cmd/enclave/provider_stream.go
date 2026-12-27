@@ -465,7 +465,7 @@ func invokeProviderStream(
 			if providerCircuits.Tripped(circuitTicket) && providerDownFailure(err, false) {
 				break
 			}
-			backoff := transientUpstreamBackoff(tryN)
+			backoff := sameProviderRetryWait(option.Provider, err, tryN, time.Now())
 			if time.Until(candidateDeadline) <= backoff {
 				break
 			}
