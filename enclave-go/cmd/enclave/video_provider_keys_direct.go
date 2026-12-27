@@ -9,6 +9,7 @@ import (
 
 func videoProviderKeys(boot *types.BootstrapData) video.ProviderKeys {
 	return video.ProviderKeys{
+		Tencent:    boot.ProviderAPIKeys["tencent"],
 		FALStandby: boot.FALStandbyKey, MiniMaxStandby: boot.MiniMaxStandbyKey,
 		BytePlus: boot.ProviderAPIKeys["byteplus"],
 		Venice:   boot.VeniceAPIKey, FAL: boot.ProviderAPIKeys["fal"], Google: boot.GeminiAPIKey,

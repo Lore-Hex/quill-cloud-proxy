@@ -470,7 +470,7 @@ func nativeImageRequestForRoute(
 	if upstreamModel == "" {
 		return &clone, nil
 	}
-	if clone.Spec.Pricing == imagegen.PricingFixed && upstreamModel != clone.Spec.UpstreamID {
+	if (clone.Spec.Pricing == imagegen.PricingFixed || clone.Spec.Pricing == imagegen.PricingTokenHub) && upstreamModel != clone.Spec.UpstreamID {
 		return nil, fmt.Errorf("fixed-price image route does not match the catalog")
 	}
 	clone.Spec.UpstreamID = upstreamModel

@@ -167,9 +167,13 @@ func (c *Client) AuthorizeVideo(
 	if err != nil {
 		return nil, nil, err
 	}
-	// The resolution tariff contract covers these three values only. Other
+	// The resolution tariff contract covers the following values only. Other
 	// existing fixed-quote video resolutions (e.g. 2K/4K) keep legacy behavior.
 	switch resolution {
+	case "360p", "540p":
+		if strings.HasPrefix(model, "tencent/") {
+			req.VideoResolution = resolution
+		}
 	case "480p", "720p", "1080p":
 		req.VideoResolution = resolution
 	}

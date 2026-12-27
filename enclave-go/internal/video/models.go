@@ -384,6 +384,7 @@ func Models() []Model {
 	if falMediaAvailable {
 		order = append(order, falMagiID)
 	}
+	order = append(order, tencentVideoIDs...)
 	out := make([]Model, 0, len(order))
 	for _, id := range order {
 		out = append(out, models[id])
@@ -407,6 +408,14 @@ func Resolve(req *CreateRequest) (Model, map[string]any, map[string]any, error) 
 	}
 	if strings.TrimSpace(req.Prompt) == "" {
 		return Model{}, nil, nil, fmt.Errorf("prompt is required")
+	}
+	if profile, ok := tencentVideos[model.ID]; ok {
+		if req.Seed != nil || req.NegativePrompt != "" {
+			return Model{}, nil, nil, fmt.Errorf("Tencent video does not accept seed or negative_prompt")
+		}
+		if profile.image && !((len(req.FrameImages) == 1 && len(req.InputReferences) == 0) || (len(req.InputReferences) == 1 && len(req.FrameImages) == 0)) {
+			return Model{}, nil, nil, fmt.Errorf("this video requires one source image")
+		}
 	}
 	promptLimit := model.PromptCharacterLimit
 	if promptLimit <= 0 {
