@@ -3,10 +3,12 @@
 // stdout before emitting final usage. All integers use network byte order.
 #include "llama.h"
 #include "utf8.h"
+#include "walnut.h"
 #include <arpa/inet.h>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <grp.h>
 #include <sched.h>
 #include <sys/prctl.h>
@@ -23,6 +25,7 @@ struct TextFilter {
     const llama_vocab *vocab;
     Utf8Prefix prefix;
     uint32_t remaining;
+    WalnutText *walnut;
 };
 
 // Filter the 40 candidates in place before sampling. Keep the order and
@@ -39,6 +42,7 @@ static void filter_text(llama_sampler *sampler, llama_token_data_array *candidat
             auto next = state.prefix;
             int n = llama_token_to_piece(state.vocab, token, piece, sizeof(piece), 0, false);
             if (n <= 0 || n > int(sizeof(piece)) || !next.append(piece, n, state.remaining)) continue;
+            if (state.walnut && !state.walnut->allows(piece, n)) continue;
         }
         candidates->data[kept++] = candidates->data[i];
     }
@@ -46,7 +50,10 @@ static void filter_text(llama_sampler *sampler, llama_token_data_array *candidat
     candidates->size = kept;
 }
 
-int main() {
+int main(int argc, char **argv) {
+    // The parent selects one immutable, image-bound model, never a path.
+    const bool walnut = argc == 2 && std::strcmp(argv[1], "walnut") == 0;
+    if (argc != 1 && !walnut) return 1;
     // Do not share the gateway UID or the privacy proxy's UID. Drop groups
     // before reading any request bytes, and refuse a partial transition.
     if (geteuid() == 0 && (setgroups(0, nullptr) || setgid(65531) || setuid(65531))) return 1;
@@ -65,7 +72,7 @@ int main() {
     llama_backend_init();
     auto params = llama_model_default_params();
     params.n_gpu_layers = 0;
-    auto *model = llama_model_load_from_file("/peanut.gguf", params);
+    auto *model = llama_model_load_from_file(walnut ? "/walnut.gguf" : "/peanut.gguf", params);
     if (!model) return 1;
     const auto *vocab = llama_model_get_vocab(model);
     auto cfg = llama_context_default_params();
@@ -78,7 +85,8 @@ int main() {
     auto *sampler = llama_sampler_chain_init(llama_sampler_chain_default_params());
     llama_sampler_chain_add(sampler, llama_sampler_init_penalties(llama_vocab_n_tokens(vocab), 64, 1.3f, 0, 0));
     llama_sampler_chain_add(sampler, llama_sampler_init_top_k(40));
-    TextFilter filter{vocab, {}, 0};
+    WalnutText text;
+    TextFilter filter{vocab, {}, 0, walnut ? &text : nullptr};
     llama_sampler_i filter_ops{};
     filter_ops.apply = filter_text;
     llama_sampler_chain_add(sampler, llama_sampler_init(&filter_ops, &filter));
@@ -121,6 +129,10 @@ int main() {
         const int size = llama_token_to_piece(vocab, tokens[0], piece, sizeof(piece), 0, false);
         if (size <= 0 || size > int(sizeof(piece))) return 1;
         if (!filter.prefix.append(piece, size, filter.remaining)) return 1;
+        if (walnut) {
+            if (!text.allows(piece, size)) return 1;
+            text.commit(piece, size);
+        }
         send_word(size);
         if (fwrite(piece, 1, size, stdout) != size) return 1;
         auto now = Clock::now();

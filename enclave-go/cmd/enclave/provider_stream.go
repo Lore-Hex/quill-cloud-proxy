@@ -195,10 +195,10 @@ func invokeProviderStream(
 	}
 	// Check the original requested ID before the candidate loop rewrites it.
 	for _, o := range options {
-		if req.Model == trustedrouter.PeanutModel || o.Model == trustedrouter.PeanutModel || o.UpstreamModel == trustedrouter.PeanutNative {
-			if req.Model != trustedrouter.PeanutModel || len(options) != 1 || len(req.Models) != 0 ||
-				!trustedrouter.PeanutIdentity(o.Provider, o.Model, o.UpstreamModel, o.EndpointID, o.UsageType) || o.ProviderAPIKey != "" {
-				finishFailure(&adapter.AdapterError{Status: 400, Context: "model", Message: "Peanut requires a single local Credits route"})
+		if trustedrouter.LocalEndpoint(req.Model) != "" || trustedrouter.LocalRoute(o.Model, o.UpstreamModel, o.EndpointID) {
+			if req.Model != o.Model || len(options) != 1 || len(req.Models) != 0 ||
+				!trustedrouter.LocalIdentity(o.Provider, o.Model, o.UpstreamModel, o.EndpointID, o.UsageType) || o.ProviderAPIKey != "" {
+				finishFailure(&adapter.AdapterError{Status: 400, Context: "model", Message: "Local inference requires a single exact Credits route"})
 				return
 			}
 			allowTransientRetries = false
