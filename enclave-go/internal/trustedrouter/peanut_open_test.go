@@ -46,7 +46,7 @@ func TestPeanutClockInSignedFlow(t *testing.T) {
 	}
 	send("test")
 	start := time.Now()
-	ctx := c.WithPeanutOpening(t.Context(), start, 8)
+	ctx := c.WithLocalOpening(t.Context(), PeanutModel, start, 8)
 	o := ctx.Value(openKey{}).(*opening)
 	if d := o.offer.StartedAtMS - start.UnixMilli(); d < 6200 || d > 8251 || o.start != start {
 		t.Fatalf("unexpected wire offset: %d", d)
@@ -98,7 +98,7 @@ func TestPeanutClockKeepsLocalDeadline(t *testing.T) {
 	c := new(Client)
 	start := time.Now().Add(-6 * time.Second)
 	c.peanutTime.sample.Store(&peanutTimeSample{at: start.Add(-time.Second), offset: 8 * time.Second})
-	ctx := c.WithPeanutOpening(t.Context(), start, 8)
+	ctx := c.WithLocalOpening(t.Context(), PeanutModel, start, 8)
 	o := ctx.Value(openKey{}).(*opening)
 	a := &Authorization{AuthorizationID: "test", CapMicro: 1, peanutOpen: o}
 	o.proof = &openProof{AuthorizationID: a.AuthorizationID, HeartbeatResponse: HeartbeatResponse{
@@ -158,14 +158,21 @@ func TestPeanutClockSources(t *testing.T) {
 }
 
 func TestPeanutOpening(t *testing.T) {
-	a := Authorization{Provider: "trustedrouter", Model: PeanutModel, EndpointID: PeanutEndpoint, UsageType: "Credits", UpstreamModel: PeanutNative, AuthorizationID: "fixture", CreditReservationID: "hold", InvocationNonce: "aabbccddaabbccddaabbccddaabbccdd", StageD: StageDEligibility{Eligible: true}, CapMicro: 300,
-		CandidatePrices: []CandidatePrice{{EndpointID: PeanutEndpoint, PriceHistoryVersion: 1, Rounding: "half_up_per_million", Rates: PriceRates{InputMicroPerMillion: 10000}}}}
-	ctx := new(Client).WithPeanutOpening(t.Context(), time.Now(), 79)
+	for _, model := range []string{PeanutModel, WalnutModel} {
+		t.Run(model, func(t *testing.T) { checkLocalOpening(t, model) })
+	}
+}
+
+func checkLocalOpening(t *testing.T, model string) {
+	endpoint := LocalEndpoint(model)
+	a := Authorization{Provider: "trustedrouter", Model: model, EndpointID: endpoint, UsageType: "Credits", UpstreamModel: LocalNative(model), AuthorizationID: "fixture", CreditReservationID: "hold", InvocationNonce: "aabbccddaabbccddaabbccddaabbccdd", StageD: StageDEligibility{Eligible: true}, CapMicro: 300,
+		CandidatePrices: []CandidatePrice{{EndpointID: endpoint, PriceHistoryVersion: 1, Rounding: "half_up_per_million", Rates: PriceRates{InputMicroPerMillion: 10000}}}}
+	ctx := new(Client).WithLocalOpening(t.Context(), model, time.Now(), 79)
 	offer := ctx.Value(openKey{}).(*opening)
 	b := []byte("synthetic")
 	h := sha256.Sum256(b)
 	nonce := "aabbccddaabbccddaabbccddaabbccdd"
-	ok := openProof{StartedAtMS: offer.offer.StartedAtMS, AuthorizationID: "fixture", Endpoint: PeanutEndpoint, Nonce: nonce, Digest: hex.EncodeToString(h[:]), Usage: offer.offer.Usage, HeartbeatResponse: HeartbeatResponse{Accepted: true, Seq: 1, ExpiresAtMS: time.Now().Add(time.Hour).UnixMilli(), CapMicro: 300, RunningMicro: 1}}
+	ok := openProof{StartedAtMS: offer.offer.StartedAtMS, AuthorizationID: "fixture", Endpoint: endpoint, Nonce: nonce, Digest: hex.EncodeToString(h[:]), Usage: offer.offer.Usage, HeartbeatResponse: HeartbeatResponse{Accepted: true, Seq: 1, ExpiresAtMS: time.Now().Add(time.Hour).UnixMilli(), CapMicro: 300, RunningMicro: 1}}
 	if offer.bind(&a, b, nonce, nil) == nil {
 		t.Fatal("missing proof")
 	}
@@ -183,6 +190,14 @@ func TestPeanutOpening(t *testing.T) {
 		}
 	}
 	data, _ := json.Marshal(ok)
+	other := WalnutModel
+	if model == WalnutModel {
+		other = PeanutModel
+	}
+	otherCtx := new(Client).WithLocalOpening(t.Context(), other, offer.start, 79)
+	if otherCtx.Value(openKey{}).(*opening).bind(&a, b, nonce, data) == nil {
+		t.Fatal("accepted the other model's offer")
+	}
 	if err := offer.bind(&a, b, nonce, data); err != nil {
 		t.Fatal(err)
 	}
