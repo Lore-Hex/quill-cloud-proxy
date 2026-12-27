@@ -20,6 +20,7 @@ func TestVideoModelsIncludeLaunchAndExpansionSet(t *testing.T) {
 		"tencent/vidu-video-q3":                 false,
 		"tencent/vidu-video-q4-preview":         false,
 		"tencent/wand-vega-video-1.0-lite":      false,
+		"tencent/wand-vega-video-1.0-rtc":       false,
 		"tencent/wand-vega-video-1.5-lite":      false,
 		"tencent/wand-vega-video-1.8-flash":     false,
 		"tencent/wand-vega-video-1.8-flash-hw":  false,
@@ -344,7 +345,7 @@ func TestModelsJSONIsTruthfulAboutProviderPrivacy(t *testing.T) {
 	if err := json.Unmarshal(body, &payload); err != nil {
 		t.Fatal(err)
 	}
-	wantCount := 38
+	wantCount := 39
 	if falMediaAvailable {
 		wantCount++
 	}

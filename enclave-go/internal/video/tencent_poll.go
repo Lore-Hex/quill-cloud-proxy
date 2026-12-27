@@ -8,6 +8,7 @@ import (
 )
 
 const motionOrigin = "motion-sg-1306165765.cos.ap-singapore.myqcloud.com"
+const rtcOrigin = "platform-wand-aigc-vega-videogen-ue-1326893053.cos.na-ashburn.myqcloud.com"
 
 type tencentPoll struct {
 	Result struct {
@@ -26,7 +27,12 @@ type tencentPoll struct {
 	}
 	Task struct {
 		ID, Status, Model string
-		Content           struct{ URL string }
+		Resolution, Ratio string
+		Duration          int
+		Usage             struct {
+			Tokens int `json:"total_tokens"`
+		}
+		Content struct{ URL string }
 	}
 	Data []struct {
 		Status, ID string
@@ -65,6 +71,14 @@ func (c *tencentClient) Retrieve(ctx context.Context, n, id string) (*PollResult
 			return nil, errors.New("incorrect Vega model")
 		}
 		origin, raw = vegaVideoOrigin, j.Content.VideoURL
+	case "rtc":
+		t := j.Task
+		if t.Model != n || (t.Status == "succeeded" && (!strings.EqualFold(t.Resolution, p.resolution) ||
+			t.Duration != p.seconds || t.Ratio != "16:9")) {
+			return nil, errors.New("incorrect RTC result profile")
+		}
+		status, task, origin, raw = t.Status, t.ID, rtcOrigin, t.Content.URL
+		j.Usage.Tokens = t.Usage.Tokens
 	case "minimax":
 		if j.Task.Model != "" && !strings.EqualFold(j.Task.Model, strings.Replace(n, "-video-", "-", 1)) {
 			return nil, errors.New("incorrect MiniMax model")

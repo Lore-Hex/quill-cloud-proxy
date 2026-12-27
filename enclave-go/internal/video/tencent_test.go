@@ -30,6 +30,9 @@ func TestTencentVideoBoundAndMeter(t *testing.T) {
 				tokens = 128455
 			}
 			host := tencentVideoOrigin
+			if p.family == "rtc" {
+				host = rtcOrigin
+			}
 			if p.family == "vega" {
 				host = vegaVideoOrigin
 			}
@@ -52,6 +55,11 @@ func TestTencentVideoBoundAndMeter(t *testing.T) {
 				if p.family == "motion" {
 					j["model"] = n
 					j["result"] = map[string]any{"total_tokens": tokens, "video_url": link}
+				}
+				if p.family == "rtc" {
+					delete(j, "tokenhub_usage")
+					data["model"], data["duration"], data["resolution"], data["ratio"] = n, 4, "480P", "16:9"
+					data["usage"] = map[string]int{"total_tokens": tokens}
 				}
 				raw, err := json.Marshal(j)
 				if err != nil {

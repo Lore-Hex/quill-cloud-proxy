@@ -45,6 +45,7 @@ var tencentVideos = map[string]tencentProfile{
 	"tencent/vidu-video-q3":                 {"Vidu Q3", "vidu", 3, "540p", 65625, true},
 	"tencent/vidu-video-q4-preview":         {"Vidu Q4 Preview", "vidu", 3, "540p", 90000, true},
 	"tencent/wand-vega-video-1.0-lite":      {"WAND Vega 1.0 lite", "vega", 4, "480p", 114250, false},
+	"tencent/wand-vega-video-1.0-rtc":       {"WAND Vega 1.0 RTC", "rtc", 4, "480p", 125000, false},
 	"tencent/wand-vega-video-1.5-lite":      {"WAND Vega 1.5 lite", "vega", 4, "480p", 112500, false},
 	"tencent/wand-vega-video-1.8-flash":     {"WAND Vega 1.8 flash", "vega", 4, "480p", 112500, false},
 	"tencent/wand-vega-video-1.8-flash-hw":  {"WAND Vega 1.8 flash hw", "vega", 4, "480p", 112500, false},
@@ -123,6 +124,8 @@ func (p tencentProfile) path(native string) (string, string) {
 		return "minimax-video-v2/generation", "minimax-video-v2/tasks/"
 	case "vega":
 		return "vega-videos/tasks", "vega-videos/tasks/"
+	case "rtc":
+		return "vega-videos-rtc/generation/async", "vega-videos-rtc/tasks/"
 	case "motion":
 		return "vega-motion", "vega-motion/tasks/"
 	}
@@ -194,7 +197,7 @@ func (c *tencentClient) QueueResolved(ctx context.Context, r *ResolvedRequest) (
 				delete(b, "aspect_ratio")
 			}
 		}
-	case "minimax", "vega":
+	case "minimax", "vega", "rtc":
 		b = map[string]any{"model": n, "content": []map[string]string{{"type": "text", "text": r.Prompt}}, "duration": p.seconds, "ratio": r.AspectRatio, "resolution": strings.ToUpper(p.resolution)}
 	}
 	var j struct {
@@ -232,7 +235,8 @@ func tencentURL(raw, origin string) bool {
 	return err == nil && u.Host == origin && u.Fragment == "" && u.Path != ""
 }
 func (c *tencentClient) Download(ctx context.Context, raw string) (*PollResult, error) {
-	if !tencentURL(raw, tencentVideoOrigin) && !tencentURL(raw, vegaVideoOrigin) && !tencentURL(raw, motionOrigin) {
+	if !tencentURL(raw, tencentVideoOrigin) && !tencentURL(raw, vegaVideoOrigin) &&
+		!tencentURL(raw, motionOrigin) && !tencentURL(raw, rtcOrigin) {
 		return nil, errors.New("incorrect Tencent video origin")
 	}
 	return downloadVideo(ctx, c.client, raw, c.ID(), nil)
