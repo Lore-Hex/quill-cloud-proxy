@@ -401,8 +401,12 @@ func (q *settlementRetryQueue) add(job settlementRetryJob) (dropped settlementRe
 		default:
 		}
 	}
-	q.jobs <- job
-	return dropped, evicted, true
+	select {
+	case q.jobs <- job:
+		return dropped, evicted, true
+	default: // only if the queue never has any
+		return dropped, evicted, false
+	}
 }
 
 // releaseSignal returns the channel ReleaseDeferred closes, and whether it
