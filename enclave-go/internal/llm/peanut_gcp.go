@@ -42,12 +42,12 @@ func ConfigurePeanut() {
 	}
 	if mask == serving && runtime.NumCPU() == 2 {
 		runtime.GOMAXPROCS(2)
-		peanutCPU.preload(func() *unusedPeanut { return newUnusedPeanut(false) })
+		peanutCPU.preload(peanutCPU.spawn)
 		peanutEnabled = true
 		st, err := os.Stat("/walnut.gguf")
 		walnutEnabled = err == nil && st.Mode().IsRegular()
 		if walnutEnabled {
-			walnutCPU.preload(func() *unusedPeanut { return newUnusedPeanut(true) })
+			walnutCPU.preload(walnutCPU.spawn)
 		}
 		return
 	}

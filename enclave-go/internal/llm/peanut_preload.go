@@ -18,15 +18,8 @@ type unusedPeanut struct {
 	out io.ReadCloser
 }
 
-func newUnusedPeanut(walnut bool) *unusedPeanut {
-	var cmd *exec.Cmd
-	if walnut {
-		cmd = exec.Command("/peanut", "walnut")
-	} else {
-		cmd = exec.Command("/peanut")
-	}
-	cmd.Env = []string{}
-	return launchPeanut(cmd)
+func (s *peanutScheduler) spawn() *unusedPeanut {
+	return launchPeanut(s.command(context.Background()))
 }
 
 func launchPeanut(cmd *exec.Cmd) *unusedPeanut {
