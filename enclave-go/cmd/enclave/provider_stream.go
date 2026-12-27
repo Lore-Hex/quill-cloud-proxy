@@ -287,6 +287,7 @@ func invokeProviderStream(
 		var attemptDuration time.Duration
 		var ttfbMs int64
 		var ttfbExpired bool
+		var failedAt time.Time // when the last request failed, not when the wait after it ended
 		// How the last request ended that was not held back, for the provider's
 		// circuit: err, unless the check refused a later one. sentWriter is nil as
 		// long as there was none.
@@ -396,6 +397,7 @@ func invokeProviderStream(
 					authorization.RecordAuctionProviderAttempt(attempt)
 				}
 			}
+			failedAt = time.Now()
 			phases.InvokeComplete(candidateWriter.invocation)
 			if candidateWriter.shadow != nil {
 				candidateWriter.shadow.ProviderEnd(err == nil)
@@ -466,7 +468,21 @@ func invokeProviderStream(
 				break
 			}
 			backoff := transientUpstreamBackoff(tryN)
-			if time.Until(candidateDeadline) <= backoff {
+			needed := time.Duration(0)
+			quotaWait := waitsForQuotaMinute(ctx, authorization, option.Provider, err)
+			if quotaWait {
+				// A probe that waited would keep every other request away from
+				// a provider that has just answered.
+				if providerCircuits.Tripped(circuitTicket) {
+					break
+				}
+				// Another provider may be available again since the first wait.
+				if laterCandidateAllowed(options[i+1:], req.Model, tenant) {
+					break
+				}
+				backoff, needed = quotaMinuteWait(time.Now()), providerQuotaMinAttempt
+			}
+			if time.Until(candidateDeadline) <= backoff+needed {
 				break
 			}
 			retryStart := phases.Now()
@@ -480,6 +496,16 @@ func invokeProviderStream(
 					sentErr = err
 				}
 				break
+			}
+			if quotaWait {
+				if gone := answerWatchFrom(ctx).clientLeft(); gone != nil {
+					err = gone
+					break
+				}
+				// The provider may have gone down for others in the meantime.
+				if providerCircuits.Tripped(circuitTicket) {
+					break
+				}
 			}
 		}
 		if sentWriter == nil {
@@ -515,8 +541,11 @@ func invokeProviderStream(
 			_ = pw.Close()
 			return
 		}
-		attemptErr := withInvokeAttemptError(err, option)
+		attemptErr := withInvokeAttemptErrorAt(err, option, failedAt)
 		lastErr = preferredProviderError(lastErr, attemptErr)
+		if gone, _ := answerGone(err); gone != nil {
+			lastErr = attemptErr // no earlier provider's error ended the request
+		}
 		if !trEnabled || candidateWriter.ResponseCommitted() || !laterCandidateAllowed(options[i+1:], req.Model, tenant) || !retryableInvokeError(err) {
 			fmt.Fprintf(os.Stderr,
 				"enclave.invoke_complete request_log_id=%q request_id=%q outcome=fail attempts=%d fallbacks=%d total_ms=%d last_err=%q\n",
@@ -568,6 +597,7 @@ func preferredProviderError(previous, current error) error {
 type invokeAttemptError struct {
 	err    error
 	option llm.InvokeOptions
+	at     time.Time // when the attempt failed
 }
 
 func (e *invokeAttemptError) Error() string {
@@ -585,6 +615,10 @@ func (e *invokeAttemptError) Unwrap() error {
 }
 
 func withInvokeAttemptError(err error, option llm.InvokeOptions) error {
+	return withInvokeAttemptErrorAt(err, option, time.Now())
+}
+
+func withInvokeAttemptErrorAt(err error, option llm.InvokeOptions, at time.Time) error {
 	if err == nil {
 		return nil
 	}
@@ -592,7 +626,7 @@ func withInvokeAttemptError(err error, option llm.InvokeOptions) error {
 	if errors.As(err, &existing) {
 		return err
 	}
-	return &invokeAttemptError{err: err, option: option}
+	return &invokeAttemptError{err: err, option: option, at: at}
 }
 
 func invokeAttemptOption(err error) (llm.InvokeOptions, bool) {
