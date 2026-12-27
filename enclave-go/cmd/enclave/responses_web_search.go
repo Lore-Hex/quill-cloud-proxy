@@ -496,6 +496,10 @@ func runPlannedWebSearch(
 			}
 		}
 	}
+	// Writing that can take its time, and a search costs something.
+	if err := answerOver(ctx); err != nil {
+		return nil, webSearchCharge{}, 0, nil, nil, err
+	}
 	searchOptions := exaSearchOptions(config)
 	searchCtx, cancelSearch := answerContext(ctx)
 	defer cancelSearch()

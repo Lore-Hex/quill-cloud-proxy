@@ -21,6 +21,7 @@ import (
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/adapter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/llm"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/receipt"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/streamhttp"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
@@ -151,6 +152,7 @@ type slowLedger struct {
 	refundsFail bool          // and leave the hold open
 	refuses     bool          // no authorization but for the choice of a model
 	heartbeat   bool          // a stream has to say what it uses, and cannot
+	beats       int           // that did not get through
 }
 
 func (l *slowLedger) close(hold any, call string) {
@@ -173,9 +175,9 @@ func (l *slowLedger) told(t *testing.T) string {
 	return strings.Join(l.calls, ", ")
 }
 
-func slowGateway(*testing.T) (*trustedrouter.Client, *slowLedger) {
+func slowGateway(t *testing.T) (*trustedrouter.Client, *slowLedger) {
 	ledger := &slowLedger{open: map[string]bool{}}
-	return trustedrouter.New("http://127.0.0.1", "test-token", &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+	client := trustedrouter.New("http://127.0.0.1", "test-token", &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		body := map[string]any{}
 		if r.Body != nil {
 			_ = json.NewDecoder(r.Body).Decode(&body)
@@ -188,7 +190,10 @@ func slowGateway(*testing.T) (*trustedrouter.Client, *slowLedger) {
 		case "/internal/gateway/validate":
 			time.Sleep(ledger.check)
 			data["lenient"] = true
-		case "/internal/gateway/usage-heartbeat":
+		case trustedrouter.HeartbeatPath:
+			ledger.mu.Lock()
+			ledger.beats++
+			ledger.mu.Unlock()
 			return nil, errors.New("the control plane is not there")
 		case "/internal/gateway/authorize":
 			if ledger.refuses && body["route_type"] != polyphemusSelectRoute {
@@ -228,7 +233,13 @@ func slowGateway(*testing.T) (*trustedrouter.Client, *slowLedger) {
 		}
 		payload, err := json.Marshal(map[string]any{"data": data})
 		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(string(payload)))}, err
-	})}), ledger
+	})})
+	signer, err := receipt.NewSigner() // of heartbeats
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.ConfigureStageDBoot(signer)
+	return client, ledger
 }
 
 // watchedClient makes the gateway able to see whether its client is there. This
@@ -561,6 +572,50 @@ func TestClientThatHangsUpRightAfterAnEvent(t *testing.T) {
 	}
 }
 
+// lateConn takes a second for each write that has slow in it.
+type lateConn struct {
+	*scriptedConn
+	slow string
+}
+
+func (c lateConn) Write(p []byte) (int, error) {
+	if strings.Contains(string(p), c.slow) {
+		time.Sleep(time.Second)
+	}
+	return c.scriptedConn.Write(p)
+}
+
+// A client can leave while the gateway writes that it searches. Then it does not
+// search.
+func TestNoSearchBeginsForNobody(t *testing.T) {
+	t.Setenv("QUILL_USAGE_HEARTBEAT", "off")
+	for _, tt := range []struct {
+		name     string
+		leaves   time.Duration
+		searches int
+		billing  string
+	}{
+		{"client stays", 2 * time.Hour, 1, "settle, settle"},
+		{"client leaves", 657 * time.Second, 0, "refund 499 client_closed"},
+	} {
+		t.Run(tt.name, onTestClock(func(t *testing.T) {
+			searcher := &fakeResponsesWebSearcher{results: []websearch.Result{{CostMicrodollars: 7000}}}
+			old := enclaveWebSearchClient
+			enclaveWebSearchClient = searcher
+			t.Cleanup(func() { enclaveWebSearchClient = old })
+			watchedClient(t, tt.leaves, 0)
+			gateway, ledger := slowGateway(t)
+			plan := &slowProvider{words: 10, pause: 59700 * time.Millisecond, plans: true} // 656.7 seconds
+			request := `{"model":"anthropic/claude-haiku-4.5","stream":true,"tools":[{"type":"web_search"}],"input":"hi"}`
+			conn := lateConn{newScriptedConn(fmt.Sprintf("POST /v1/responses HTTP/1.1\r\nAuthorization: Bearer slow-token\r\nConnection: close\r\nContent-Length: %d\r\n\r\n%s", len(request), request), nil), "response.web_search_call.searching"}
+			serveOne(t.Context(), conn, registryForBearer("slow-token"), &searchingProvider{plan, &slowProvider{words: 1}}, nil, nil, gateway, nil)
+			if billing := ledger.told(t); len(searcher.queries) != tt.searches || billing != tt.billing {
+				t.Errorf("%d searches, billing: %s, want %d and %s", len(searcher.queries), billing, tt.searches, tt.billing)
+			}
+		}))
+	}
+}
+
 // Polyphemus bills the selection of a model before that model answers. So every
 // error after it has to say that another try costs that again.
 func TestPaidSelectionIsNotRepeated(t *testing.T) {
@@ -607,6 +662,9 @@ func TestPaidSelectionIsNotRepeated(t *testing.T) {
 			reply := slowRequest(t, &slowProvider{words: tt.words}, gateway, "/v1/responses", fmt.Sprintf(`{"model":%q,"input":"hi","max_output_tokens":2048%s}`, cmp.Or(tt.model, polyphemusModel), tt.more), 0)
 			if billing := ledger.told(t); reply.err != nil || reply.status != tt.status || reply.retry != tt.retry || billing != tt.billing {
 				t.Errorf("%d, x-should-retry: %q, billing: %s, %v, %s", reply.status, reply.retry, billing, reply.err, end(reply.body))
+			}
+			if (ledger.beats != 0) != ledger.heartbeat {
+				t.Errorf("%d heartbeats", ledger.beats)
 			}
 		}))
 	}
