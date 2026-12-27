@@ -71,11 +71,20 @@ distinguishes accepted openings from `separate` and `leased`.
 
 The spare process loads public weights with an empty context. It can receive
 only one prompt. A recent successful stream can allow one brief head start
-on the same credential and routing policy, never a second slot. There is no
-output before authorization. On cancellation or a changed route discard and
+on the same credential and routing policy, never a second slot. An eligible
+first request (at most 1024 framed bytes) can also use an idle preload once
+per gateway per 10 seconds, shared across all keys. A denial still consumes
+that opportunity. Both kinds of preview expire after 250 ms; admitted work
+can displace a preview. There is no output before authorization or billing
+approval. On cancellation or a changed route discard and
 reap the process; never reassign it. On a lost authorize reply the provisional
 opening is not evidence of delivery. Verify the ordinary cap, continuation,
 settlement and refund checks as well as TTFT.
+
+The worker flushes through the first complete character immediately, then
+flushes groups of four pieces or on the first piece after 8 ms. Token frames,
+length/stop markers and billing counts are unchanged. Compare the first call
+separately from repeat calls, which already overlapped authorization.
 
 The December 25 isolated GCP run saw a 2.33 ms increase in unrelated streaming
 p99 at 50 requests/s versus idle. The operator accepted that measured tradeoff.

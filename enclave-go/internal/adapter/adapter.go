@@ -601,6 +601,8 @@ type StreamResult struct {
 	// llm/stream_translate.go). nil when the upstream never reported usage
 	// — callers fall back to the chars/4 estimates in that case.
 	Usage *StreamUsage
+	// Hosted is set only by CollectAnthropicMessage.
+	Hosted *HostedMessage
 }
 
 // ThinkingBlock is one reassembled extended-thinking block: the thinking
@@ -656,6 +658,9 @@ type StreamUsage struct {
 	// chatCompletionUsage uses it to fold cache tokens back into prompt_tokens
 	// for Anthropic without double-counting providers that already include them.
 	InputExcludesCache bool
+	// WebSearchRequests is how many of its own web searches the provider ran
+	// and bills (Anthropic usage.server_tool_use.web_search_requests).
+	WebSearchRequests int
 }
 
 func WriteChatCompletionResponse(
@@ -1599,7 +1604,8 @@ func mergeUsage(usage **StreamUsage, m map[string]any) {
 	cacheCreation1h := getInt(split, "ephemeral_1h_input_tokens")
 	cacheCreation5m := getInt(split, "ephemeral_5m_input_tokens")
 	serviceTier := getString(m, "service_tier")
-	if in == 0 && out == 0 && reasoning == 0 && priceTierInput == 0 && cacheRead == 0 && cacheCreation == 0 && serviceTier == "" {
+	searches := getInt(getMap(m, "server_tool_use"), "web_search_requests")
+	if in == 0 && out == 0 && reasoning == 0 && priceTierInput == 0 && cacheRead == 0 && cacheCreation == 0 && serviceTier == "" && searches == 0 {
 		return
 	}
 	if *usage == nil {
@@ -1631,6 +1637,9 @@ func mergeUsage(usage **StreamUsage, m map[string]any) {
 	}
 	if serviceTier != "" {
 		(*usage).ServiceTier = serviceTier
+	}
+	if searches > 0 {
+		(*usage).WebSearchRequests = searches
 	}
 }
 

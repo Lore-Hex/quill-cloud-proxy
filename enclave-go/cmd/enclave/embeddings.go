@@ -145,8 +145,15 @@ func serveEmbeddings(
 		if status, hasStatus := llm.HTTPStatusFromError(err); hasStatus {
 			refundStatus = status
 		}
+		if errors.Is(err, llm.ErrKinfraInput) {
+			refundStatus = 400
+		}
 		if trEnabled {
 			refundHold(ctx, trGateway, authorization, refundStatus, "provider_error", time.Since(requestStarted).Seconds(), nil)
+		}
+		if errors.Is(err, llm.ErrKinfraInput) {
+			writeOpenAIError(conn, 400, llm.ErrKinfraInput.Error(), "invalid_request_error", "bad_request", "input")
+			return
 		}
 		var inputLimit *llm.EmbeddingInputLimitError
 		if errors.As(err, &inputLimit) {
