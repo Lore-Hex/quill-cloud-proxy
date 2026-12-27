@@ -37,14 +37,23 @@ func TestPeanutIsolatedGateway(t *testing.T) {
 	if runtime.NumCPU() != 2 || runtime.GOMAXPROCS(0) != 2 {
 		t.Fatal("CPU reservation not effective")
 	}
+	for _, tc := range []struct{ model, native, endpoint string }{
+		{trustedrouter.PeanutModel, trustedrouter.PeanutNative, trustedrouter.PeanutEndpoint},
+		{trustedrouter.WalnutModel, trustedrouter.WalnutNative, trustedrouter.WalnutEndpoint},
+	} {
+		t.Run(tc.model, func(t *testing.T) { checkLocalGateway(t, tc.model, tc.native, tc.endpoint) })
+	}
+}
+
+func checkLocalGateway(t *testing.T, model, native, endpoint string) {
 	var auths, settles atomic.Int32
 	cp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/internal/gateway/authorize":
-			fmt.Fprintf(w, `{"data":{"authorization_id":"auth_%d","workspace_id":"ws_1","api_key_hash":"key_1","model":"%s","upstream_model":"%s","endpoint_id":"%s","provider":"trustedrouter","usage_type":"Credits","limit_usage_type":"Credits","route_candidates":[]}}`, auths.Add(1), trustedrouter.PeanutModel, trustedrouter.PeanutNative, trustedrouter.PeanutEndpoint)
+			fmt.Fprintf(w, `{"data":{"authorization_id":"auth_%d","workspace_id":"ws_1","api_key_hash":"key_1","model":"%s","upstream_model":"%s","endpoint_id":"%s","provider":"trustedrouter","usage_type":"Credits","limit_usage_type":"Credits","route_candidates":[]}}`, auths.Add(1), model, native, endpoint)
 		case "/internal/gateway/settle":
-			fmt.Fprintf(w, `{"data":{"settled":true,"generation_id":"gen_%d","cost_microdollars":1,"model":"%s","provider":"trustedrouter","region":"us-central1"}}`, settles.Add(1), trustedrouter.PeanutModel)
+			fmt.Fprintf(w, `{"data":{"settled":true,"generation_id":"gen_%d","cost_microdollars":1,"model":"%s","provider":"trustedrouter","region":"us-central1"}}`, settles.Add(1), model)
 		default:
 			w.WriteHeader(400)
 		}
@@ -72,7 +81,7 @@ func TestPeanutIsolatedGateway(t *testing.T) {
 	client := certs.Client()
 	client.Timeout = 20 * time.Second
 	for i, stream := range []bool{false, true} {
-		data := fmt.Sprintf(`{"model":"hixtube/peanut","max_tokens":64,"stream":%t,"messages":[{"role":"user","content":"Once upon a time"}],"provider":{"min_privacy":"trusted","allow_fallbacks":false,"data_collection":"deny"}}`, stream)
+		data := fmt.Sprintf(`{"model":"%s","max_tokens":64,"stream":%t,"messages":[{"role":"user","content":"Once upon a time"}],"provider":{"only":["hixtube"],"min_privacy":"trusted","allow_fallbacks":false,"data_collection":"deny"}}`, model, stream)
 		if stream {
 			data = strings.TrimSuffix(data, "}") + `,"stream_options":{"include_usage":true}}`
 		}
@@ -106,7 +115,7 @@ func TestPeanutIsolatedGateway(t *testing.T) {
 					Out int `json:"completion_tokens"`
 				}
 			}
-			if json.Unmarshal(raw, &f) != nil || (f.Model != "" && f.Model != trustedrouter.PeanutModel) {
+			if json.Unmarshal(raw, &f) != nil || (f.Model != "" && f.Model != model) {
 				t.Fatal("invalid model or frame")
 			}
 			if f.Usage.In > 0 {
@@ -151,7 +160,7 @@ func TestPeanutIsolatedGateway(t *testing.T) {
 			done = true
 		}
 		resp.Body.Close()
-		t.Logf("peanut stream=%t ticks=%d in=%d out=%d first=%v total=%v end=%t done=%t", stream, pieces, in, out, first, time.Since(start), ended, done)
+		t.Logf("local stream=%t ticks=%d in=%d out=%d first=%v total=%v end=%t done=%t", stream, pieces, in, out, first, time.Since(start), ended, done)
 		if !done || !ended || in < 1 || out < 1 || out > 64 || pieces < 1 || stream && out > 1 && pieces < 2 {
 			t.Fatal("invalid result")
 		}

@@ -1,0 +1,5 @@
+Hixtube Walnut: TinyBrainBot-53M-A9M-Hybrid-Instruct by nkthebass (Apache-2.0).
+Source: https://huggingface.co/nkthebass/tinybrainbot-53m-a9m-hybrid-instruct/resolve/f0edaa0cfe344629529f7dccd70faefe87ede06d/tinybrainbot-53m-a9m-hybrid-instruct-F16.gguf
+Source SHA-256: cc55255cb30b3eafe3ce14b4c5fd2d7939d949d56c13df3a95ba5d1fe0ecc613
+Modified by TrustedRouter: llama.cpp b13636 llama-quantize --pure Q4_0, one thread.
+Derived GGUF SHA-256: 9ebcd44e2fed8675f533b1edc87a81c68de0ff4e2a24ae6addaa4dcb00c9c568
