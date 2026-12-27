@@ -409,35 +409,57 @@ func TestVeniceQueueSendsOnlyTheSettingsVeniceLists(t *testing.T) {
 		"pixverse-c1-text-to-video":             {true, true, true},
 		"pixverse-c1-image-to-video":            {false, true, true},
 	}
-	checked := 0
+	yes, checked := true, map[string]bool{}
 	for _, model := range Models() {
-		requests := []*CreateRequest{{Model: model.ID, Prompt: "move"}}
-		if model.SupportsImage {
-			requests = append(requests, &CreateRequest{Model: model.ID, Prompt: "move", FrameImages: []FrameImage{{FrameType: "first_frame", ImageURL: "https://assets.example/frame.jpg"}}})
+		// BytePlus alone sells Seedance 2.0; Venice's list has no such model.
+		if model.DirectOnly || strings.HasPrefix(model.ID, "bytedance/seedance-2.0") {
+			continue
 		}
-		if model.SupportsReferences {
-			requests = append(requests, &CreateRequest{Model: model.ID, Prompt: "move", InputReferences: []InputReference{{Type: "image", URL: "https://assets.example/frame.jpg"}}})
+		plain := CreateRequest{Model: model.ID, Prompt: "move"}
+		full := CreateRequest{Model: model.ID, Prompt: "move", Resolution: model.DefaultResolution, AspectRatio: model.DefaultAspectRatio}
+		if model.SupportsAudio || model.AudioAlwaysOn {
+			full.GenerateAudio = &yes
+		} else {
+			full.GenerateAudio = new(bool)
 		}
-		for _, request := range requests {
-			_, queue, _, err := Resolve(request)
-			if err != nil {
-				continue // Not every model takes a text prompt alone.
+		for _, base := range []CreateRequest{plain, full} {
+			requests := []CreateRequest{base}
+			if model.SupportsImage {
+				withFrame := base
+				withFrame.FrameImages = []FrameImage{{FrameType: "first_frame", ImageURL: "https://assets.example/frame.jpg"}}
+				requests = append(requests, withFrame)
 			}
-			want, ok := venice[queue["model"].(string)]
-			if !ok {
-				continue // Venice does not sell it.
+			if model.SupportsReferences {
+				withReference := base
+				withReference.InputReferences = []InputReference{{Type: "image", URL: "https://assets.example/frame.jpg"}}
+				requests = append(requests, withReference)
 			}
-			checked++
-			_, aspect := queue["aspect_ratio"]
-			_, resolution := queue["resolution"]
-			_, audio := queue["audio"]
-			if aspect != want.aspect || resolution != want.resolution || audio && !want.audio {
-				t.Errorf("%s sends aspect_ratio=%v resolution=%v audio=%v, Venice lists %+v", queue["model"], aspect, resolution, audio, want)
+			for _, request := range requests {
+				_, queue, _, err := Resolve(&request)
+				if err != nil {
+					t.Errorf("%s: %v", model.ID, err)
+					continue
+				}
+				id := queue["model"].(string)
+				want, ok := venice[id]
+				if !ok {
+					t.Errorf("%s: Venice does not list %s", model.ID, id)
+					continue
+				}
+				checked[id] = true
+				_, aspect := queue["aspect_ratio"]
+				_, resolution := queue["resolution"]
+				_, audio := queue["audio"]
+				if aspect != want.aspect || resolution != want.resolution || audio && !want.audio {
+					t.Errorf("%s sends aspect_ratio=%v resolution=%v audio=%v, Venice lists %+v", id, aspect, resolution, audio, want)
+				}
 			}
 		}
 	}
-	if checked != len(venice) {
-		t.Errorf("checked %d of %d Venice models", checked, len(venice))
+	for id := range venice {
+		if !checked[id] {
+			t.Errorf("no request reached %s", id)
+		}
 	}
 }
 

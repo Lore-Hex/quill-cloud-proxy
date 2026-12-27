@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/auth"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/imagegen"
@@ -302,4 +303,45 @@ func TestNativeImageFailureSaysWhy(t *testing.T) {
 	if !strings.HasPrefix(out.String(), "HTTP/1.1 502 ") || strings.Contains(out.String(), "private") {
 		t.Fatalf("answer = %s", out.String())
 	}
+}
+
+func TestRefusedImageIsTheCallersErrorAndRefunded(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		answer := func(body string) (*http.Response, error) {
+			return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(body))}, nil
+		}
+		var refunds []map[string]any
+		control := &http.Client{Transport: imageRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			switch req.URL.Path {
+			case "/internal/gateway/authorize":
+				return answer(`{"data":{"authorization_id":"auth_bfl_image","workspace_id":"ws_image","api_key_hash":"hash_image","model":"black-forest-labs/flux-2-max","upstream_model":"flux-2-max","endpoint_id":"black-forest-labs/flux-2-max@bfl/prepaid","provider":"bfl","usage_type":"Credits","additional_cost_reservation_microdollars":73850,"route_candidates":[{"endpoint_id":"black-forest-labs/flux-2-max@bfl/prepaid","model":"black-forest-labs/flux-2-max","upstream_model":"flux-2-max","provider":"bfl","usage_type":"Credits"}]}}`)
+			case "/internal/gateway/refund":
+				var refund map[string]any
+				if err := json.NewDecoder(req.Body).Decode(&refund); err != nil {
+					t.Error(err)
+				}
+				refunds = append(refunds, refund)
+				return answer(`{"data":{"settled":true,"finalization_outcome":"refunded"}}`)
+			}
+			t.Errorf("unexpected %s %s", req.Method, req.URL)
+			return answer(`{}`)
+		})}
+		previous := imageProviderGateway
+		imageProviderGateway = imagegen.NewRegistry(imagegen.ProviderKeys{BFL: "managed-bfl"}, &http.Client{Transport: imageRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.Method == http.MethodPost {
+				return answer(`{"id":"job-one","polling_url":"https://api.bfl.ai/v1/get_result?id=job-one"}`)
+			}
+			return answer(`{"status":"Request Moderated","details":"private detail"}`)
+		})})
+		defer func() { imageProviderGateway = previous }()
+		var out bytes.Buffer
+		serveImages(t.Context(), &out, &imageTestLLM{}, []byte(`{"model":"black-forest-labs/flux-2-max","prompt":"red panda"}`),
+			trustedrouter.New("http://127.0.0.1:1", "internal", control), "smoke", nil, "native-bfl-one", requestAttributionHeaders{}, "req")
+		if len(refunds) != 1 || refunds[0]["error_type"] != "image_provider_job_refused" || refunds[0]["error_status"] != float64(400) {
+			t.Errorf("refunds = %#v", refunds)
+		}
+		if got := out.String(); !strings.HasPrefix(got, "HTTP/1.1 400 ") || !strings.Contains(got, "refused this request under its content rules") || strings.Contains(got, "private") {
+			t.Errorf("answer = %s", got)
+		}
+	})
 }
