@@ -16,13 +16,16 @@ import (
 // No client-supplied authorization ID, price, endpoint or sequence.
 type openKey struct{}
 type opening struct {
-	start time.Time
-	offer HeartbeatRequest
-	proof *openProof
-	used  atomic.Bool
+	repeatShape  [32]byte
+	repeatIssued atomic.Bool
+	start        time.Time
+	offer        HeartbeatRequest
+	proof        *openProof
+	used         atomic.Bool
 }
 type openProof struct {
 	HeartbeatResponse
+	RepeatWindowMS  int64          `json:"repeat_window_ms"`
 	AuthorizationID string         `json:"authorization_id"`
 	StartedAtMS     int64          `json:"started_at_ms"`
 	Endpoint        string         `json:"selected_endpoint_id"`

@@ -319,6 +319,16 @@ func (c *Client) authorizeAtDecodeSeamWithAdmission(
 		}
 		bootAuthHeader = bootAuth.HeaderValue()
 	}
+	if offerDelivery && bootAuthHeader != "" {
+		if permit := c.takePeanutRepeat(ctx, open, body, invocationNonce); permit != nil {
+			key, _ := body["idempotency_key"].(string)
+			if !invocation.claimPlan(key, nil) {
+				return nil, permit.Authority, idempotencyReplayConflict()
+			}
+			delivery, err := c.peanutPayment(open, permit.Grant, body, invocationNonce, permit.Authority)
+			return delivery, permit.Authority, err
+		}
+	}
 	var wire struct {
 		Data json.RawMessage `json:"data"`
 	}
