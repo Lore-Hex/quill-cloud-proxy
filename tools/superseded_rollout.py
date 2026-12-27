@@ -22,13 +22,16 @@ dispatch deploys exactly what was asked.
 
 `rescue` (the `rescue-skipped` job, run on pushes unless the run was
 cancelled) closes the gap a skip leaves: if this run did not skip and
-promoted no region (it failed at CI, build, trust publication, admission or
-its first canary), it re-runs the newest older run that yielded to this very
+promoted no region (it failed at CI, build, trust publication or its first
+canary), it re-runs the newest older run that yielded to this very
 run (each skip logs `train-yielded-to-run=<id>`) since the last rollout of
 any run, dispatches included. That re-run decides again, finds this run did
 not roll out, and deploys its own commit, which includes every older commit
 that yielded to this run. A cancelled run rescues nothing, so one cancel
-stops the chain.
+stops the chain. A run that stopped at `admit-cloud` rescues nothing either:
+every new image stops there until its digest is approved, and re-running that
+job ships this commit with every one that yielded to it. An older run would
+need the same approval, and while it runs it blocks this one's.
 """
 from __future__ import annotations
 
@@ -43,6 +46,8 @@ from collections.abc import Callable
 from typing import Any, NamedTuple
 
 LIVE = frozenset({"queued", "pending", "waiting", "requested", "in_progress"})
+# Where each new image waits for approval; the tests pin this job name too.
+ADMISSION_JOB = "admit-cloud"
 # The first promotion in a rollout: us-central1 re-enters canonical DNS on the
 # new image. Once it succeeds the newer commit serves, even if a later region
 # fails. tools/test_superseded_rollout.py pins this step name to the workflow.
@@ -279,6 +284,8 @@ def rescue(github: Any, workflow: str, run_id: int, sha: str, event: str,
         return "this run was cancelled; a cancel stops the train, nothing is re-run"
     if rolled_out(github, run_id):
         return "this run promoted at least one region; the commits that yielded to it are serving"
+    if latest_attempt(github.jobs(run_id)).get(ADMISSION_JOB, {}).get("conclusion") == "failure":
+        return "this run is built and waits at admission; re-running that job ships every commit that yielded to it"
     runs = github.runs(workflow)
     mine = next((r for r in runs if isinstance(r, dict) and r.get("id") == run_id), None)
     if mine is None or not isinstance(mine.get("run_number"), int):

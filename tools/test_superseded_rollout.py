@@ -38,6 +38,8 @@ PARTIAL = {"train": "success", "build-and-release": "success",
 CANARY_FAILED = {"train": "success", "build-and-release": "success",
                  "rollout": {"conclusion": "failure", "steps": [
                      {"name": train.PRIMARY_PROMOTION_STEP, "conclusion": "skipped"}]}}
+# Built, then stopped where every new image waits for approval.
+AT_ADMISSION = {"train": "success", "build-and-release": "success", "admit-cloud": "failure", "rollout": "skipped"}
 SKIPPED = {"train": "success", "build-and-release": "skipped", "rollout": "skipped"}
 
 
@@ -284,13 +286,26 @@ class RescueTests(unittest.TestCase):
                           yields=yields or {11: 12, 10: 12}, **kwargs)
 
     def test_successor_failing_before_any_promotion_reruns_the_newest_run_that_yielded(self):
-        # Build, trust publication, Batch grant and admission failures leave
-        # rollout skipped; a failed us-central1 canary fails it.
+        # Build, trust publication and Batch grant failures leave rollout skipped; a failed us-central1 canary fails it.
         for result in ("skipped", "failure", ""):
             with self.subTest(rollout=result):
                 github = self.github()
                 self.assertIn("re-ran run 11", rescue(github, rollout=result))
                 self.assertEqual(github.reruns, [11])
+
+    def test_a_run_waiting_for_approval_rescues_nothing(self):
+        # 2026-12-27: 7a847970 stopped at admission as every release does; the
+        # rescue re-ran a3919f55, which blocked the approval of a newer run.
+        github = self.github(jobs={11: SKIPPED, 10: SKIPPED, 9: ROLLED, 12: AT_ADMISSION})
+        self.assertIn("waits at admission", rescue(github, rollout="skipped"))
+        self.assertEqual(github.reruns, [])
+
+    def test_a_failure_after_approval_still_rescues(self):
+        # The latest attempt counts: approved on the second, then a failed canary.
+        github = self.github(jobs={11: SKIPPED, 10: SKIPPED, 9: ROLLED,
+                                   12: [AT_ADMISSION, {**CANARY_FAILED, "admit-cloud": "success"}]})
+        self.assertIn("re-ran run 11", rescue(github, rollout="failure"))
+        self.assertEqual(github.reruns, [11])
 
     def test_rolled_out_run_rescues_nothing(self):
         github = self.github()
@@ -690,6 +705,7 @@ class WorkflowTests(unittest.TestCase):
     def test_rescue_job_runs_after_any_outcome_of_a_push(self):
         rescue_job = self.jobs["rescue-skipped"]
         self.assertEqual(rescue_job["needs"], ["train", "rollout"])
+        self.assertIn(train.ADMISSION_JOB, self.jobs)
         self.assertIn("!cancelled()", rescue_job["if"])
         self.assertIn("github.event_name == 'push'", rescue_job["if"])
         self.assertEqual(rescue_job["permissions"], {"actions": "write", "contents": "read"})

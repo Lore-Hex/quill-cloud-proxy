@@ -2076,7 +2076,8 @@ jobs:
   # older run that yielded to this very run since the last rollout of any
   # run. That re-run decides again, finds this run did not roll out, and
   # deploys its own commit, which contains every older one that yielded
-  # here. A cancelled run rescues nothing, so one cancel stops the chain.
+  # here. A cancelled run rescues nothing, so one cancel stops the chain,
+  # nor does one that stopped at admit-cloud, where it waits for approval.
   rescue-skipped:
     needs: [train, rollout]
     if: ${{ !cancelled() && github.event_name == 'push' && github.repository == 'Lore-Hex/quill-cloud-proxy' }}
