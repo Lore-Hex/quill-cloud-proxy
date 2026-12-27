@@ -49,14 +49,14 @@ func TestFishStreamBounds(t *testing.T) {
 func TestFishExtraChunkBeforeTheAudio(t *testing.T) {
 	header, _ := hex.DecodeString("524946460000000057415645666d7420100000000100010044ac0000885801000200100066736877")
 	le := binary.LittleEndian
-	build := func(chunk, claimed int, audio []byte) []byte {
-		b := le.AppendUint32(append([]byte(nil), header...), uint32(claimed))
+	build := func(chunk, claimed uint32, audio []byte) []byte {
+		b := le.AppendUint32(append([]byte(nil), header...), claimed)
 		b = append(b, make([]byte, chunk)...)
 		b = append(b, "data\x00\xff\xff\xff"...)
-		le.PutUint32(b[4:], 0xffffff00+uint32(len(b)-8))
+		le.PutUint32(b[4:], 0xffffff00+44+chunk)
 		return append(b, audio...)
 	}
-	for _, size := range []int{0, 1, 94} {
+	for _, size := range []uint32{0, 1, 94, 300} {
 		b := build(size+size%2, size, []byte{1, 2, 3, 4})
 		start := len(b) - 4
 		if size == 94 && le.Uint32(b[4:]) != 0xffffff8a {

@@ -21,26 +21,27 @@ func finishFishWAV(b []byte) bool {
 		return false
 	}
 	le := binary.LittleEndian
-	at := 36
-	for at+8 < n && string(b[at:at+4]) != "data" {
-		size := int64(le.Uint32(b[at+4 : at+8]))
-		next := int64(at) + 8 + size + size%2
-		if string(b[at:at+4]) == "fmt " || next >= int64(n) {
+	length, at := uint32(n), uint32(36)
+	for at+8 < length && string(b[at:at+4]) != "data" {
+		size, room := le.Uint32(b[at+4:at+8]), length-at-8
+		if string(b[at:at+4]) == "fmt " || size >= room || size+size%2 >= room {
 			return false
 		}
-		at = int(next)
+		at += 8 + size + size%2
 	}
 	audio := at + 8
-	if audio >= n {
+	if audio >= length {
 		return false
 	}
 	riffSize, dataSize := b[4:8], b[at+4:audio]
-	if le.Uint32(dataSize) == 0xffffff00 && le.Uint32(riffSize) == 0xffffff00+uint32(audio-8) {
-		le.PutUint32(riffSize, uint32(n-8))
-		le.PutUint32(dataSize, uint32(n-audio))
+	// The placeholders agree with each other as 32-bit fields do: the file's
+	// size is the audio's plus everything before it, and may wrap.
+	if le.Uint32(dataSize) == 0xffffff00 && le.Uint32(riffSize) == 0xffffff00+at {
+		le.PutUint32(riffSize, length-8)
+		le.PutUint32(dataSize, length-audio)
 		return true
 	}
-	return le.Uint32(riffSize) == uint32(n-8) && le.Uint32(dataSize) == uint32(n-audio)
+	return le.Uint32(riffSize) == length-8 && le.Uint32(dataSize) == length-audio
 }
 
 // generateContent reports modality breakdowns rather than Interactions steps.
