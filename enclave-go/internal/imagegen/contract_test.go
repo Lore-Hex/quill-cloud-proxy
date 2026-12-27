@@ -120,6 +120,7 @@ func TestModelRegistryIsExactAndDefensivelyCopied(t *testing.T) {
 		"recraft/recraftv4_pro",
 		"riverflow/riverflow-2-fast",
 		"tencent/hy-image-v3.5-preview",
+		"tencent/hy-image-v3.5",
 		"tongyi-mai/z-image-turbo",
 		"tongyi-mai/z-image-turbo-tiling",
 		"x-ai/grok-imagine-image-2.0",

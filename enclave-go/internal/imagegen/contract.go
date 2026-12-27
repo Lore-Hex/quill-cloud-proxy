@@ -376,6 +376,7 @@ var modelSpecs = func() map[string]ModelSpec {
 		fixedSquareSpec("black-forest-labs/flux-3-1-image", "bfl", "flux-3.1-image", "png", map[string]int{"1k": 30_000}),
 		fixedSquareSpec("qwen/qwen-image-3", "alibaba", "qwen-image-3.0", "png", map[string]int{"1k": 24_754}),
 		fixedSquareSpec("tencent/hy-image-v3.5-preview", "tencent", "hy-image-v3.5-preview", "png", map[string]int{"1k": 24_000}),
+		fixedSquareSpec("tencent/hy-image-v3.5", "tencent", "hy-image-v3.5", "png", map[string]int{"1k": 24_000}),
 		fixedSquareSpec("qwen/qwen-image-3-pro", "alibaba", "qwen-image-3.0-pro", "png", map[string]int{"1k": 34_380}),
 		fixedSquareSpec("qwen/qwen-image-2.1-pro", "alibaba", "qwen-image-2.1-pro", "png", map[string]int{"1k": 35_333}),
 		fixedSquareSpec("qwen/qwen-image-2.1-turbo", "alibaba", "qwen-image-2.1-turbo", "png", map[string]int{"1k": 14_133}),
