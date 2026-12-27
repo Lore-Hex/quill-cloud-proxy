@@ -17,7 +17,7 @@ type providerPin map[pinTarget]struct{}
 
 // Only caller input admits public filter aliases. The authorization and the
 // actual dispatch must name a concrete, canonical provider, never a group.
-func withProviderPin(ctx context.Context, routing *qtypes.ProviderRouting, localEndpoint string) context.Context {
+func withProviderPin(ctx context.Context, routing *qtypes.ProviderRouting, peanut bool) context.Context {
 	if routing == nil || len(routing.Only) == 0 {
 		return ctx
 	}
@@ -27,11 +27,11 @@ func withProviderPin(ctx context.Context, routing *qtypes.ProviderRouting, local
 		target := pinTarget{provider: id}
 		// Only the explicit single-model request can name this local route.
 		// Do not alias the remote Hixtube pilot to the entire gateway.
-		if localEndpoint != "" {
+		if peanut {
 			if id != "hixtube" {
 				return
 			}
-			target.endpoint = localEndpoint
+			target.endpoint = PeanutEndpoint
 		}
 		_, allowed := parent[target]
 		if id != "" && (parent == nil || allowed) {
@@ -92,9 +92,9 @@ func pinAllowsRoute(ctx context.Context, provider, model, upstream, endpoint, us
 	if pin == nil {
 		return true
 	}
-	if LocalRoute(model, upstream, endpoint) {
-		_, ok := pin[pinTarget{provider: "hixtube", endpoint: endpoint}]
-		return ok && !hasKey && LocalIdentity(provider, model, upstream, endpoint, usage)
+	if model == PeanutModel || upstream == PeanutNative || endpoint == PeanutEndpoint {
+		_, ok := pin[pinTarget{provider: "hixtube", endpoint: PeanutEndpoint}]
+		return ok && !hasKey && PeanutIdentity(provider, model, upstream, endpoint, usage)
 	}
 	return ProviderPinAllows(ctx, provider)
 }
