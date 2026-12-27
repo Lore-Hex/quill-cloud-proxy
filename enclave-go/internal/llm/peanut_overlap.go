@@ -45,9 +45,6 @@ type peanutScheduler struct {
 
 var peanutCPU = peanutScheduler{start: startPeanut}
 
-// Share the single admission slot, never a speculative Peanut job.
-var walnutCPU = peanutScheduler{start: startWalnut}
-
 func (*multiClient) PreparePeanut(ctx context.Context, req *qtypes.OpenAIChatRequest, policy string) (context.Context, func()) {
 	// The head start runs before authorize, which is where the standard-only
 	// rule is applied.
@@ -140,7 +137,7 @@ func (s *peanutScheduler) claim(ctx context.Context, input []byte) (*peanutProce
 	select {
 	case peanutSlot <- struct{}{}:
 	default:
-		return nil, &upstreamerror.Error{Status: 429, Body: "Local inference is busy"}
+		return nil, &upstreamerror.Error{Status: 429, Body: "Peanut is busy"}
 	}
 	job, err := s.start(ctx, input)
 	if err != nil {
