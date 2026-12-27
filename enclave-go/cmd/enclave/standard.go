@@ -7,19 +7,24 @@ import (
 	"strings"
 )
 
-// alignedPathPrefix is the base path of the aligned-only API: a client sets
-// its base URL to https://<host>/v1/aligned and calls the usual routes below
-// it. Only models that keep their maker's safety training are listed and
-// served there.
-const alignedPathPrefix = "/v1/aligned/"
+// standardPathPrefix is the base path of the standard-only API: a client sets
+// its base URL to https://<host>/v1/standard and calls the usual routes below
+// it. Models whose refusals were removed are neither listed nor served there.
+const standardPathPrefix = "/v1/standard/"
 
-// alignedRoute maps a path below the aligned-only base to the route that
+// oldStandardPathPrefix is the name the path had on its first day.
+const oldStandardPathPrefix = "/v1/aligned/"
+
+// standardRoute maps a path below the standard-only base to the route that
 // serves it. It is an explicit list: a new API has to show that the rule
 // reaches its model choice before it is offered here.
-func alignedRoute(method, path string) (route string, aligned, ok bool) {
-	rest, aligned := strings.CutPrefix(path, alignedPathPrefix)
-	if !aligned {
-		return path, path == strings.TrimSuffix(alignedPathPrefix, "/"), false
+func standardRoute(method, path string) (route string, standard, ok bool) {
+	rest, standard := strings.CutPrefix(path, standardPathPrefix)
+	if !standard {
+		rest, standard = strings.CutPrefix(path, oldStandardPathPrefix)
+	}
+	if !standard {
+		return path, path == "/v1/standard" || path == "/v1/aligned", false
 	}
 	serves := "POST"
 	switch route = "/v1/" + rest; route {
@@ -35,11 +40,11 @@ func alignedRoute(method, path string) (route string, aligned, ok bool) {
 	return path, true, false
 }
 
-// filterAlignedModels keeps the rows of a public model list that the control
-// plane marks as aligned, and in a routing pool's row the members it marks. A
+// filterStandardModels keeps the rows of a public model list that the control
+// plane marks as standard, and in a routing pool's row the members it marks. A
 // list without one such row is an error, never an empty or a complete list: it
 // comes from a control plane without the mark.
-func filterAlignedModels(body []byte) ([]byte, error) {
+func filterStandardModels(body []byte) ([]byte, error) {
 	var envelope map[string]json.RawMessage
 	if err := json.Unmarshal(body, &envelope); err != nil {
 		return nil, err
@@ -49,28 +54,28 @@ func filterAlignedModels(body []byte) ([]byte, error) {
 		return nil, err
 	}
 	kept := make([]json.RawMessage, 0, len(rows))
-	aligned := make(map[string]bool, len(rows))
+	standard := make(map[string]bool, len(rows))
 	for _, row := range rows {
 		var model struct {
 			ID            string `json:"id"`
 			TrustedRouter struct {
-				Aligned bool `json:"aligned"`
+				Standard bool `json:"standard"`
 			} `json:"trustedrouter"`
 		}
 		if err := json.Unmarshal(row, &model); err != nil {
 			return nil, err
 		}
-		if model.TrustedRouter.Aligned {
+		if model.TrustedRouter.Standard {
 			kept = append(kept, row)
-			aligned[model.ID] = true
+			standard[model.ID] = true
 		}
 	}
 	if len(kept) == 0 {
-		return nil, fmt.Errorf("model list marks no model as aligned")
+		return nil, fmt.Errorf("model list marks no model as standard")
 	}
 	for i, row := range kept {
 		var err error
-		if kept[i], err = keepAlignedMembers(row, aligned); err != nil {
+		if kept[i], err = keepStandardMembers(row, standard); err != nil {
 			return nil, err
 		}
 	}
@@ -82,9 +87,9 @@ func filterAlignedModels(body []byte) ([]byte, error) {
 	return json.Marshal(envelope)
 }
 
-// keepAlignedMembers drops the pool members that the aligned list does not
+// keepStandardMembers drops the pool members that the standard list does not
 // offer. Requests never reach them, so the list must not name them.
-func keepAlignedMembers(row json.RawMessage, aligned map[string]bool) (json.RawMessage, error) {
+func keepStandardMembers(row json.RawMessage, standard map[string]bool) (json.RawMessage, error) {
 	var model, details map[string]json.RawMessage
 	if err := json.Unmarshal(row, &model); err != nil {
 		return nil, err
@@ -101,7 +106,7 @@ func keepAlignedMembers(row json.RawMessage, aligned map[string]bool) (json.RawM
 	if len(members) == 0 {
 		return row, nil
 	}
-	members = slices.DeleteFunc(members, func(id string) bool { return !aligned[id] })
+	members = slices.DeleteFunc(members, func(id string) bool { return !standard[id] })
 	var err error
 	if details["auto_candidates"], err = json.Marshal(members); err != nil {
 		return nil, err

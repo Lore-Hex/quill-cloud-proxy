@@ -853,8 +853,8 @@ func providerRouteMemoryKey(ctx context.Context, bearer, routeType string, req *
 		// A sealed item is offered fewer routes than an ordinary request with
 		// the same policy, so neither goes by what the other one met.
 		Sealed bool `json:"sealed_item,omitempty"`
-		// The same holds for an aligned-only request.
-		Aligned bool `json:"aligned_only,omitempty"`
+		// The same holds for a standard-only request.
+		Standard bool `json:"standard_only,omitempty"`
 	}{
 		Version:        1,
 		Credential:     credential,
@@ -873,7 +873,7 @@ func providerRouteMemoryKey(ctx context.Context, bearer, routeType string, req *
 		HostedTools:    req.AdditionalCostReservationMicrodollars > 0,
 	}
 	_, _, policy.Sealed = trustedrouter.SealedItem(ctx)
-	policy.Aligned = trustedrouter.AlignedOnly(ctx)
+	policy.Standard = trustedrouter.StandardOnly(ctx)
 	encoded, err := json.Marshal(policy)
 	if err != nil {
 		return ""
