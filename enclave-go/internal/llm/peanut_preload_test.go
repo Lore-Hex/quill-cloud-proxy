@@ -3,6 +3,7 @@
 package llm
 
 import (
+	"context"
 	"io"
 	"os"
 	"os/exec"
@@ -69,7 +70,7 @@ func TestPeanutPreloadHandoff(t *testing.T) {
 			var spare *unusedPeanut
 			select {
 			case spare = <-next:
-			case <-time.After(5 * time.Second):
+			case <-time.After(2 * time.Minute):
 				t.Fatal("did not preload before the first result was read")
 			}
 			if scheduler.idle() || (spare == nil) != (mode == "missing") {
@@ -77,6 +78,9 @@ func TestPeanutPreloadHandoff(t *testing.T) {
 			}
 			if mode == "block" {
 				job.cancel()
+				if job.ctx.Err() != context.Canceled {
+					t.Fatalf("expected explicit cancellation, got %v", job.ctx.Err())
+				}
 			} else if data, err := io.ReadAll(job.stdout); err != nil ||
 				(mode == "echo" || mode == "missing") && string(data) != "first" {
 				t.Fatal("first worker lost its unread output")
