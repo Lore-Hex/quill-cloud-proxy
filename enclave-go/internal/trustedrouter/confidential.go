@@ -97,7 +97,7 @@ func ValidateConfidentialRouting(provider *qtypes.ProviderRouting) *ControlPlane
 }
 
 func validateConfidentialAuthorization(ctx context.Context, authorization *Authorization) *ControlPlaneError {
-	if err := validateAlignedAuthorization(ctx, authorization); err != nil {
+	if err := validateStandardAuthorization(ctx, authorization); err != nil {
 		return err
 	}
 	if !validPeanutAuthorization(authorization) {

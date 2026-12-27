@@ -4,6 +4,7 @@
 #include "llama.h"
 #include "utf8.h"
 #include <arpa/inet.h>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <grp.h>
@@ -101,6 +102,12 @@ int main() {
     }
     auto batch = llama_batch_get_one(tokens.data(), n);
     send_word(n);
+    // Match the reader's grouping to avoid waking the gateway on every
+    // decoded token. Flush each piece until the first complete character.
+    using Clock = std::chrono::steady_clock;
+    auto flushed = Clock::now();
+    uint32_t buffered = 0;
+    bool visible = false;
     for (uint32_t i = 0; i < limit; ++i) {
         if (llama_decode(ctx, batch) != 0) return 1;
         filter.remaining = limit - i - 1;
@@ -115,7 +122,14 @@ int main() {
         if (size <= 0 || size > int(sizeof(piece))) return 1;
         if (!filter.prefix.append(piece, size, filter.remaining)) return 1;
         send_word(size);
-        if (fwrite(piece, 1, size, stdout) != size || fflush(stdout)) return 1;
+        if (fwrite(piece, 1, size, stdout) != size) return 1;
+        auto now = Clock::now();
+        if (!visible || ++buffered >= 4 || now - flushed >= std::chrono::milliseconds(8)) {
+            if (fflush(stdout)) return 1;
+            visible = !filter.prefix.left || visible;
+            buffered = 0;
+            flushed = now;
+        }
         batch = llama_batch_get_one(tokens.data(), 1);
     }
     send_word(UINT32_MAX); // length stop

@@ -984,19 +984,19 @@ func serveOneRequest(
 		writeError(conn, 400, err.Error())
 		return
 	}
-	if route, aligned, ok := alignedRoute(method, routePath); aligned {
+	if route, standard, ok := standardRoute(method, routePath); standard {
 		// The route a request is counted under is the one that serves it.
 		requestRoute = route
 		if !ok {
-			writeOpenAIError(conn, 404, "This operation is not available below /v1/aligned.", "invalid_request_error", "not_found", "")
+			writeOpenAIError(conn, 404, "This operation is not available below /v1/standard.", "invalid_request_error", "not_found", "")
 			return
 		}
 		if !trGateway.Enabled() {
-			writeOpenAIError(conn, 503, "The aligned-only model rule is unavailable.", "server_error", "aligned_route_unavailable", "")
+			writeOpenAIError(conn, 503, "The standard-only model rule is unavailable.", "server_error", "standard_route_unavailable", "")
 			return
 		}
 		routePath = route
-		ctx = trustedrouter.WithAlignedOnly(ctx)
+		ctx = trustedrouter.WithStandardOnly(ctx)
 	}
 	strictProtocol, hybrid := pqSocket(statsConn.Conn)
 	strictAlias := strings.HasPrefix(routePath, "/v1/pq/")
@@ -1060,9 +1060,9 @@ func serveOneRequest(
 			// billingBackoffHeaderGroups documents every extracted validation /
 			// authorize input and the transport/random exclusions from this key.
 			billingRoute := routePath
-			if trustedrouter.AlignedOnly(ctx) {
+			if trustedrouter.StandardOnly(ctx) {
 				// The same body can have other candidates, at other prices.
-				billingRoute = alignedPathPrefix + routePath
+				billingRoute = standardPathPrefix + routePath
 			}
 			billingKey = trustedrouter.NewBillingBackoffKey(requestIdentity.credentialFingerprint, method, billingRoute, body, billingBackoffHeaderGroups(attribution, confidential)...)
 			idempotent := billingBackoffIdempotent(idempotencyKey, body)
@@ -1768,8 +1768,8 @@ func serveOneRequest(
 				!attribution.IdempotencyPresent && req.IdempotencyKey == "" && !req.RampartApplied &&
 				!req.InferenceReceipt.Requested && !trustedrouter.HasAuctionGrant(ctx) && stageDConfigFromEnv().usageHeartbeat {
 				ctx = trGateway.WithPeanutOpening(ctx, requestStarted, trustedrouter.EstimateInputTokens(&req))
-				// One recent successful call permits a bounded head start for
-				// this credential and policy. Output remains in the worker pipe.
+				// Bounded local work can overlap authorization. A cold start
+				// needs an idle worker; output stays in the pipe until dispatch.
 				if local, ok := br.(interface {
 					PreparePeanut(context.Context, *types.OpenAIChatRequest, string) (context.Context, func())
 				}); ok && routeMemoryKey != "" {

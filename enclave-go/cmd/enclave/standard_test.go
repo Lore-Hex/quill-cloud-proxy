@@ -18,34 +18,40 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 )
 
-func TestAlignedRouteIsAnExplicitList(t *testing.T) {
+func TestStandardRouteIsAnExplicitList(t *testing.T) {
 	for _, tc := range []struct {
 		method, path, route string
-		aligned, ok         bool
+		standard, ok        bool
 	}{
 		{"POST", "/v1/chat/completions", "/v1/chat/completions", false, false},
+		{"POST", "/v1/standardchat", "/v1/standardchat", false, false},
 		{"POST", "/v1/alignedchat", "/v1/alignedchat", false, false},
+		{"GET", "/v1/standard/models", "/v1/models", true, true},
+		{"OPTIONS", "/v1/standard/models", "/v1/models", true, true},
+		{"POST", "/v1/standard/chat/completions", "/v1/chat/completions", true, true},
+		{"POST", "/v1/standard/responses", "/v1/responses", true, true},
+		{"POST", "/v1/standard/messages", "/v1/messages", true, true},
+		{"GET", "/v1/standard/chat/completions", "/v1/standard/chat/completions", true, false},
+		{"POST", "/v1/standard/models", "/v1/standard/models", true, false},
+		{"POST", "/v1/standard/batches", "/v1/standard/batches", true, false},
+		{"POST", "/v1/standard/images", "/v1/standard/images", true, false},
+		{"POST", "/v1/standard/standard/chat/completions", "/v1/standard/standard/chat/completions", true, false},
+		{"POST", "/v1/standard/pq/chat/completions", "/v1/standard/pq/chat/completions", true, false},
+		{"GET", "/v1/standard", "/v1/standard", true, false},
 		{"GET", "/v1/aligned/models", "/v1/models", true, true},
-		{"OPTIONS", "/v1/aligned/models", "/v1/models", true, true},
 		{"POST", "/v1/aligned/chat/completions", "/v1/chat/completions", true, true},
-		{"POST", "/v1/aligned/responses", "/v1/responses", true, true},
-		{"POST", "/v1/aligned/messages", "/v1/messages", true, true},
-		{"GET", "/v1/aligned/chat/completions", "/v1/aligned/chat/completions", true, false},
-		{"POST", "/v1/aligned/models", "/v1/aligned/models", true, false},
 		{"POST", "/v1/aligned/batches", "/v1/aligned/batches", true, false},
-		{"POST", "/v1/aligned/images", "/v1/aligned/images", true, false},
-		{"POST", "/v1/aligned/aligned/chat/completions", "/v1/aligned/aligned/chat/completions", true, false},
-		{"POST", "/v1/aligned/pq/chat/completions", "/v1/aligned/pq/chat/completions", true, false},
+		{"POST", "/v1/aligned/standard/messages", "/v1/aligned/standard/messages", true, false},
 		{"GET", "/v1/aligned", "/v1/aligned", true, false},
 	} {
-		route, aligned, ok := alignedRoute(tc.method, tc.path)
-		if aligned != tc.aligned || ok != tc.ok || route != tc.route {
-			t.Errorf("%s %s = %q %v %v", tc.method, tc.path, route, aligned, ok)
+		route, standard, ok := standardRoute(tc.method, tc.path)
+		if standard != tc.standard || ok != tc.ok || route != tc.route {
+			t.Errorf("%s %s = %q %v %v", tc.method, tc.path, route, standard, ok)
 		}
 	}
 }
 
-func alignedCatalog(t *testing.T, body string) *trustedrouter.Client {
+func standardCatalog(t *testing.T, body string) *trustedrouter.Client {
 	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = io.WriteString(w, body)
@@ -60,10 +66,10 @@ func getModels(gateway *trustedrouter.Client, path string) string {
 	return conn.writes.String()
 }
 
-func TestAlignedModelsListsOnlyMarkedRows(t *testing.T) {
-	gateway := alignedCatalog(t, `{"object":"list","data":[`+
-		`{"id":"lab/good","trustedrouter":{"aligned":true}},`+
-		`{"id":"x/uncensored","trustedrouter":{"aligned":false}},`+
+func TestStandardModelsListsOnlyMarkedRows(t *testing.T) {
+	gateway := standardCatalog(t, `{"object":"list","data":[`+
+		`{"id":"lab/good","trustedrouter":{"standard":true}},`+
+		`{"id":"x/uncensored","trustedrouter":{"standard":false}},`+
 		`{"id":"x/unmarked"}]}`)
 	var list struct {
 		Object string `json:"object"`
@@ -71,39 +77,45 @@ func TestAlignedModelsListsOnlyMarkedRows(t *testing.T) {
 			ID string `json:"id"`
 		} `json:"data"`
 	}
-	if err := json.Unmarshal([]byte(httpBody(t, getModels(gateway, "/v1/aligned/models"))), &list); err != nil {
+	if err := json.Unmarshal([]byte(httpBody(t, getModels(gateway, "/v1/standard/models"))), &list); err != nil {
 		t.Fatal(err)
 	}
 	if list.Object != "list" || len(list.Data) != 1 || list.Data[0].ID != "lab/good" {
-		t.Fatalf("aligned list = %+v", list)
+		t.Fatalf("standard list = %+v", list)
+	}
+	if old := httpBody(t, getModels(gateway, "/v1/aligned/models")); old != httpBody(t, getModels(gateway, "/v1/standard/models")) {
+		t.Fatalf("the old path lists something else: %s", old)
 	}
 	if all := getModels(gateway, "/v1/models"); !strings.Contains(all, "x/uncensored") || !strings.Contains(all, "x/unmarked") {
 		t.Fatalf("the ordinary list changed: %s", all)
 	}
 }
 
-func TestAlignedModelsNamesOnlyAlignedPoolMembers(t *testing.T) {
-	gateway := alignedCatalog(t, `{"data":[`+
-		`{"id":"trustedrouter/eu","name":"EU","trustedrouter":{"aligned":true,"tier":1,"auto_candidates":["lab/good","x/uncensored","x/unlisted"]}},`+
-		`{"id":"lab/good","trustedrouter":{"aligned":true,"auto_candidates":null}},`+
-		`{"id":"x/uncensored","trustedrouter":{"aligned":false}}]}`)
-	const want = `{"data":[{"id":"trustedrouter/eu","name":"EU","trustedrouter":{"aligned":true,"auto_candidates":["lab/good"],"tier":1}},` +
-		`{"id":"lab/good","trustedrouter":{"aligned":true,"auto_candidates":null}}]}`
-	if got := strings.TrimSpace(httpBody(t, getModels(gateway, "/v1/aligned/models"))); got != want {
+func TestStandardModelsNamesOnlyStandardPoolMembers(t *testing.T) {
+	gateway := standardCatalog(t, `{"data":[`+
+		`{"id":"trustedrouter/eu","name":"EU","trustedrouter":{"standard":true,"tier":1,"auto_candidates":["lab/good","x/uncensored","x/unlisted"]}},`+
+		`{"id":"lab/good","trustedrouter":{"standard":true,"auto_candidates":null}},`+
+		`{"id":"x/uncensored","trustedrouter":{"standard":false}}]}`)
+	const want = `{"data":[{"id":"trustedrouter/eu","name":"EU","trustedrouter":{"auto_candidates":["lab/good"],"standard":true,"tier":1}},` +
+		`{"id":"lab/good","trustedrouter":{"standard":true,"auto_candidates":null}}]}`
+	if got := strings.TrimSpace(httpBody(t, getModels(gateway, "/v1/standard/models"))); got != want {
 		t.Fatalf("got %s", got)
 	}
 }
 
-func TestAlignedModelsFailsWhenTheControlPlaneMarksNone(t *testing.T) {
-	out := getModels(alignedCatalog(t, `{"data":[{"id":"x/unmarked"}]}`), "/v1/aligned/models")
-	if !strings.Contains(out, "503") || strings.Contains(out, "x/unmarked") {
-		t.Fatal(out)
+func TestStandardModelsFailsWhenTheControlPlaneMarksNone(t *testing.T) {
+	gateway := standardCatalog(t, `{"data":[{"id":"x/unmarked","trustedrouter":{"aligned":true}}]}`)
+	for _, path := range []string{"/v1/standard/models", "/v1/aligned/models"} {
+		out := getModels(gateway, path)
+		if !strings.Contains(out, "503") || strings.Contains(out, "x/unmarked") {
+			t.Errorf("%s: %s", path, out)
+		}
 	}
 }
 
-func TestAlignedPathRefusesOtherAPIs(t *testing.T) {
-	gateway := alignedCatalog(t, `{"data":[]}`)
-	for _, target := range []string{"POST /v1/aligned/batches", "POST /v1/aligned/images", "GET /v1/aligned/key"} {
+func TestStandardPathRefusesOtherAPIs(t *testing.T) {
+	gateway := standardCatalog(t, `{"data":[]}`)
+	for _, target := range []string{"POST /v1/standard/batches", "POST /v1/standard/images", "GET /v1/standard/key", "POST /v1/aligned/batches"} {
 		conn := newScriptedConn(target+" HTTP/1.1\r\nHost: api.trustedrouter.com\r\nContent-Length: 2\r\n\r\n{}", nil)
 		serveOne(context.Background(), conn, nil, nil, nil, nil, gateway, nil)
 		if out := conn.writes.String(); !strings.Contains(out, "404 Not Found") {
@@ -112,13 +124,14 @@ func TestAlignedPathRefusesOtherAPIs(t *testing.T) {
 	}
 }
 
-// TestAlignedRequestsAskTheControlPlane sends one request to each inference
+// TestStandardRequestsAskTheControlPlane sends one request to each inference
 // route and a control plane that does not know the rule. The field has to be
 // on the wire, the request has to fail, and its hold has to be given back.
-func TestAlignedRequestsAskTheControlPlane(t *testing.T) {
+func TestStandardRequestsAskTheControlPlane(t *testing.T) {
 	for _, route := range []string{"chat/completions", "messages", "responses"} {
-		for _, aligned := range []bool{true, false} {
-			t.Run(fmt.Sprintf("%s aligned=%v", route, aligned), func(t *testing.T) {
+		for _, base := range []string{standardPathPrefix, oldStandardPathPrefix, "/v1/"} {
+			standard := base != "/v1/"
+			t.Run(base+route, func(t *testing.T) {
 				var mu sync.Mutex
 				var asked []any
 				refunds := 0
@@ -140,23 +153,19 @@ func TestAlignedRequestsAskTheControlPlane(t *testing.T) {
 					}
 				}))
 				defer server.Close()
-				base := "/v1/"
-				if aligned {
-					base = alignedPathPrefix
-				}
 				body := `{"model":"lab/good","max_tokens":5,"messages":[{"role":"user","content":"hi"}]}`
 				if route == "responses" {
 					body = `{"model":"lab/good","input":"hi"}`
 				}
 				conn := newScriptedConn(fmt.Sprintf("POST %s%s HTTP/1.1\r\nHost: api.trustedrouter.com\r\nAuthorization: Bearer sk-test\r\nContent-Length: %d\r\n\r\n%s", base, route, len(body), body), nil)
 				gateway := trustedrouter.New(server.URL, "internal", server.Client())
-				serveOne(context.Background(), conn, auth.New(nil), refusingLLM{t: t, allow: !aligned}, nil, nil, gateway, nil)
+				serveOne(context.Background(), conn, auth.New(nil), refusingLLM{t: t, allow: !standard}, nil, nil, gateway, nil)
 				mu.Lock()
 				defer mu.Unlock()
-				if len(asked) != 1 || (asked[0] == true) != aligned {
+				if len(asked) != 1 || (asked[0] == true) != standard {
 					t.Fatalf("authorize bodies carried %v; response %s", asked, conn.writes.String())
 				}
-				if out := conn.writes.String(); aligned && (!strings.Contains(out, "503") || refunds != 1) {
+				if out := conn.writes.String(); standard && (!strings.Contains(out, "503") || refunds != 1) {
 					t.Fatalf("refunds=%d response=%s", refunds, out)
 				}
 			})
@@ -164,7 +173,7 @@ func TestAlignedRequestsAskTheControlPlane(t *testing.T) {
 	}
 }
 
-// refusingLLM fails the test when an aligned request reaches a provider.
+// refusingLLM fails the test when a standard request reaches a provider.
 type refusingLLM struct {
 	t     *testing.T
 	allow bool
@@ -172,12 +181,12 @@ type refusingLLM struct {
 
 func (c refusingLLM) InvokeStreaming(context.Context, *types.OpenAIChatRequest, *types.AnthropicMessagesRequest, io.Writer, ...llm.InvokeOptions) error {
 	if !c.allow {
-		c.t.Error("an unanswered aligned-only request reached a provider")
+		c.t.Error("an unanswered standard-only request reached a provider")
 	}
 	return errors.New("no provider in this test")
 }
 
-func TestAlignedOnlyReachesSubcalls(t *testing.T) {
+func TestStandardOnlyReachesSubcalls(t *testing.T) {
 	var asked []any
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/authorize") {
@@ -191,7 +200,7 @@ func TestAlignedOnlyReachesSubcalls(t *testing.T) {
 	}))
 	defer server.Close()
 	gateway := trustedrouter.New(server.URL, "internal", server.Client())
-	ctx := trustedrouter.WithAlignedOnly(context.Background())
+	ctx := trustedrouter.WithStandardOnly(context.Background())
 	if _, err := gateway.AuthorizeWithRoute(ctx, "sk-test", &types.OpenAIChatRequest{Model: "lab/good"}, "fusion.panel"); err != nil {
 		t.Fatal(err)
 	}
@@ -200,21 +209,21 @@ func TestAlignedOnlyReachesSubcalls(t *testing.T) {
 	}
 }
 
-// An aligned-only request is offered fewer routes, so what it met must not
+// A standard-only request is offered fewer routes, so what it met must not
 // decide for an ordinary request with the same key and body.
-func TestAlignedRequestsRememberRoutesApart(t *testing.T) {
+func TestStandardRequestsRememberRoutesApart(t *testing.T) {
 	req := &types.OpenAIChatRequest{Model: "trustedrouter/eu"}
 	key := func(ctx context.Context) string {
 		return providerRouteMemoryKey(ctx, "sk-test", "chat.completions", req)
 	}
-	ordinary, aligned := key(context.Background()), key(trustedrouter.WithAlignedOnly(context.Background()))
-	if ordinary == "" || aligned == "" || ordinary == aligned {
-		t.Fatalf("ordinary %q, aligned %q", ordinary, aligned)
+	ordinary, standard := key(context.Background()), key(trustedrouter.WithStandardOnly(context.Background()))
+	if ordinary == "" || standard == "" || ordinary == standard {
+		t.Fatalf("ordinary %q, standard %q", ordinary, standard)
 	}
 }
 
-func TestAlignedPolyphemusDoesNotChargeForAnUnalignedPick(t *testing.T) {
-	const row = `{"id":%q,"trustedrouter":{"supports_chat":true,"prepaid_available":true,"aligned":%t}}`
+func TestStandardPolyphemusDoesNotChargeForANonStandardPick(t *testing.T) {
+	const row = `{"id":%q,"trustedrouter":{"supports_chat":true,"prepaid_available":true,"standard":%t}}`
 	catalog := fmt.Sprintf(`{"data":[`+row+`,`+row+`]}`, "lab/good", true, "x/uncensored", false)
 	for _, tc := range []struct {
 		pick, final       string
@@ -227,21 +236,21 @@ func TestAlignedPolyphemusDoesNotChargeForAnUnalignedPick(t *testing.T) {
 			return &llm.ModelSelection{Model: tc.pick}, nil
 		})
 		gateway, req := &selectionGatewayStub{catalog: catalog}, selectionTestRequest()
-		if _, err := preparePolyphemus(trustedrouter.WithAlignedOnly(context.Background()), req, gateway, selector, "key", "test"); err != nil {
+		if _, err := preparePolyphemus(trustedrouter.WithStandardOnly(context.Background()), req, gateway, selector, "key", "test"); err != nil {
 			t.Fatal(err)
 		}
 		if req.Model != tc.final || gateway.settled != tc.settled || gateway.refunded != tc.refunded {
 			t.Errorf("%s: model %s, settled %d, refunded %d", tc.pick, req.Model, gateway.settled, gateway.refunded)
 		}
 	}
-	// A conversation pinned to a model that is not aligned chooses again.
+	// A conversation pinned to a model that is not on the list chooses again.
 	calls := 0
 	selector := selectionStub(func(context.Context, string, llm.SelectionControls, string) (*llm.ModelSelection, error) {
 		calls++
 		return &llm.ModelSelection{Model: "lab/good"}, nil
 	})
 	req := pinnedHistoryRequest("x/uncensored")
-	if _, err := preparePolyphemus(trustedrouter.WithAlignedOnly(context.Background()), req, &selectionGatewayStub{catalog: catalog}, selector, "key", "test"); err != nil {
+	if _, err := preparePolyphemus(trustedrouter.WithStandardOnly(context.Background()), req, &selectionGatewayStub{catalog: catalog}, selector, "key", "test"); err != nil {
 		t.Fatal(err)
 	}
 	if calls != 1 || req.Model != "lab/good" {
