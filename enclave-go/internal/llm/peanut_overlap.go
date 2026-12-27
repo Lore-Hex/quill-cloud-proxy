@@ -50,22 +50,43 @@ type previewBudget struct {
 
 type peanutScheduler struct {
 	*previewBudget
-	idle  func() bool // only inspect after acquiring peanutSlot
-	start func(context.Context, []byte) (*peanutProcess, error)
+	walnut bool
+	idle   func() bool // only inspect after acquiring peanutSlot
+	start  func(context.Context, []byte) (*peanutProcess, error)
 }
 
 // Separate unused processes, one CPU slot and preview budget. An authorized
 // call can preempt the other model's speculative work but cannot adopt it.
 var localPreview previewBudget
-var peanutCPU = peanutScheduler{previewBudget: &localPreview, start: startPeanut}
-var walnutCPU = peanutScheduler{previewBudget: &localPreview, start: startWalnut}
+var peanutCPU = newLocalScheduler(false)
+var walnutCPU = newLocalScheduler(true)
+
+func newLocalScheduler(walnut bool) *peanutScheduler {
+	s := &peanutScheduler{previewBudget: &localPreview, walnut: walnut}
+	s.start = s.startCold
+	return s
+}
+
+// Preview and authorized dispatch must choose the same enabled worker.
+func localCPU(model string) *peanutScheduler {
+	switch {
+	case peanutEnabled && model == trustedrouter.PeanutModel:
+		return peanutCPU
+	case peanutEnabled && walnutEnabled && model == trustedrouter.WalnutModel:
+		return walnutCPU
+	default:
+		return nil
+	}
+}
 
 func (*multiClient) PreparePeanut(ctx context.Context, req *qtypes.OpenAIChatRequest, policy string) (context.Context, func()) {
 	// The head start runs before authorize, which is where the standard-only
 	// rule is applied.
-	if !peanutEnabled || trustedrouter.StandardOnly(ctx) || policy == "" || req == nil || !req.Stream || len(req.Models) != 0 ||
-		trustedrouter.LocalEndpoint(req.Model) == "" || (req.Model == trustedrouter.WalnutModel && !walnutEnabled) ||
-		trustedrouter.ValidateHostRouting(ctx, req.Provider) != nil ||
+	if req == nil || !req.Stream || len(req.Models) != 0 || trustedrouter.StandardOnly(ctx) || policy == "" {
+		return ctx, func() {}
+	}
+	cpu := localCPU(req.Model)
+	if cpu == nil || trustedrouter.ValidateHostRouting(ctx, req.Provider) != nil ||
 		!trustedrouter.PrivateEndpointDispatchAllowed(ctx, "trustedrouter", req.Model,
 			trustedrouter.LocalNative(req.Model), trustedrouter.LocalEndpoint(req.Model), "Credits", false) {
 		return ctx, func() {}
@@ -73,10 +94,6 @@ func (*multiClient) PreparePeanut(ctx context.Context, req *qtypes.OpenAIChatReq
 	input, _, err := peanutInput(req)
 	if err != nil || len(input) > 2048 {
 		return ctx, func() {}
-	}
-	cpu := &peanutCPU
-	if req.Model == trustedrouter.WalnutModel {
-		cpu = &walnutCPU
 	}
 	return cpu.prepare(ctx, policy, input, len(input) <= 1024 && peanutColdEligible(req.Provider))
 }

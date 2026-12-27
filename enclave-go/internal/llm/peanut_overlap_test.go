@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -18,13 +19,36 @@ import (
 	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 )
 
+func TestLocalWorkerSelection(t *testing.T) {
+	old, oldW := peanutEnabled, walnutEnabled
+	defer func() { peanutEnabled, walnutEnabled = old, oldW }()
+	peanutEnabled, walnutEnabled = true, true
+	for model, args := range map[string][]string{
+		trustedrouter.PeanutModel: {"/peanut"},
+		trustedrouter.WalnutModel: {"/peanut", "walnut"},
+	} {
+		cmd := localCPU(model).command(t.Context())
+		if !slices.Equal(cmd.Args, args) || cmd.Env == nil || len(cmd.Env) != 0 {
+			t.Fatalf("wrong command or inherited environment for %s", model)
+		}
+	}
+	walnutEnabled = false
+	if localCPU(trustedrouter.WalnutModel) != nil || localCPU("hixtube/other") != nil || localCPU(trustedrouter.PeanutModel) != peanutCPU {
+		t.Fatal("missing or unknown model must not select Peanut")
+	}
+	peanutEnabled, walnutEnabled = false, true
+	if localCPU(trustedrouter.WalnutModel) != nil || localCPU(trustedrouter.PeanutModel) != nil {
+		t.Fatal("local workers require the measured serving profile")
+	}
+}
+
 func TestPeanutOverlap(t *testing.T) { synctest.Test(t, testPeanutOverlap) }
 
 func TestWalnutOverlap(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) { testLocalOverlap(t, &walnutCPU, &peanutCPU) })
+	synctest.Test(t, func(t *testing.T) { testLocalOverlap(t, walnutCPU, peanutCPU) })
 }
 
-func testPeanutOverlap(t *testing.T) { testLocalOverlap(t, &peanutCPU, &walnutCPU) }
+func testPeanutOverlap(t *testing.T) { testLocalOverlap(t, peanutCPU, walnutCPU) }
 
 func testLocalOverlap(t *testing.T, cpu, other *peanutScheduler) {
 	// Use the actual input, dispatch and framing code, substituting only exec.
@@ -68,7 +92,7 @@ func testLocalOverlap(t *testing.T, cpu, other *peanutScheduler) {
 	m := &multiClient{}
 	req, option := peanutExample()
 	req.Stream = true
-	if cpu == &walnutCPU {
+	if cpu == walnutCPU {
 		req.Model = trustedrouter.WalnutModel
 		option.Model, option.UpstreamModel, option.EndpointID = req.Model, trustedrouter.WalnutNative, trustedrouter.WalnutEndpoint
 	}
