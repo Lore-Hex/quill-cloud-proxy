@@ -702,7 +702,7 @@ type Authorization struct {
 	ReceiptFeeBasisPoints                 int                                `json:"receipt_fee_basis_points"`
 	RampartFeeBasisPoints                 int                                `json:"rampart_fee_basis_points,omitempty"`
 	NativeBatchEligible                   bool                               `json:"native_batch_eligible"`
-	AlignedOnly                           bool                               `json:"aligned_only,omitempty"`
+	StandardOnly                          bool                               `json:"aligned_only,omitempty"` // the wire keeps the first name
 	SpendLease                            *spendlease.Response               `json:"spend_lease,omitempty"`
 	SpendLeaseAdmission                   *spendlease.AdmissionMarker        `json:"spend_lease_admission,omitempty"`
 	SpendLeaseRemainingMicro              *int64                             `json:"spend_lease_remaining_micro,omitempty"`

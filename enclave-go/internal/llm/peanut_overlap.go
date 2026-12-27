@@ -49,9 +49,9 @@ type peanutScheduler struct {
 var peanutCPU = peanutScheduler{start: startPeanut}
 
 func (*multiClient) PreparePeanut(ctx context.Context, req *qtypes.OpenAIChatRequest, policy string) (context.Context, func()) {
-	// The head start runs before authorize, which is where the aligned-only
+	// The head start runs before authorize, which is where the standard-only
 	// rule is applied.
-	if !peanutEnabled || trustedrouter.AlignedOnly(ctx) || policy == "" || req == nil || !req.Stream || req.Model != trustedrouter.PeanutModel || len(req.Models) != 0 ||
+	if !peanutEnabled || trustedrouter.StandardOnly(ctx) || policy == "" || req == nil || !req.Stream || req.Model != trustedrouter.PeanutModel || len(req.Models) != 0 ||
 		trustedrouter.ValidateHostRouting(ctx, req.Provider) != nil ||
 		!trustedrouter.PrivateEndpointDispatchAllowed(ctx, "trustedrouter", trustedrouter.PeanutModel,
 			trustedrouter.PeanutNative, trustedrouter.PeanutEndpoint, "Credits", false) {
