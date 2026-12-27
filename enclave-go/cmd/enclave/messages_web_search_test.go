@@ -259,6 +259,9 @@ func TestMessagesClaudeSearchIsSettledWhenTheClientHangsUp(t *testing.T) {
 	t.Run("closed", func(t *testing.T) {
 		check(t, claudeSearchExchange(t, search, claudeSearchStream, `"encrypted_content":"abc"`, nil))
 	})
+	t.Run("closed, no space in the events' names", func(t *testing.T) {
+		check(t, claudeSearchExchange(t, search, strings.ReplaceAll(claudeSearchStream, "event: ", "event:"), `"encrypted_content":"abc"`, nil))
+	})
 	t.Run("one write timed out", func(t *testing.T) {
 		got := claudeSearchExchange(t, search, claudeSearchStream, "", func(conn net.Conn) net.Conn {
 			return &stallingConn{Conn: conn, after: `"encrypted_content":"abc"`}

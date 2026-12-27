@@ -2883,7 +2883,7 @@ func serveStreaming(
 			return gone
 		}
 		if tookLong(ctx) {
-			if err := keepaliveW.pingAfter(clientCheckEvery); err != nil {
+			if err := keepaliveW.ping(); err != nil {
 				return err
 			}
 		}

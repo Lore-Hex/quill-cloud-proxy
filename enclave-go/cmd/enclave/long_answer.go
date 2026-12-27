@@ -191,8 +191,9 @@ func tookLong(ctx context.Context) bool {
 // streamWebSearch returns what the reply to a streamed web search is written to.
 // The model writes nothing while it plans, so comments go out in between, as in
 // every other stream. A client that does not take the reply any more is gone. The
-// watch writes one more before each step that costs something, if the last word is
-// older than clientCheckEvery. The function that it returns ends the comments.
+// watch writes one more before each step that costs something, but in the first ten
+// minutes only if the last word is older than clientCheckEvery. The function that it
+// returns ends the comments.
 func streamWebSearch(ctx context.Context, chunked *chunkedWriter) (io.Writer, func()) {
 	watch := answerWatchFrom(ctx)
 	failed := func(error) {
@@ -201,7 +202,11 @@ func streamWebSearch(ctx context.Context, chunked *chunkedWriter) (io.Writer, fu
 	}
 	out, quiet := startSSEKeepalive(ctx, chunked, sseKeepaliveEvery, failed)
 	watch.ask = func() {
-		if err := out.pingAfter(clientCheckEvery); err != nil {
+		silence := clientCheckEvery
+		if tookLong(ctx) {
+			silence = 0
+		}
+		if err := out.pingAfter(silence); err != nil {
 			failed(err)
 		}
 	}

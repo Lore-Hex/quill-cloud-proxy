@@ -30,9 +30,8 @@ func (s rawMessagesStream) InvokeStreaming(_ context.Context, _ *types.OpenAICha
 }
 
 // messagesSettleOracleStreams are native Messages streams whose settlement
-// main recorded: well-formed ones, and ones whose event lines lack the
-// space after "event:", or are missing, which main's reading of a stream
-// does not take for frames.
+// is recorded: well-formed ones, and ones whose event lines lack the space
+// after "event:", or are missing, which name the same events.
 func messagesSettleOracleStreams() map[string]string {
 	event := func(name, data string) string { return "event: " + name + "\ndata: " + data + "\n\n" }
 	spaceless := func(name, data string) string { return "event:" + name + "\ndata: " + data + "\n\n" }
@@ -189,10 +188,9 @@ func messagesOracleEvents(stream string) map[string]int {
 // route and on a private-proxy one that hides what serves it: the same
 // settle (or refund) calls with the same bodies, from the same reading of
 // the stream. The oracle files were recorded by running this test with
-// GENERATE_MESSAGES_SETTLE_MAIN_ORACLE=1 on main, where an event line
-// without the space after "event:", or none at all, is not a frame for
-// settlement, the terminal hold or the end of the stream; publication's own
-// reading of event names must not change that.
+// GENERATE_MESSAGES_SETTLE_MAIN_ORACLE=1 on main; those of the streams named
+// spaceless and unnamed were recorded again when settlement began to read
+// such events as clients do.
 func TestMessagesStreamSettlementMatchesMain(t *testing.T) {
 	t.Setenv("QUILL_USAGE_HEARTBEAT", "off")
 	originalQueue := settlementRetries

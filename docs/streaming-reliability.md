@@ -15,10 +15,13 @@ gateway has received the request. It holds for all attempts of the request
 together, whatever a provider's own client allows. The hold on the caller's
 credit lasts 2 hours. An answer that runs into either limit fails and is
 refunded: a streamed one ends with an error event, any other one gets an error
-status. If the refund for a stream that failed on its way, for a client that has
-left, or for any request that has run for 10 minutes or more does not get through,
-it waits in the retry queue, as far as that has room. Other refunds are sent once.
-Without a refund the hold ends by itself.
+status.
+
+A refund that does not get through waits in the retry queue, as far as that has
+room, in these cases: the request has run for 10 minutes or more, its client has
+left, or it is a stream of one model call that failed on its way. Other refunds
+are sent once, also those of a web search that fails within 10 minutes, streamed
+or not. Without a refund the hold ends by itself.
 
 A client that is not streaming gets that time only while it is connected. From
 minute 10 on, the gateway looks at the connection four times a second and once
@@ -51,8 +54,9 @@ later call fails or the client leaves during it. No call begins once the client
 is known to be gone or the time is over. A streamed search sends its status 200
 and first events before anything is authorized, so a refusal arrives as an error
 event. Comments keep the stream alive while the model plans, and tell the gateway
-when the client is gone. After a silence it also writes one before it bills a
-model call or begins the next step. The text of an answer and its calls of the caller's
+when the client is gone. The gateway also writes one before it bills a model call
+or begins the next step: always from minute 10 on, before that only after a
+silence. The text of an answer and its calls of the caller's
 functions are written before the model call that made them is billed. Citations
 of a chat, usage and the last event follow.
 

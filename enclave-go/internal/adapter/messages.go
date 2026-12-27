@@ -533,8 +533,9 @@ func RelayAnthropicStreamWithTerminalHook(r io.Reader, w io.Writer, messageID, m
 
 // AnthropicRelayOptions configures RelayAnthropicStreamWithOptions.
 type AnthropicRelayOptions struct {
-	// BeforeTerminal annotates the terminal message_delta usage before it is
-	// encoded, and must call Emit.
+	// BeforeTerminal runs once in a stream that does not fail: before the
+	// event that ends it, or at its end. It annotates the usage of the terminal
+	// message_delta, if there is one, and must call Emit, which writes that.
 	BeforeTerminal func(StreamTerminal) error
 	// HideUpstreamIdentity is for routes that hide what serves them. Each
 	// relayed event is written as one event line and one data line: SSE id,
@@ -664,11 +665,18 @@ func RelayAnthropicStreamWithOptions(r io.Reader, w io.Writer, messageID, model 
 	var terminalDelta map[string]any
 	var terminalRaw string
 	hidden := hiddenRelay{messageID: messageID, model: model}
-	// flushTerminal writes the held terminal event, and runs the settlement
-	// hook, at most once: it consumes the hold before writing.
+	// flushTerminal writes the held terminal event and runs the settlement hook.
+	// It is called once, when the upstream's answer is over. The hook runs even if
+	// no terminal event is held, so that nothing is settled after the last event.
 	flushTerminal := func() error {
 		if !terminalHeld {
-			return nil
+			if beforeTerminal == nil {
+				return nil
+			}
+			return beforeTerminal(StreamTerminal{
+				Result:      relayResult(captured.String(), finishReason, usage, toolCallsByIndex, toolOrder),
+				UsageFields: map[string]any{}, FinishReason: finishReason, Emit: func() error { return nil },
+			})
 		}
 		delta, raw := terminalDelta, terminalRaw
 		terminalHeld, terminalDelta, terminalRaw = false, nil, ""
@@ -685,23 +693,18 @@ func RelayAnthropicStreamWithOptions(r io.Reader, w io.Writer, messageID, model 
 	for scanner.Scan() {
 		sawUpstreamBytes = true
 		raw := scanner.Bytes()
-		// name is the event as the relay has always read it, by its
-		// "event: " line alone. Settlement, the terminal hold, the end of the
-		// stream and synthetic framing follow it on every route, so how a
-		// route publishes an event never changes what is billed.
-		name, dataJSON := parseSSEBlock(raw)
+		// name is the event as SSE names it, as a client reads it. Settlement,
+		// the terminal hold, the end of the stream, the mode and what a route
+		// publishes all follow it, so a client never gets an event that the
+		// relay has not understood.
+		parsed, dataJSON := parseSSEBlock(raw)
 		if dataJSON == nil {
 			continue
 		}
-		// eventName is the event as SSE names it, as a client reads it: the
-		// mode, and what a hidden route publishes, follow it.
-		eventName := anthropicEventName(raw, name, dataJSON)
-		if eventName == "message_stop" {
-			w = lastEventWriter{w}
-		}
-		if !modeChosen && anthropicStructuralEvent(eventName) {
+		name := anthropicEventName(raw, parsed, dataJSON)
+		if !modeChosen && anthropicStructuralEvent(name) {
 			modeChosen = true
-			passthrough = eventName == "message_start"
+			passthrough = name == "message_start"
 		}
 
 		// Harvest settlement data regardless of mode.
@@ -761,7 +764,7 @@ func RelayAnthropicStreamWithOptions(r io.Reader, w io.Writer, messageID, model 
 			// settlement hook's emit the terminal one.
 			reencode := !wantOut || terminal && beforeTerminal != nil
 			var err error
-			if pub, out, err = hidden.block(raw, eventName, dataJSON, rewritten, wantOut, reencode); err != nil {
+			if pub, out, err = hidden.block(raw, name, dataJSON, rewritten, wantOut, reencode); err != nil {
 				return StreamResult{}, err
 			}
 		} else if wantOut {
@@ -842,7 +845,7 @@ func RelayAnthropicStreamWithOptions(r io.Reader, w io.Writer, messageID, model 
 			nextIndex++
 			toolIndexMap[origIndex] = outIndex
 			pub["index"] = outIndex
-			if err := writeEvent(eventName, pub); err != nil {
+			if err := writeEvent(name, pub); err != nil {
 				return StreamResult{}, err
 			}
 		case "content_block_delta":
@@ -867,14 +870,14 @@ func RelayAnthropicStreamWithOptions(r io.Reader, w io.Writer, messageID, model 
 			} else if mapped, ok := toolIndexMap[getInt(pub, "index")]; ok {
 				pub["index"] = mapped
 			}
-			if err := writeEvent(eventName, pub); err != nil {
+			if err := writeEvent(name, pub); err != nil {
 				return StreamResult{}, err
 			}
 		case "content_block_stop":
 			if mapped, ok := toolIndexMap[getInt(pub, "index")]; ok {
 				pub["index"] = mapped
 			}
-			if err := writeEvent(eventName, pub); err != nil {
+			if err := writeEvent(name, pub); err != nil {
 				return StreamResult{}, err
 			}
 		case "message_delta":
@@ -889,7 +892,7 @@ func RelayAnthropicStreamWithOptions(r io.Reader, w io.Writer, messageID, model 
 					delta["stop_reason"] = normalizeAnthropicSSEStopReason(reason)
 				}
 			}
-			if err := writeEvent(eventName, pub); err != nil {
+			if err := writeEvent(name, pub); err != nil {
 				return StreamResult{}, err
 			}
 		case "message_stop":
@@ -900,7 +903,7 @@ func RelayAnthropicStreamWithOptions(r io.Reader, w io.Writer, messageID, model 
 				return StreamResult{}, err
 			}
 			if pub != nil {
-				if err := writeEvent(eventName, pub); err != nil {
+				if err := writeEvent(name, pub); err != nil {
 					return StreamResult{}, err
 				}
 			}
@@ -913,10 +916,11 @@ func RelayAnthropicStreamWithOptions(r io.Reader, w io.Writer, messageID, model 
 	if !sawUpstreamBytes {
 		return StreamResult{}, errEmptyUpstreamResponse
 	}
-	if terminalHeld {
-		if err := flushTerminal(); err != nil {
-			return StreamResult{}, err
-		}
+	unfinished := terminalHeld
+	if err := flushTerminal(); err != nil {
+		return StreamResult{}, err
+	}
+	if unfinished {
 		if err := writeEvent("message_stop", map[string]any{"type": "message_stop"}); err != nil {
 			return StreamResult{}, err
 		}
@@ -1488,19 +1492,6 @@ func canonicalSSEBlock(name string, payload map[string]any) ([]byte, error) {
 		return nil, err
 	}
 	return bytes.TrimSuffix(block.Bytes(), []byte("\n")), nil
-}
-
-// lastEventWriter is for the event that ends an answer. A client may hang up as
-// soon as it has read it, and then nothing is missing: an error that comes with
-// the whole of it written does not count.
-type lastEventWriter struct{ io.Writer }
-
-func (w lastEventWriter) Write(p []byte) (int, error) {
-	n, err := w.Writer.Write(p)
-	if n == len(p) {
-		return n, nil
-	}
-	return n, err
 }
 
 func writeSSEBlock(w io.Writer, block []byte) error {

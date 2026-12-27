@@ -29,15 +29,17 @@ import (
 // slowProvider answers over HTTP with one word a minute, through the client that
 // real providers have.
 type slowProvider struct {
-	words int           // of the answer, or less than zero for a provider that refuses
-	stall int           // says nothing more after this many, if not zero
-	pause time.Duration // before each word, if not a minute
-	limit time.Duration // of the client, if it is not the usual one
-	other bool          // has a client that is not one of streamhttp's
-	plans bool          // ends with a web search
-	asks  bool          // ends with a call of the function get_weather
-	waits time.Duration // before it takes the request
-	edits []string      // of what it says, as for strings.NewReplacer
+	words int             // of the answer, or less than zero for a provider that refuses
+	stall int             // says nothing more after this many, if not zero
+	pause time.Duration   // before each word, if not a minute
+	limit time.Duration   // of the client, if it is not the usual one
+	other bool            // has a client that is not one of streamhttp's
+	plans bool            // ends with a web search
+	asks  bool            // ends with a call of the function get_weather
+	after []*slowProvider // answer the calls before this one's
+	hangs bool            // keeps the connection open after its last event
+	waits time.Duration   // before it takes the request
+	edits []string        // of what it says, as for strings.NewReplacer
 	calls int
 	ended time.Duration // when the call was over, from its start
 	err   error
@@ -87,6 +89,9 @@ func (b *slowBody) Read(p []byte) (int, error) {
 			b.rest = sseEvents(
 				`{"type":"message_start","message":{"id":"msg_up","type":"message","role":"assistant","content":[],"model":"claude","stop_reason":null,"usage":{"input_tokens":20,"output_tokens":1}}}`,
 				`{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`)
+		case b.said > b.provider.words+1 && b.provider.hangs:
+			<-b.ctx.Done()
+			return 0, b.ctx.Err()
 		case b.said > b.provider.words+1:
 			return 0, io.EOF
 		default:
@@ -527,13 +532,17 @@ func TestClientThatHangsUpRightAfterAnEvent(t *testing.T) {
 		{"last, no space in the event before", "/v1/messages", messages, slowProvider{words: 3, edits: []string{"event: message_delta", "event:message_delta"}}, "message_stop", 2, 4 * time.Minute, "settle"},
 		{"last, no space", "/v1/messages", messages, slowProvider{words: 3, edits: []string{"event: message_", "event:message_"}}, "message_stop", 2, 4 * time.Minute, "settle"},
 		{"last, no frame", "/v1/messages", messages, slowProvider{words: 3, edits: []string{"event: message_start", "event: ping", `"type":"message_start"`, `"type":"ping"`, `"stop_reason":"end_turn"`, `"stop_reason":null`}}, "message_stop", 2, 4 * time.Minute, "settle"},
+		{"function before the bill", "/v1/chat/completions", chat + `,"tools":[{"type":"web_search"},{"type":"function","function":{"name":"get_weather"}}]`, slowProvider{asks: true}, "Oslo", 1, time.Minute, "refund 499 client_closed"},
+		{"function before the bill", "/v1/responses", `"input":"hi","tools":[{"type":"web_search"},{"type":"function","name":"get_weather"}]`, slowProvider{asks: true}, "Oslo", 1, time.Minute, "refund 499 client_closed"},
+		{"function after a search, before the bill", "/v1/chat/completions", chat + `,"tools":[{"type":"web_search"},{"type":"function","function":{"name":"get_weather"}}]`, slowProvider{asks: true, after: []*slowProvider{{plans: true}}}, "Oslo", 1, time.Minute, "settle, refund 499 client_closed"},
+		{"function after a search, before the bill", "/v1/responses", `"input":"hi","tools":[{"type":"web_search"},{"type":"function","name":"get_weather"}]`, slowProvider{asks: true, after: []*slowProvider{{plans: true}}}, "Oslo", 1, time.Minute, "settle, refund 499 client_closed"},
 		{"comment", "/v1/chat/completions", chat, slowProvider{words: 9, pause: 4*time.Minute - time.Second}, ": keepalive", 44, 11 * time.Minute, "refund 499 client_write_failed"},
 		{"comment while a web search is planned", "/v1/chat/completions", chat + search, slowProvider{words: 11, plans: true, pause: time.Minute - time.Second}, ": keepalive", 44, 11 * time.Minute, "refund 499 client_closed"},
 		{"comment while a web search is planned", "/v1/responses", `"input":"hi"` + search, slowProvider{words: 11, plans: true, pause: time.Minute - time.Second}, ": keepalive", 44, 11 * time.Minute, "refund 499 client_closed"},
 	} {
 		t.Run(tt.path+"/"+tt.name, onTestClock(func(t *testing.T) {
 			old := enclaveWebSearchClient
-			enclaveWebSearchClient = &fakeResponsesWebSearcher{}
+			enclaveWebSearchClient = &fakeResponsesWebSearcher{results: []websearch.Result{{CostMicrodollars: 7000}}}
 			t.Cleanup(func() { enclaveWebSearchClient = old })
 			gateway, ledger := slowGateway(t)
 			server, client := net.Pipe()
@@ -541,7 +550,8 @@ func TestClientThatHangsUpRightAfterAnEvent(t *testing.T) {
 			provider := tt.provider
 			go func() {
 				defer close(done)
-				serveOne(t.Context(), server, registryForBearer("slow-token"), &provider, nil, nil, gateway, nil)
+				calls := searchingProvider(append(tt.provider.after, &provider))
+				serveOne(t.Context(), server, registryForBearer("slow-token"), &calls, nil, nil, gateway, nil)
 			}()
 			request := `{"model":"anthropic/claude-haiku-4.5","stream":true,` + tt.body + `}`
 			if _, err := fmt.Fprintf(client, "POST %s HTTP/1.1\r\nHost: gateway.test\r\nAuthorization: Bearer slow-token\r\nContent-Length: %d\r\n\r\n%s", tt.path, len(request), request); err != nil {
@@ -618,24 +628,74 @@ func TestNoCommentFollowsTheLastEvent(t *testing.T) {
 // left in the meantime has got nothing, and pays nothing.
 func TestClientThatLeavesWhileNothingIsSaid(t *testing.T) {
 	t.Setenv("QUILL_USAGE_HEARTBEAT", "off")
-	for _, tt := range []struct {
-		path, body string
-		leaves     time.Duration // between two comments
-		billing    string
-	}{
-		{"/v1/chat/completions", `"messages":[{"role":"user","content":"hi"}],"include_reasoning":false,"stream_options":{"include_usage":true}`, 11*time.Minute + time.Second, "refund 499 client_write_failed"},
-		{"/v1/responses", `"input":"hi","reasoning":{"exclude":true}`, 11*time.Minute + time.Second, "refund 499 client_write_failed"},
-		{"/v1/chat/completions", `"messages":[{"role":"user","content":"hi"}],"include_reasoning":false,"stream_options":{"include_usage":true}`, 0, "settle"},
-		{"/v1/responses", `"input":"hi","reasoning":{"exclude":true}`, 0, "settle"},
+	for path, body := range map[string]string{
+		"/v1/chat/completions": `"messages":[{"role":"user","content":"hi"}],"include_reasoning":false,"stream_options":{"include_usage":true}`,
+		"/v1/responses":        `"input":"hi","reasoning":{"exclude":true}`,
 	} {
-		t.Run(fmt.Sprint(tt.path, "/", tt.leaves), onTestClock(func(t *testing.T) {
-			gateway, ledger := slowGateway(t)
-			provider := &slowProvider{words: 10, pause: 61 * time.Second, edits: onlyThinks}
-			reply := slowRequest(t, provider, gateway, tt.path, `{"model":"anthropic/claude-haiku-4.5","stream":true,`+tt.body+`}`, tt.leaves)
-			if billing := ledger.told(t); billing != tt.billing || reply.took != 671*time.Second || strings.Contains(reply.body, "word ") {
-				t.Errorf("billing: %s after %s, want %s: %s", billing, reply.took, tt.billing, end(reply.body))
-			}
-		}))
+		for _, tt := range []struct {
+			pause, leaves time.Duration // the last comment is written after eleven minutes
+			billing       string
+		}{
+			{61 * time.Second, 11*time.Minute + time.Second, "refund 499 client_write_failed"},
+			{60017 * time.Millisecond, 11*time.Minute + 100*time.Millisecond, "refund 499 client_write_failed"},
+			{61 * time.Second, 0, "settle"},
+		} {
+			t.Run(fmt.Sprint(path, "/", tt.leaves), onTestClock(func(t *testing.T) {
+				gateway, ledger := slowGateway(t)
+				provider := &slowProvider{words: 10, pause: tt.pause, edits: onlyThinks}
+				reply := slowRequest(t, provider, gateway, path, `{"model":"anthropic/claude-haiku-4.5","stream":true,`+body+`}`, tt.leaves)
+				if billing := ledger.told(t); billing != tt.billing || reply.took != 11*tt.pause || strings.Contains(reply.body, "word ") {
+					t.Errorf("billing: %s after %s, want %s: %s", billing, reply.took, tt.billing, end(reply.body))
+				}
+			}))
+		}
+	}
+}
+
+// A Messages stream is billed before its last event, however it ends and however
+// its events are spelled. So its client is always looked for first, and nothing
+// that happens after the last event takes the bill back.
+func TestMessagesStreamIsBilledBeforeItsLastEvent(t *testing.T) {
+	t.Setenv("QUILL_USAGE_HEARTBEAT", "off")
+	noReason := []string{`"stop_reason":"end_turn"`, `"stop_reason":null`}
+	const stop = "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+	for _, tt := range []struct {
+		name   string
+		edits  []string
+		silent bool // the provider sends pings instead of words
+		stops  bool // the reply ends with message_stop
+	}{
+		{"usual", nil, false, true},
+		{"no space", []string{"event: message_", "event:message_"}, false, true},
+		{"no space in the last one", []string{"event: message_stop", "event:message_stop"}, false, true},
+		{"no names", []string{"event: message_start\n", "", "event: message_delta\n", "", "event: message_stop\n", ""}, false, true},
+		{"no reason to stop", noReason, false, true},
+		{"no last event", []string{stop, ""}, false, true},
+		{"neither", append([]string{stop, ""}, noReason...), false, false},
+		{"neither, and no words", append([]string{stop, ""}, noReason...), true, false},
+	} {
+		if tt.silent {
+			tt.edits = append(tt.edits, "event: content_block_delta\n", "event: ping\n", `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"word "}}`, `{"type":"ping"}`)
+		}
+		for _, leaves := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/leaves=%t", tt.name, leaves), onTestClock(func(t *testing.T) {
+				want := "settle"
+				if leaves {
+					watchedClient(t, 11*time.Minute, 0)
+					want = "refund 499 client_closed"
+				}
+				gateway, ledger := slowGateway(t)
+				provider := &slowProvider{words: 19, edits: tt.edits, hangs: tt.stops && !strings.Contains(strings.Join(tt.edits, ""), stop)}
+				reply := slowRequest(t, provider, gateway, "/v1/messages", `{"model":"anthropic/claude-haiku-4.5","stream":true,"max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`, 0)
+				if billing := ledger.told(t); billing != want || reply.took != 20*time.Minute {
+					t.Errorf("billing: %s after %s, want %s", billing, reply.took, want)
+				}
+				if stops := strings.Count(reply.body, `{"type":"message_stop"}`); !leaves && (reply.err != nil || strings.Contains(reply.body, `"type":"error"`) || (stops == 1) != tt.stops ||
+					strings.Contains(reply.body, "word ") == tt.silent) {
+					t.Errorf("%v, %s", reply.err, end(reply.body))
+				}
+			}))
+		}
 	}
 }
 
@@ -810,6 +870,7 @@ func TestWebSearchAnswersThatTakeLongerThanTenMinutes(t *testing.T) {
 			ack, bill    time.Duration // of each authorization and settlement
 			leaves       time.Duration
 			unwatched    bool
+			looked       bool          // the gateway sees at once that the client of a stream has left
 			unsearched   bool          // nothing may be searched
 			unthought    bool          // the request does not want to have the thoughts
 			planned      time.Duration // the call that plans
@@ -829,6 +890,12 @@ func TestWebSearchAnswersThatTakeLongerThanTenMinutes(t *testing.T) {
 				planned: 671 * time.Second, took: 671 * time.Second, unsearched: true, billing: "refund 499 client_closed"},
 			{name: "client leaves between two comments of a short plan", stream: true, plan: &slowProvider{pause: 70 * time.Second}, answer: &slowProvider{}, leaves: time.Minute + time.Second,
 				planned: 70 * time.Second, took: 70 * time.Second, unsearched: true, billing: "refund 499 client_closed"},
+			{name: "client leaves right after a comment of the plan", stream: true, plan: &slowProvider{words: 10, pause: 60017 * time.Millisecond}, answer: &slowProvider{}, leaves: 11*time.Minute + 100*time.Millisecond,
+				planned: 660187 * time.Millisecond, took: 660187 * time.Millisecond, unsearched: true, billing: "refund 499 client_closed"},
+			{name: "client leaves right after a comment of an answer without text", stream: true, answer: &slowProvider{words: 10, pause: 60017 * time.Millisecond, edits: onlyThinks}, unthought: true, leaves: 11*time.Minute + 100*time.Millisecond,
+				ends: 660187 * time.Millisecond, took: 660187 * time.Millisecond, billing: "refund 499 client_closed"},
+			{name: "client leaves, but writing still works", stream: true, looked: true, plan: &slowProvider{words: 10, pause: 61 * time.Second}, answer: &slowProvider{}, leaves: 11*time.Minute + time.Second,
+				planned: 671 * time.Second, took: 671 * time.Second, unsearched: true, billing: "refund 499 client_closed"},
 			{name: "client leaves between two comments of the search", stream: true, plan: &slowProvider{}, answer: &slowProvider{}, search: slowSearcher(70 * time.Second), leaves: 2*time.Minute + time.Second,
 				planned: time.Minute, took: 130 * time.Second, billing: "refund 499 client_closed"},
 			{name: "client leaves between two comments of an answer without text", stream: true, answer: &slowProvider{words: 10, pause: 61 * time.Second, edits: onlyThinks}, unthought: true, leaves: 11*time.Minute + time.Second,
@@ -867,7 +934,7 @@ func TestWebSearchAnswersThatTakeLongerThanTenMinutes(t *testing.T) {
 				}
 				t.Cleanup(func() { enclaveWebSearchClient = old })
 				hangsUp := tt.leaves
-				if !tt.stream && !tt.unwatched {
+				if !tt.stream && !tt.unwatched || tt.looked {
 					watchedClient(t, tt.leaves, 0)
 					hangsUp = 0
 				}

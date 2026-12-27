@@ -343,20 +343,23 @@ func (w *failOnWrite) Write(p []byte) (int, error) {
 
 var errWriteFailed = errors.New("write failed")
 
-// A public route with the settlement hook re-encodes a message_delta only
-// when the relay reads the block as one, by its "event: " line, as main
-// does: a block whose event line lacks the space, or that has none, is
-// relayed as sent. A failed write of a re-encoded event ends the relay.
-func TestRelayAnthropicStreamPublicHookReadsEventsAsMain(t *testing.T) {
+// A public route with the settlement hook re-encodes a message_delta, also one
+// whose event line lacks the space, or that has none: a client reads those as
+// the same event. A failed write of a re-encoded event ends the relay.
+func TestRelayAnthropicStreamPublicHookReadsEventsAsClientsDo(t *testing.T) {
 	spaceless := "event:message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{},\"usage\":{\"output_tokens\":3}}\n\n"
 	unnamed := "data: {\"type\":\"message_delta\",\"delta\":{},\"usage\":{\"output_tokens\":4}}\n\n"
 	spaced := canonicalEvent("message_delta", `{"type":"message_delta","delta":{},"usage":{"output_tokens":5}}`)
 	terminal := canonicalEvent("message_delta", `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":10}}`)
 	stream := hiddenTestStart + spaceless + unnamed + spaced + terminal + hiddenTestStop
 	public, _, terminals := relayWithHook(t, stream, false)
-	if !strings.Contains(public, spaceless) || !strings.Contains(public, unnamed) || strings.Contains(public, spaced) ||
-		!strings.Contains(public, `{"delta":{},"type":"message_delta","usage":{"output_tokens":5}}`) || len(terminals) != 1 {
-		t.Fatalf("public hooked stream:\n%s", public)
+	for _, tokens := range []string{"3", "4", "5"} {
+		if !strings.Contains(public, "event: message_delta\ndata: "+`{"delta":{},"type":"message_delta","usage":{"output_tokens":`+tokens+"}}\n\n") {
+			t.Fatalf("public hooked stream:\n%s", public)
+		}
+	}
+	if len(terminals) != 1 {
+		t.Fatalf("hook ran %d times", len(terminals))
 	}
 	w := &failOnWrite{marker: `"output_tokens":5}`}
 	_, err := RelayAnthropicStreamWithOptions(strings.NewReader(stream), w, "msg_gateway", "private/proxy-model", AnthropicRelayOptions{
