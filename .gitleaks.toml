@@ -160,3 +160,11 @@ condition = "AND"
 paths = ['''^\.github/workflows/reproduce-privatemode-v169\.yml$''']
 regexTarget = "secret"
 regexes = ['''^ec6815ca48f2a736dea8f4f5eee5b9ced8afe2c06821a9d0645018ab74440829$''']
+
+[[allowlists]]
+description = "Public v1.70 secret-service OCI digest from deployment.yaml, rebuilt by reproduce-privatemode-v170.yml; not an API key."
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^\.github/workflows/reproduce-privatemode-v170\.yml$''']
+regexTarget = "secret"
+regexes = ['''^5fe13f7c2c25d5ebdcbdd17cb18e50a5947852583ea442b89d76daa8e7515a48$''']

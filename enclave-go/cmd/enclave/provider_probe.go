@@ -274,7 +274,3 @@ func (l *privatemodeLifecycle) stopAndWait() {
 		fmt.Fprintln(os.Stderr, "enclave.shutdown_privatemode_pending")
 	}
 }
-
-func privatemodeAutoReleaseEnabled() bool {
-	return os.Getenv("QUILL_PRIVATEMODE_AUTO_RELEASE") != "off"
-}

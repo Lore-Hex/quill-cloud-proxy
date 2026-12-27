@@ -34,9 +34,8 @@ type SuperviseOptions struct {
 	// period ends, while halting new polls and switches immediately.
 	PollContext context.Context
 
-	// SidecarClient is the PID-pinned attestation sidecar HTTP client. When
-	// nil (for example when QUILL_PRIVATEMODE_AUTO_RELEASE=off or no sidecar
-	// was started), only the compiled manifest is used.
+	// The measured gateway leaves SidecarClient nil. Only the compiled
+	// manifest is eligible; release polling is exercised in isolation.
 	SidecarClient *http.Client
 
 	// PublishClient publishes the active proxy HTTP client, or nil when no
