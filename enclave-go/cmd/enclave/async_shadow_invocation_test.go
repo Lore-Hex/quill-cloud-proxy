@@ -243,7 +243,10 @@ func TestShadowV2InvocationSpeech(t *testing.T) {
 			p := invocationProjection(t, "audio.speech", "x-ai/grok-voice-tts-1.0", "grok", "grok-voice-tts-1.0", false)
 			p["provider"], p["usage_type"], p["upstream_model"], p["endpoint_id"] = "grok", "Credits", "grok-voice-tts-1.0", "invoked-fallback"
 			gateway, terminals := invocationGateway(t, p)
-			generator := &fakeSpeech{fail: fail}
+			generator := &fakeSpeech{}
+			if fail {
+				generator.fail = errors.New("private upstream error")
+			}
 			old := speechProviderGateway
 			speechProviderGateway = generator
 			t.Cleanup(func() { speechProviderGateway = old })

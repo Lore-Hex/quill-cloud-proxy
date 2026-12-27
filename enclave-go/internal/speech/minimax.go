@@ -57,6 +57,16 @@ func (c *Client) generateMiniMax(ctx context.Context, spec Spec, req *Request, k
 	if resp.StatusCode != http.StatusOK {
 		return nil, &ProviderError{Status: resp.StatusCode}
 	}
+	audio, err := readMiniMaxAudio(resp, req)
+	if err != nil {
+		return nil, &ResponseError{Err: err}
+	}
+	return &Result{Audio: audio, ContentType: "audio/mpeg"}, nil
+}
+
+// readMiniMaxAudio checks a 200 answer. MiniMax reports its own errors, such
+// as an empty balance, inside one.
+func readMiniMaxAudio(resp *http.Response, req *Request) ([]byte, error) {
 	mtype, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
 	if err != nil || mtype != "application/json" {
 		return nil, errors.New("invalid MiniMax speech content type")
@@ -91,7 +101,7 @@ func (c *Client) generateMiniMax(ctx context.Context, spec Spec, req *Request, k
 	if err != nil || !validMiniMaxMP3(audio) {
 		return nil, errors.New("invalid MiniMax MP3")
 	}
-	return &Result{Audio: audio, ContentType: "audio/mpeg"}, nil
+	return audio, nil
 }
 
 func validMiniMaxMP3(audio []byte) bool {

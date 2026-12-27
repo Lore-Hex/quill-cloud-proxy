@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/auth"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/imagegen"
@@ -253,4 +255,93 @@ func TestServeNativeOpenAIImageSettlesTokenUsageBeforeCompletionStream(t *testin
 		providerBody["output_format"] != "jpeg" || providerBody["output_compression"] != float64(70) {
 		t.Fatalf("provider body = %#v", providerBody)
 	}
+}
+
+// Nothing the gateway logs leaves the enclave, so the refund must say why.
+func TestNativeImageFailureSaysWhy(t *testing.T) {
+	for name, tc := range map[string]struct {
+		err    error
+		reason string
+	}{
+		"refused by code": {&imagegen.ProviderError{StatusCode: 403, Message: "private"}, "image_provider_http_403"},
+		"refused content": {&imagegen.ProviderError{StatusCode: 400, Message: "private", Reason: imagegen.ReasonJobRefused}, "image_provider_job_refused"},
+		"lost job":        {fmt.Errorf("private: %w", &imagegen.ProviderError{StatusCode: 502, Reason: imagegen.ReasonJobMissing}), "image_provider_job_missing"},
+		"anything else":   {errors.New("private"), "image_provider_error"},
+	} {
+		if got := imageFailureReason(tc.err); got != tc.reason {
+			t.Errorf("%s: %q", name, got)
+		}
+	}
+
+	var refund map[string]any
+	control := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch req.URL.Path {
+		case "/internal/gateway/authorize":
+			_, _ = io.WriteString(w, `{"data":{"authorization_id":"auth_xai_image","workspace_id":"ws_image","api_key_hash":"hash_image","model":"x-ai/grok-imagine-image-2.0","upstream_model":"grok-imagine-image-2.0","endpoint_id":"x-ai/grok-imagine-image-2.0@grok/prepaid","provider":"grok","usage_type":"Credits","additional_cost_reservation_microdollars":63300,"route_candidates":[{"endpoint_id":"x-ai/grok-imagine-image-2.0@grok/prepaid","model":"x-ai/grok-imagine-image-2.0","upstream_model":"grok-imagine-image-2.0","provider":"grok","usage_type":"Credits"}]}}`)
+		case "/internal/gateway/refund":
+			if err := json.NewDecoder(req.Body).Decode(&refund); err != nil {
+				t.Error(err)
+			}
+			_, _ = io.WriteString(w, `{"data":{"settled":true,"finalization_outcome":"refunded"}}`)
+		default:
+			t.Errorf("unexpected path %s", req.URL.Path)
+		}
+	}))
+	defer control.Close()
+	previous := imageProviderGateway
+	imageProviderGateway = imagegen.NewRegistry(imagegen.ProviderKeys{XAI: "managed-xai"}, &http.Client{Transport: imageRoundTripFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 500, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"error":{"message":"private detail"}}`))}, nil
+	})})
+	defer func() { imageProviderGateway = previous }()
+	var out bytes.Buffer
+	serveImages(t.Context(), &out, &imageTestLLM{}, []byte(`{"model":"x-ai/grok-imagine-image-2.0","prompt":"red panda","aspect_ratio":"1:1"}`),
+		trustedrouter.New(control.URL, "internal", control.Client()), "smoke", nil, "native-xai-one", requestAttributionHeaders{}, "req")
+	if refund["error_type"] != "image_provider_http_500" || refund["error_status"] != float64(502) {
+		t.Fatalf("refund = %#v", refund)
+	}
+	if !strings.HasPrefix(out.String(), "HTTP/1.1 502 ") || strings.Contains(out.String(), "private") {
+		t.Fatalf("answer = %s", out.String())
+	}
+}
+
+func TestRefusedImageIsTheCallersErrorAndRefunded(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		answer := func(body string) (*http.Response, error) {
+			return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(body))}, nil
+		}
+		var refunds []map[string]any
+		control := &http.Client{Transport: imageRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			switch req.URL.Path {
+			case "/internal/gateway/authorize":
+				return answer(`{"data":{"authorization_id":"auth_bfl_image","workspace_id":"ws_image","api_key_hash":"hash_image","model":"black-forest-labs/flux-2-max","upstream_model":"flux-2-max","endpoint_id":"black-forest-labs/flux-2-max@bfl/prepaid","provider":"bfl","usage_type":"Credits","additional_cost_reservation_microdollars":73850,"route_candidates":[{"endpoint_id":"black-forest-labs/flux-2-max@bfl/prepaid","model":"black-forest-labs/flux-2-max","upstream_model":"flux-2-max","provider":"bfl","usage_type":"Credits"}]}}`)
+			case "/internal/gateway/refund":
+				var refund map[string]any
+				if err := json.NewDecoder(req.Body).Decode(&refund); err != nil {
+					t.Error(err)
+				}
+				refunds = append(refunds, refund)
+				return answer(`{"data":{"settled":true,"finalization_outcome":"refunded"}}`)
+			}
+			t.Errorf("unexpected %s %s", req.Method, req.URL)
+			return answer(`{}`)
+		})}
+		previous := imageProviderGateway
+		imageProviderGateway = imagegen.NewRegistry(imagegen.ProviderKeys{BFL: "managed-bfl"}, &http.Client{Transport: imageRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.Method == http.MethodPost {
+				return answer(`{"id":"job-one","polling_url":"https://api.bfl.ai/v1/get_result?id=job-one"}`)
+			}
+			return answer(`{"status":"Request Moderated","details":"private detail"}`)
+		})})
+		defer func() { imageProviderGateway = previous }()
+		var out bytes.Buffer
+		serveImages(t.Context(), &out, &imageTestLLM{}, []byte(`{"model":"black-forest-labs/flux-2-max","prompt":"red panda"}`),
+			trustedrouter.New("http://127.0.0.1:1", "internal", control), "smoke", nil, "native-bfl-one", requestAttributionHeaders{}, "req")
+		if len(refunds) != 1 || refunds[0]["error_type"] != "image_provider_job_refused" || refunds[0]["error_status"] != float64(400) {
+			t.Errorf("refunds = %#v", refunds)
+		}
+		if got := out.String(); !strings.HasPrefix(got, "HTTP/1.1 400 ") || !strings.Contains(got, "refused this request under its content rules") || strings.Contains(got, "private") {
+			t.Errorf("answer = %s", got)
+		}
+	})
 }
