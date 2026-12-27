@@ -2489,6 +2489,11 @@ func serveStreaming(
 	case <-providerDone:
 	}
 	refundSelectedStream := func(status int, reason string) *trustedrouter.SettleResult {
+		if authorization.PeanutDelivery() {
+			// There is no hold on the permit. The payment join below owns
+			// cleanup, including a hold committed after a disconnect.
+			return nil
+		}
 		refundAuthorization := authorization
 		if authorization != nil {
 			selected := *authorization
@@ -2568,6 +2573,13 @@ func serveStreaming(
 		return
 	}
 
+	joinPayment := authorization.StartPeanutPayment()
+	if joinPayment != nil {
+		defer func() {
+			refundUnclosedHold(context.WithoutCancel(ctx), trGateway, joinPayment(), routeType, requestStarted, req.Metadata)
+		}()
+	}
+
 	chunkW := newChunkedWriter(conn)
 	defer chunkW.Close()
 	keepaliveW, stopKeepalive := startSSEKeepalive(ctx, chunkW, sseKeepaliveEvery, func(err error) {
@@ -2588,7 +2600,7 @@ func serveStreaming(
 		streamW = hashW
 	}
 	var batchW sseBatchWriteCloser
-	if routeType == "chat.completions" {
+	if routeType == "chat.completions" && joinPayment == nil {
 		batchW = newSSEBatchWriter(streamW)
 		streamW = batchW
 	}
@@ -2620,6 +2632,7 @@ func serveStreaming(
 	settledBeforeTerminal := false
 	deliveredOutput := false
 	settlementContext := ctx
+	chargeAuth := authorization
 	settleStream := func(settleCtx context.Context, result adapter.StreamResult) (*trustedrouter.SettleResult, trustedrouter.Usage, error) {
 		usageAvailableAt := time.Now()
 		inputTokens, outputTokens, usageEstimated := tokensForSettlement(
@@ -2644,16 +2657,24 @@ func serveStreaming(
 		applyUsageAttribution(&usage, req)
 		applyCacheUsage(&usage, result)
 		usage.ShadowObservation.AvailableAt = usageAvailableAt
-		settlement, settleErr := settleAndBroadcast(settleCtx, trGateway, authorization, secretCache, usage, req, originalInput, adapter.ResponsesOutputForUsage(result))
+		if joinPayment != nil {
+			chargeAuth = joinPayment()
+			if !chargeAuth.CoversPeanutUsage(usage) {
+				chargeAuth = nil
+				fmt.Fprintln(os.Stderr, "enclave.peanut_payment outcome=absorbed")
+				return &trustedrouter.SettleResult{CostMicrodollarsKnown: true}, usage, nil
+			}
+		}
+		settlement, settleErr := settleAndBroadcast(settleCtx, trGateway, chargeAuth, secretCache, usage, req, originalInput, adapter.ResponsesOutputForUsage(result))
 		if settleErr != nil {
-			fmt.Fprintf(os.Stderr, "enclave.stream_settle_failed request_log_id=%q request_id=%q model=%q route_type=%q err=%v\n", requestLogID, requestID, req.Model, routeType, settleFailureText(ctx, authorization, settleErr))
+			fmt.Fprintf(os.Stderr, "enclave.stream_settle_failed request_log_id=%q request_id=%q model=%q route_type=%q err=%v\n", requestLogID, requestID, req.Model, routeType, settleFailureText(ctx, chargeAuth, settleErr))
 			var reportedCost *int
 			if settledBeforeTerminal {
-				reportedCost = costForRetry(reportedSettlement(settlement, authorization, usage, settleErr))
+				reportedCost = costForRetry(reportedSettlement(settlement, chargeAuth, usage, settleErr))
 			}
 			settlementRetries.Enqueue(settlementRetryJob{
 				cause:     settleErr,
-				trGateway: trGateway, authorization: authorization, usage: usage,
+				trGateway: trGateway, authorization: chargeAuth, usage: usage,
 				reportedCost: reportedCost,
 				requestLogID: requestLogID, clientContext: trustedrouter.ClientContextFromContext(ctx),
 			})
@@ -2751,12 +2772,16 @@ func serveStreaming(
 			settleCtx, cancel := context.WithTimeout(ctx, stageDConfig.settleBeforeTerminal)
 			defer cancel()
 			settlement, usage, settleErr := settleStream(settleCtx, terminal.Result)
-			settlement = reportedSettlement(settlement, authorization, usage, settleErr)
+			settlement = reportedSettlement(settlement, chargeAuth, usage, settleErr)
 			if routeType == "responses" {
 				annotateStreamUsageCost(terminal.UsageFields, settlement)
 				annotateEstimatedTokenUsage(terminal.UsageFields, usage)
 			} else {
 				annotateChatTerminalUsage(terminal, settlement, usage)
+				if joinPayment != nil && chargeAuth == nil && terminal.UsageFields != nil {
+					// No settlement or retry can follow this waiver.
+					terminal.UsageFields["cost_status"] = "final"
+				}
 			}
 			return terminal.Emit()
 		}}

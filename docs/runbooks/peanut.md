@@ -80,7 +80,7 @@ Walnut alone if its eligibility or serving proof fails.
 
 ## One-use workers and stream opening
 
-Ship the control plane first. The gateway offers a first heartbeat in the
+Ship the control plane first. On the payment-first path the gateway offers a first heartbeat in the
 boot-signed authorization for direct Peanut streams. Only a matching committed
 typed reservation can acknowledge it. A missing acknowledgement keeps the
 ordinary heartbeat; a mismatched one fails before headers. Leased holds keep
@@ -93,11 +93,31 @@ on the same credential and routing policy, never a second slot. An eligible
 first request (at most 1024 framed bytes) can also use an idle preload once
 per gateway per 10 seconds, shared across all keys. A denial still consumes
 that opportunity. Both kinds of preview expire after 250 ms; admitted work
-can displace a preview. There is no output before authorization or billing
+can displace a preview. There is no output before key, workspace and route
 approval. On cancellation or a changed route discard and
 reap the process; never reassign it. On a lost authorize reply the provisional
 opening is not evidence of delivery. Verify the ordinary cap, continuation,
 settlement and refund checks as well as TTFT.
+
+For direct Peanut Chat Completions streams only, the gateway can offer
+`peanut_delivery_v1` in the signed authorization. A delivery grant must
+match the request digest, invocation nonce, exact local Credits tuple and
+region. This permits text, not a charge. An old control plane or an ineligible
+key returns ordinary authorization instead. Explicit idempotency keys,
+spending caps, strict budgets, signed receipts and Walnut stay payment-first.
+An initial refusal never grants delivery, including a 402.
+
+Check for `peanut.delivery path=before_reserve` at the control plane. The
+gateway sends a single separately signed ordinary payment request to the
+same authority while streaming. Only a matching new hold, confirmed opening
+and exact usage inside the approved cap can settle. Without them TrustedRouter
+absorbs the cost (`enclave.peanut_payment outcome=absorbed`); no later charge
+is attempted. A payment attempt is not a delivery heartbeat. Release unused
+holds on exit; the reaper refunds unstarted holds after a lost response.
+Never treat an ambiguous settlement as waived. Test with
+`TestPeanutDeliveryBeforePayment` on Linux amd64 with `cloud_gcp,llm_multi`.
+Verify real paid calls still settle once; repeated absorbed outcomes on
+funded calls are a rollback signal, not evidence of improved performance.
 
 After a successful prompt handoff, give the active worker 35 ms of exclusive
 use of the Peanut core before starting one fresh process to load public
