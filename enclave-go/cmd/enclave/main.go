@@ -901,8 +901,9 @@ func serveOneRequest(
 		phases,
 	)
 	processingStartedAt := time.Now()
-	// The usage.cache expiry estimate counts from here, before preprocessing.
-	ctx = withCacheIngress(ctx, processingStartedAt)
+	// The usage.cache expiry estimate and the end of the answer count from here,
+	// before preprocessing.
+	ctx = withRequestReceived(ctx, processingStartedAt)
 	// A load balancer's PROXY line precedes the first byte of TLS, so the read
 	// above has consumed it. From here on, and before any credential check,
 	// failed sign-ins count against the caller it named. No request header
@@ -1718,7 +1719,8 @@ func serveOneRequest(
 	var authorization *trustedrouter.Authorization
 	var invokeOptions []llm.InvokeOptions
 	requestStarted := time.Now()
-	ctx = limitAnswer(ctx, conn, req.Stream, requestStarted)
+	ctx, endWatch := limitAnswer(ctx, conn, req.Stream)
+	defer endWatch()
 	var spendLeasePlan *trustedrouter.SpendLeaseAdmissionPlan
 	var spendLeaseReserveRequest *types.OpenAIChatRequest
 	var routeMemoryKey string
@@ -2177,12 +2179,10 @@ func serveResponsesNonStreaming(
 	defer invocation.join()
 	defer invocation.abort(io.ErrClosedPipe)
 	pr, selectedRoute := invocation.reader, invocation.selectedRoute
-	clientChecked := invocation.stopWhenClientLeaves(ctx, conn, requestStarted)
 	result, err := adapter.CollectAnthropicText(pr)
 	_ = pr.Close()
-	err = clientChecked(err)
-	if errors.Is(err, errClientLeft) {
-		refundFailedStream(ctx, trGateway, authorization, requestLogID, 499, "client_closed", time.Since(requestStarted).Seconds(), req.Metadata)
+	if gone := refundIfGone(ctx, trGateway, authorization, requestLogID, requestStarted, req.Metadata); gone != nil {
+		writeUpstreamError(conn, "responses", gone, authorization)
 		return
 	}
 	if err != nil {
@@ -2327,12 +2327,10 @@ func serveChatNonStreaming(
 	defer invocation.join()
 	defer invocation.abort(io.ErrClosedPipe)
 	pr, selectedRoute := invocation.reader, invocation.selectedRoute
-	clientChecked := invocation.stopWhenClientLeaves(ctx, conn, requestStarted)
 	result, err := adapter.CollectAnthropicText(pr)
 	_ = pr.Close()
-	err = clientChecked(err)
-	if errors.Is(err, errClientLeft) {
-		refundFailedStream(ctx, trGateway, authorization, requestLogID, 499, "client_closed", time.Since(requestStarted).Seconds(), req.Metadata)
+	if gone := refundIfGone(ctx, trGateway, authorization, requestLogID, requestStarted, req.Metadata); gone != nil {
+		writeUpstreamError(conn, "chat.completions", gone, authorization)
 		return
 	}
 	if err != nil {
@@ -3074,7 +3072,8 @@ func serveMessages(
 	}
 
 	requestStarted := time.Now()
-	ctx = limitAnswer(ctx, conn, native.Stream, requestStarted)
+	ctx, endWatch := limitAnswer(ctx, conn, native.Stream)
+	defer endWatch()
 	trEnabled := trGateway != nil && trGateway.Enabled()
 	var authorization *trustedrouter.Authorization
 	var invokeOptions []llm.InvokeOptions
@@ -3117,12 +3116,10 @@ func serveMessages(
 		if req.AdditionalCostReservationMicrodollars > 0 {
 			collect = adapter.CollectAnthropicMessage
 		}
-		clientChecked := invocation.stopWhenClientLeaves(ctx, conn, requestStarted)
 		result, err := collect(pr)
 		_ = pr.Close()
-		err = clientChecked(err)
-		if errors.Is(err, errClientLeft) {
-			refundFailedStream(ctx, trGateway, authorization, requestLogID, 499, "client_closed", time.Since(requestStarted).Seconds(), req.Metadata)
+		if gone := refundIfGone(ctx, trGateway, authorization, requestLogID, requestStarted, req.Metadata); gone != nil {
+			writeUpstreamError(conn, "messages", gone, authorization)
 			return
 		}
 		if err != nil {
@@ -3211,7 +3208,7 @@ func serveMessages(
 		_ = pr.Close()
 		status, _ := upstreamErrorResponse(providerErr)
 		if trEnabled {
-			refundHold(ctx, trGateway, authorization, status, failureReason(providerErr), time.Since(requestStarted).Seconds(), req.Metadata)
+			refundFailedStream(ctx, trGateway, authorization, requestLogID, status, failureReason(providerErr), time.Since(requestStarted).Seconds(), req.Metadata)
 		}
 		writeUpstreamError(conn, "messages", providerErr, authorization)
 		return
@@ -3220,7 +3217,7 @@ func serveMessages(
 		// The client went away before the stream head was written. No output
 		// was delivered, so the hold is refunded, as the chat stream does.
 		_ = pr.Close()
-		refundHold(ctx, trGateway, authorization, 499, "client_write_failed", time.Since(requestStarted).Seconds(), req.Metadata)
+		refundFailedStream(ctx, trGateway, authorization, requestLogID, 499, "client_write_failed", time.Since(requestStarted).Seconds(), req.Metadata)
 		return
 	}
 	chunkW := newChunkedWriter(conn)
@@ -3298,7 +3295,7 @@ func serveMessages(
 		fmt.Fprintf(os.Stderr, "enclave.messages_relay_failed model=%q err=%v\n", req.Model, errorClass(err))
 		if trEnabled && !settledBeforeTerminal {
 			status, reason := streamRefundCause(err, clientErr())
-			refundHold(ctx, trGateway, authorization, status, reason, time.Since(requestStarted).Seconds(), req.Metadata)
+			refundFailedStream(ctx, trGateway, authorization, requestLogID, status, reason, time.Since(requestStarted).Seconds(), req.Metadata)
 		}
 		if writeErr := writeStreamingProviderErrorAs(statsW, "messages", messageID, responseModel, err, streamErrorVisibility(authorization), nil); writeErr == nil {
 			_ = chunkW.Complete()

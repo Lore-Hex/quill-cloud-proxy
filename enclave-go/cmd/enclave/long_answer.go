@@ -3,12 +3,12 @@ package main
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
-	"sync"
 	"time"
 
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/adapter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/streamhttp"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 )
 
 const (
@@ -28,93 +28,143 @@ const (
 )
 
 var (
-	errClientLeft      = errors.New("the client closed the connection")
-	errClientUnwatched = fmt.Errorf("the client's connection cannot be watched: %w", context.DeadlineExceeded)
+	errClientLeft      = &adapter.AdapterError{Status: 499, Message: "the client closed the connection"}
+	errClientUnwatched = &adapter.AdapterError{Status: 504, Message: "the answer took longer than ten minutes, and the connection does not tell whether anyone still waits"}
 )
 
-// limitAnswer ends the answer to a request streamhttp.LongAnswer after its
-// start. A streamed one has all of that time. One that is not streamed has it if
-// its client can be watched: see stopWhenClientLeaves. All others, and the items
-// of a batch, keep what their provider's client allows, mostly ten minutes.
-func limitAnswer(ctx context.Context, conn io.Writer, streamed bool, started time.Time) context.Context {
-	limitDelivery(conn, started)
-	_, unwatched := clientConnected(conn)
-	long := (streamed || unwatched == nil) && !isBatchExecutionContext(ctx)
-	return streamhttp.WithAnswerLimit(ctx, started, long)
+// answerWatch knows whether the client of a request is gone. That ends the work
+// for the answer (answerContext) but never a call about the bill: a hold whose
+// authorization was broken off could not be given back.
+type answerWatch struct {
+	gone  context.Context // its cause is errClientLeft or errClientUnwatched
+	leave context.CancelCauseFunc
+	conn  io.Writer // to look at, if it says anything
+	from  time.Time // and from when on
 }
 
-func limitDelivery(conn io.Writer, started time.Time) {
+type answerWatchKey struct{}
+
+func answerWatchFrom(ctx context.Context) *answerWatch {
+	watch, _ := ctx.Value(answerWatchKey{}).(*answerWatch)
+	return watch
+}
+
+// limitAnswer ends the answer to a request streamhttp.LongAnswer after the
+// gateway has received it. A streamed one has all of that time. One that is not
+// streamed has it as long as its client is there: from unwatchedAnswer on, the
+// request ends if the client is not, or if the connection cannot tell. So nobody
+// pays for an answer that came after they had given up. A client that leaves
+// earlier is charged for an answer that is ready by then, as ever. Nobody waits
+// for a batch item on its connection; it keeps what its provider's client allows,
+// mostly ten minutes. The function that limitAnswer returns ends the watch.
+func limitAnswer(ctx context.Context, conn io.Writer, streamed bool) (context.Context, func()) {
+	began := requestReceived(ctx)
 	if conn, ok := conn.(*responseStatsConn); ok {
-		conn.deliverBy(started.Add(deliveryLimit))
+		conn.deliverBy(began.Add(deliveryLimit))
 	}
-}
-
-// stopWhenClientLeaves ends the invocation for a request that is not streamed if
-// its client is not there any more, or cannot be seen, once unwatchedAnswer has
-// passed since started. So nobody pays for an answer that came after they had
-// given up. The function it returns ends the watch, looks a last time, and
-// returns what the answer's error now is: errClientLeft, errClientUnwatched or
-// err. A client that leaves earlier is charged for an answer that is ready by
-// then, as ever. Nobody waits for a batch item on its connection.
-func (i *providerInvocation) stopWhenClientLeaves(ctx context.Context, conn io.Writer, started time.Time) func(err error) error {
-	if isBatchExecutionContext(ctx) {
-		return func(err error) error { return err }
-	}
-	var mu sync.Mutex
-	var gone error
-	var ended bool
-	look := func() error {
-		if gone == nil && time.Since(started) >= unwatchedAnswer {
-			if connected, err := clientConnected(conn); err != nil {
-				gone = errClientUnwatched
-			} else if !connected {
-				gone = errClientLeft
+	watch := &answerWatch{}
+	watch.gone, watch.leave = context.WithCancelCause(context.WithoutCancel(ctx))
+	end := func() { watch.leave(nil) }
+	long := !isBatchExecutionContext(ctx)
+	if long && !streamed {
+		_, unwatched := clientConnected(conn)
+		long = unwatched == nil
+		watch.conn, watch.from = conn, began.Add(unwatchedAnswer)
+		looked := make(chan struct{})
+		timer := time.AfterFunc(time.Until(watch.from), func() {
+			defer close(looked)
+			watch.look()
+		})
+		end = func() {
+			watch.leave(nil)
+			if !timer.Stop() {
+				<-looked // the next request may be the connection's by then
 			}
 		}
-		return gone
 	}
-	mu.Lock()
-	defer mu.Unlock()
-	var timer *time.Timer
-	timer = time.AfterFunc(time.Until(started.Add(unwatchedAnswer)), func() {
-		mu.Lock()
-		defer mu.Unlock()
-		switch {
-		case ended:
-		case look() != nil:
-			i.cancel()
-		default:
-			timer.Reset(clientCheckEvery)
+	ctx = context.WithValue(ctx, answerWatchKey{}, watch)
+	return streamhttp.WithAnswerLimit(ctx, began, long), end
+}
+
+func (w *answerWatch) look() {
+	ticker := time.NewTicker(clientCheckEvery)
+	defer ticker.Stop()
+	for w.err() == nil {
+		select {
+		case <-ticker.C:
+		case <-w.gone.Done():
 		}
-	})
-	return func(err error) error {
-		mu.Lock()
-		defer mu.Unlock()
-		ended = true
-		timer.Stop()
-		if look() != nil {
-			return gone
-		}
-		return err
 	}
 }
 
-// streamWebSearch returns a context for the model calls of a streamed web search
-// and what its reply is written to. The model writes nothing while it plans, so
-// comments go out in between, as in every other stream. When the client does not
-// take the reply any more, the context ends with errClientLeft as its cause. The
-// function it returns ends the comments and the context.
-func streamWebSearch(ctx context.Context, chunked *chunkedWriter) (context.Context, io.Writer, func()) {
-	ctx, stop := context.WithCancelCause(ctx)
+// err looks for the client now, if it is time to, and says why nobody waits for
+// the answer any more.
+func (w *answerWatch) err() error {
+	if w == nil {
+		return nil
+	}
+	if w.conn != nil && time.Until(w.from) <= 0 {
+		if connected, err := clientConnected(w.conn); err != nil {
+			w.leave(errClientUnwatched)
+		} else if !connected {
+			w.leave(errClientLeft)
+		}
+	}
+	return context.Cause(w.gone)
+}
+
+// answerContext is for the work that an answer needs. It ends with the answer's
+// time, and when nobody waits for the answer any more.
+func answerContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	limited, cancelLimit := streamhttp.BoundAnswer(ctx)
+	limited, cancel := context.WithCancel(limited)
+	unlink := func() bool { return true }
+	if watch := answerWatchFrom(ctx); watch != nil {
+		unlink = context.AfterFunc(watch.gone, cancel)
+	}
+	return limited, func() {
+		unlink()
+		cancel()
+		cancelLimit()
+	}
+}
+
+// answerOver says why nothing more should begin for an answer, if that is so.
+func answerOver(ctx context.Context) error {
+	if gone := answerWatchFrom(ctx).err(); gone != nil {
+		return gone
+	}
+	ctx, cancel := streamhttp.BoundAnswer(ctx)
+	defer cancel()
+	return ctx.Err()
+}
+
+// refundIfGone gives the hold back if nobody waits for the answer any more, and
+// says why. Every request that is not settled yet asks this right before.
+func refundIfGone(ctx context.Context, gateway *trustedrouter.Client, auth *trustedrouter.Authorization, requestLogID string, started time.Time, metadata map[string]any) error {
+	gone := answerWatchFrom(ctx).err()
+	if gone == nil {
+		return nil
+	}
+	status, reason := 499, "client_closed"
+	if errors.Is(gone, errClientUnwatched) {
+		status, reason = 504, "client_unwatched"
+	}
+	refundFailedStream(ctx, gateway, auth, requestLogID, status, reason, time.Since(started).Seconds(), metadata)
+	return gone
+}
+
+// streamWebSearch returns what the reply to a streamed web search is written to.
+// The model writes nothing while it plans, so comments go out in between, as in
+// every other stream. A client that does not take the reply any more is gone. The
+// function that it returns ends the comments.
+func streamWebSearch(ctx context.Context, chunked *chunkedWriter) (io.Writer, func()) {
 	failed := func(error) {
 		chunked.Abort()
-		stop(errClientLeft)
+		answerWatchFrom(ctx).leave(errClientLeft)
 	}
 	out, quiet := startSSEKeepalive(ctx, chunked, sseKeepaliveEvery, failed)
-	return ctx, clientWriter{out, failed}, func() {
-		quiet()
-		stop(nil)
-	}
+	return clientWriter{out, failed}, quiet
 }
 
 type clientWriter struct {

@@ -26,30 +26,23 @@ func peerConnected(writer io.Writer) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	connected, failure := false, errNoClientSocket
-	if err := raw.Control(func(fd uintptr) {
-		// A file descriptor never exceeds int32 on Linux, but narrow only after
-		// proving it: a silent wraparound would poll the wrong descriptor.
-		if fd <= math.MaxInt32 {
-			connected, failure = socketConnected(int(fd))
-		}
-	}); err != nil {
+	var connected bool
+	var failure error
+	if err := raw.Control(func(fd uintptr) { connected, failure = socketConnected(fd) }); err != nil {
 		return false, err
 	}
 	return connected, failure
 }
 
-func socketConnected(fd int) (bool, error) {
-	poll := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN | unix.POLLRDHUP}}
-	for {
-		_, err := unix.Poll(poll, 0)
-		if err == unix.EINTR {
-			continue
-		}
-		if err != nil {
-			return false, err
-		}
-		break
+func socketConnected(fd uintptr) (bool, error) {
+	// A file descriptor never exceeds int32 on Linux, but narrow only after
+	// proving it: a silent wraparound would poll the wrong descriptor.
+	if fd > math.MaxInt32 {
+		return false, errNoClientSocket
+	}
+	poll := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLRDHUP}}
+	if _, err := again(func() (int, error) { return unix.Poll(poll, 0) }); err != nil {
+		return false, err
 	}
 	events := poll[0].Revents
 	if events&unix.POLLNVAL != 0 {
@@ -58,13 +51,24 @@ func socketConnected(fd int) (bool, error) {
 	if events&(unix.POLLERR|unix.POLLHUP|unix.POLLRDHUP) != 0 {
 		return false, nil
 	}
-	if events&unix.POLLIN != 0 {
-		var peek [1]byte
-		if n, _, err := unix.Recvfrom(fd, peek[:], unix.MSG_PEEK|unix.MSG_DONTWAIT); err == nil && n == 0 {
-			return false, nil
+	var next [1]byte
+	n, err := again(func() (int, error) {
+		n, _, err := unix.Recvfrom(int(fd), next[:], unix.MSG_PEEK|unix.MSG_DONTWAIT)
+		return n, err
+	})
+	if errors.Is(err, unix.EAGAIN) {
+		return true, nil
+	}
+	return n > 0, err
+}
+
+// again repeats a call that a signal interrupted.
+func again(call func() (int, error)) (int, error) {
+	for {
+		if n, err := call(); !errors.Is(err, unix.EINTR) {
+			return n, err
 		}
 	}
-	return true, nil
 }
 
 func clientSyscallConn(writer io.Writer) (syscall.Conn, bool) {

@@ -13,7 +13,6 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/adapter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/byokcache"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/llm"
-	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/streamhttp"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 )
@@ -61,8 +60,8 @@ func maybeServeChatWebSearch(
 	requestedModel := req.Model
 	started := time.Now()
 	// Each model call has a hold of its own, but all of them make one answer.
-	limitDelivery(conn, started)
-	ctx = streamhttp.WithAnswerLimit(ctx, started, req.Stream)
+	ctx, endWatch := limitAnswer(ctx, conn, req.Stream)
+	defer endWatch()
 	if !req.Stream {
 		outcome, err := executeResponsesWebSearch(ctx, req, runner, searcher, rootID, nil)
 		if err != nil {
@@ -80,13 +79,13 @@ func maybeServeChatWebSearch(
 	}
 	chunked := newChunkedWriter(conn)
 	defer chunked.Close()
-	modelCtx, stream, endStream := streamWebSearch(ctx, chunked)
+	stream, endStream := streamWebSearch(ctx, chunked)
 	defer endStream()
 	emitter := newChatWebSearchEmitter(stream, requestID, requestedModel, req)
 	if err := emitter.Start(); err != nil {
 		return true
 	}
-	outcome, err := executeResponsesWebSearch(modelCtx, req, runner, searcher, rootID, emitter)
+	outcome, err := executeResponsesWebSearch(ctx, req, runner, searcher, rootID, emitter)
 	if err != nil {
 		logResponsesWebSearchEnd(requestLogID, started, outcome, err)
 		_ = emitter.Fail(err)
@@ -254,11 +253,12 @@ func (emitter *chatWebSearchEmitter) Observe(delta adapter.StreamDelta) {
 	}
 }
 
-func (emitter *chatWebSearchEmitter) Replay(result adapter.StreamResult) {
+func (emitter *chatWebSearchEmitter) Replay(result adapter.StreamResult) error {
 	for _, thinking := range result.Thinking {
 		emitter.Observe(adapter.StreamDelta{Type: "thinking_delta", Text: thinking.Text})
 	}
 	emitter.Observe(adapter.StreamDelta{Type: "text_delta", Text: result.Text})
+	return emitter.writeErr
 }
 
 func (emitter *chatWebSearchEmitter) Finish(outcome responsesWebSearchOutcome) error {

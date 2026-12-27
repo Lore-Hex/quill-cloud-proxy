@@ -6,6 +6,7 @@ import (
 	"context"
 	"io"
 	"net"
+	"os"
 	"testing"
 	"time"
 
@@ -109,5 +110,14 @@ func TestClientConnected(t *testing.T) {
 	defer other.Close()
 	if _, err := clientConnected(&responseStatsConn{Conn: pipe}); err == nil {
 		t.Error("looked at a connection without a socket")
+	}
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	defer writer.Close()
+	if _, err := clientConnected(writer); err == nil {
+		t.Error("took a pipe for a socket")
 	}
 }

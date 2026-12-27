@@ -8,37 +8,53 @@ Clients must ignore comments and require the route's real terminal framing.
 
 ## How long an answer may take
 
-An answer may take up to 60 minutes from the start of its request
-(`streamhttp.LongAnswer`), as long as the provider is never silent for more than
-5 minutes. That end holds for all attempts of the request together, whatever a
-provider's own client allows. The hold on the caller's credit lasts 2 hours. An
-answer that runs into either limit fails and is refunded: a streamed one ends
-with an error event, any other one gets an error status.
+This is about `/v1/chat/completions`, `/v1/responses` and `/v1/messages`. An
+answer may take up to 60 minutes (`streamhttp.LongAnswer`), as long as the
+provider is never silent for more than 5 minutes. The time counts from when the
+gateway has received the request. It holds for all attempts of the request
+together, whatever a provider's own client allows. The hold on the caller's
+credit lasts 2 hours. An answer that runs into either limit fails and is
+refunded: a streamed one ends with an error event, any other one gets an error
+status.
 
 A client that is not streaming gets that time only while it is connected. From
 minute 10 on, the gateway looks at the connection four times a second and once
-more when the answer is ready. If the client has closed it, the gateway stops the
-provider and refunds the request (`499 client_closed`), so nobody pays for an
+more before it bills the answer. If the client has closed it, the gateway stops
+the provider and refunds the request (`499 client_closed`), so nobody pays for an
 answer that came after they had given up. If the connection cannot be looked at,
-the request fails and is refunded. As before, an answer that is ready
-within 10 minutes is charged even if its client has left. A client that leaves
-after that last look, while the answer is billed and sent, is charged too. Most
-client libraries stop waiting after 10 minutes unless told otherwise, so stream
-long answers, or raise the library's timeout.
+the request fails and is refunded (`504 client_unwatched`). As before, an answer
+that is ready within 10 minutes is charged even if its client has left. A client
+that leaves after that last look, while the answer is billed and sent, is charged
+too. Most client libraries stop waiting after 10 minutes unless told otherwise,
+so stream long answers, or raise the library's timeout.
 
 These keep what the provider's client allows, mostly 10 minutes for each call:
-batch items, web search requests that are not streamed, embeddings, rerank and
-other calls that do not write an answer. Fusion and advisor models keep limits of their own. Maple ends
-an answer after 90 seconds of silence.
+batch items, embeddings, rerank and other calls that do not write an answer.
+Fusion and advisor models keep limits of their own. Maple ends an answer after 90
+seconds of silence.
 
-A streamed web search is one answer: planning, searching and writing share the 60
-minutes. Each model call is billed on its own, so a plan and its searches stay
-charged when a later call fails or the client leaves during it. Comments keep the
-stream alive while the model plans, and tell the gateway when the client is gone.
+### Web search
 
-A client that reads slowly may take its answer until 90 minutes after the start
-of the request. Then the gateway closes the connection and refunds what is not
-settled yet.
+With the gateway's own web search on `/v1/chat/completions` and `/v1/responses`,
+planning, searching and writing are one answer and share the 60 minutes. Each
+model call is billed on its own, so a plan and its searches stay charged when a
+later call fails or the client leaves during it. No call begins once the client
+is known to be gone or the time is over. A streamed search sends its status 200
+and first events before anything is authorized, so a refusal arrives as an error
+event. Comments keep the stream alive while the model plans, and tell the gateway
+when the client is gone.
+
+Claude's own web search on `/v1/messages` is one call to the provider. The
+searches that it makes are known, and billed, only at its end. So the gateway
+lets a streamed one finish within its 60 minutes and charges it even if the
+client has left.
+
+### Slow readers and restarts
+
+A client that reads slowly may take its answer until 90 minutes after the gateway
+has received the request. Then the gateway closes the connection and refunds what
+is not settled yet, except for a Claude web search as above. A client that hangs
+up right after the last event of its answer has the whole answer and is charged.
 
 A gateway that is being replaced gives running requests only its normal grace
 period (see [enclave-shutdown.md](runbooks/enclave-shutdown.md)), however long
@@ -46,8 +62,8 @@ they may take.
 
 ## Response headers
 
-HTTP 200 is not sent before authorization, route acceptance and any required
-initial usage heartbeat succeed. This preserves meaningful HTTP failures.
+Except for a streamed web search (above), HTTP 200 is not sent before
+authorization, route acceptance and any required initial usage heartbeat succeed. This preserves meaningful HTTP failures.
 Legacy upstreams that do not signal acceptance still release headers on their
 first event. Keepalives cannot repair a failed TCP/TLS handshake or upload.
 

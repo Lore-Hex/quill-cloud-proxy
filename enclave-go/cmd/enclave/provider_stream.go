@@ -20,7 +20,6 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/requesttiming"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/shadowobserve"
-	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/streamhttp"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/upstreamcert"
@@ -50,7 +49,7 @@ func startProviderInvocation(
 	authorization *trustedrouter.Authorization,
 	requestLogID string,
 ) *providerInvocation {
-	providerCtx, cancel := context.WithCancel(ctx)
+	providerCtx, cancel := answerContext(ctx)
 	pr, pw := io.Pipe()
 	selectedRoute := newSelectedRouteTracker()
 	done := make(chan struct{})
@@ -182,8 +181,6 @@ func invokeProviderStream(
 	useLongLastCandidateBudget bool,
 	allowTransientRetries bool,
 ) {
-	ctx, cancelAnswer := streamhttp.BoundAnswer(ctx)
-	defer cancelAnswer()
 	options := invokeOptions
 	if len(options) == 0 {
 		options = []llm.InvokeOptions{{Model: req.Model}}

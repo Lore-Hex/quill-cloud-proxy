@@ -25,9 +25,8 @@ var refundHoldFailures atomic.Int64
 // expiry sweep, as it always has. Queueing refunds safely means they can never
 // cost a settle its place in the retry queue, the worker's time at shutdown,
 // or its room in the outbox, and that is a change of its own. The paths that
-// already queued a failed refund for retry (refundFailedStream on the chat and
-// responses stream, and the Polyphemus fallback) are untouched and do not come
-// through here.
+// queue a failed refund for retry (refundFailedStream on every stream and for a
+// client that has left, and the Polyphemus fallback) do not come through here.
 func refundHold(ctx context.Context, gateway *trustedrouter.Client, auth *trustedrouter.Authorization, status int, reason string, elapsedSeconds float64, metadata map[string]any) {
 	if gateway == nil || !gateway.Enabled() || auth == nil {
 		return

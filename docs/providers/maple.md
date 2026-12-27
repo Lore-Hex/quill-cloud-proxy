@@ -271,8 +271,8 @@ What changes and what does not:
     another provider or fails.
   - A helper that is replaced serves the requests it has to their end, which can
     take an hour. After that, or when its gateway is gone, it ends by itself
-    within a second: it reports to the gateway once a second, and nobody reads that any
-    more. The gateway also kills it, where it may (`CAP_KILL`).
+    within a second: it reports to the gateway once a second, and nobody reads
+    that any more. The gateway also kills it, where it may (`CAP_KILL`).
   - `enclave.maple_shared event="..."` logs `started`, `session` (one was
     opened), `ended`, `retired` and `unavailable`. About one `session` an hour
     for each busy gateway is normal. Many mean that sessions are not reused.
@@ -1194,17 +1194,21 @@ input 0 and authenticated completion (1,456 ms, not a latency benchmark).
 All three multi-provider image recipes now source-build the static helper with
 a locked dependency graph, and dispatch enters it before BYOK or generic HTTP.
 The Go supervisor in `enclave-go/internal/maple` adds what follows. The user ids,
-the 32 children and the ten minutes are those of helpers that serve one request;
-the one that requests share has user id 65232 and no time limit (see Sessions).
+the 32 children and the end of the child with its request are those of helpers
+that serve one request; the one that requests share has user id 65232 and goes on
+until it is replaced (see Sessions). The time limit of a request is the same with
+both.
 
 - Credentials and request bodies over bounded stdin pipes, no command-line
   secrets or inherited provider environment; redacted subprocess failures.
 - An explicit child-launch flag, dropped per-request UID/GID (65200-65231),
   cleared supplementary groups, no privilege gains and disabled core dumps.
   Ordinary startup never probes or closes inherited descriptors.
-- At most 32 live children, a ten-minute request bound (for an answer that may
-  take longer, what is left of its hour), cancellation/reaping and release of
-  capacity only after the child exits. No automatic replay.
+- At most 32 live children, cancellation/reaping and release of capacity only
+  after the child exits. No automatic replay.
+- A time limit for each request: ten minutes, or, for an answer that may take
+  longer, what is left of its hour (see
+  [streaming-reliability.md](../streaming-reliability.md)).
 - Domain-separated cache roots from the server-authorized workspace scope;
   missing scopes use fresh independent roots.
 - A second terminal gate withholding `[DONE]` until the authenticated helper

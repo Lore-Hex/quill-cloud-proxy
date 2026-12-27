@@ -16,7 +16,6 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/adapter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/byokcache"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/llm"
-	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/streamhttp"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/websearch"
@@ -119,7 +118,7 @@ type webSearchEmitter interface {
 	SearchStarted(index int, callID, query string) error
 	SearchCompleted(index int, call types.ResponseWebSearchCall) error
 	Observe(delta adapter.StreamDelta)
-	Replay(result adapter.StreamResult)
+	Replay(result adapter.StreamResult) error
 }
 
 type liveResponsesWebSearchModelRunner struct {
@@ -139,6 +138,9 @@ func (runner liveResponsesWebSearchModelRunner) Run(
 	validate func(adapter.StreamResult) error,
 	streamed bool,
 ) (fusionCallResult, error) {
+	if err := answerOver(ctx); err != nil {
+		return fusionCallResult{}, err
+	}
 	// Web search never reaches the plain chat handler's pre-authorize check,
 	// so it does its own: refuse before any hold when every provider this
 	// credential and stage were last authorized for has an open circuit.
@@ -240,8 +242,8 @@ func maybeServeResponsesWebSearch(
 	requestedModel := req.Model
 	started := time.Now()
 	// Each model call has a hold of its own, but all of them make one answer.
-	limitDelivery(conn, started)
-	ctx = streamhttp.WithAnswerLimit(ctx, started, req.Stream)
+	ctx, endWatch := limitAnswer(ctx, conn, req.Stream)
+	defer endWatch()
 	fmt.Fprintf(os.Stderr,
 		"enclave.responses_web_search_start request_log_id=%q stream=%t max_tool_calls=%d context_size=%q\n",
 		requestLogID, req.Stream, req.Response.WebSearch.MaxCalls, req.Response.WebSearch.SearchContextSize,
@@ -263,16 +265,19 @@ func maybeServeResponsesWebSearch(
 	}
 	chunked := newChunkedWriter(conn)
 	defer chunked.Close()
-	modelCtx, stream, endStream := streamWebSearch(ctx, chunked)
+	stream, endStream := streamWebSearch(ctx, chunked)
 	defer endStream()
 	emitter := newResponsesWebSearchEmitter(stream, responseID, requestedModel, req)
 	if err := emitter.Start(); err != nil {
 		return true
 	}
-	outcome, err := executeResponsesWebSearch(modelCtx, req, runner, searcher, rootID, emitter)
+	outcome, err := executeResponsesWebSearch(ctx, req, runner, searcher, rootID, emitter)
 	if err != nil {
 		logResponsesWebSearchEnd(requestLogID, started, outcome, err)
-		_ = emitter.Fail(err)
+		if emitter.Fail(err) == nil {
+			endStream()
+			_ = chunked.Complete()
+		}
 		return true
 	}
 	logResponsesWebSearchEnd(requestLogID, started, outcome, nil)
@@ -339,8 +344,15 @@ func executeResponsesWebSearch(
 		func(result adapter.StreamResult) error {
 			var parseErr error
 			queries, parseErr = plannerWebSearchQueries(result, config.MaxCalls)
-			if parseErr != nil || len(queries) == 0 {
+			if parseErr != nil {
 				return parseErr
+			}
+			if len(queries) == 0 {
+				// This is the whole answer, so it goes out before it is billed.
+				if emitter == nil {
+					return nil
+				}
+				return emitter.Replay(result)
 			}
 			for index := range queries {
 				queries[index].PublicID = newWebSearchID()
@@ -393,9 +405,6 @@ func executeResponsesWebSearch(
 	}
 	if len(queries) == 0 {
 		populateResponsesWebSearchUsage(&outcome)
-		if emitter != nil {
-			emitter.Replay(planner.Result)
-		}
 		return outcome, nil
 	}
 	finalReq := webSearchFinalRequest(req, planner.Result, queries, searchResults)
@@ -474,7 +483,7 @@ func runPlannedWebSearch(
 		}
 	}
 	searchOptions := exaSearchOptions(config)
-	searchCtx, cancelSearch := context.WithCancel(ctx)
+	searchCtx, cancelSearch := answerContext(ctx)
 	defer cancelSearch()
 	var firstErr error
 	var errMu sync.Mutex

@@ -1265,6 +1265,7 @@ type chunkedWriter struct {
 	requireCleanComplete bool
 	complete             bool
 	closed               bool
+	broken               error // the connection failed between two chunks
 }
 
 func newChunkedWriter(w io.Writer) *chunkedWriter {
@@ -1276,6 +1277,9 @@ func (c *chunkedWriter) Write(p []byte) (int, error) {
 	defer c.mu.Unlock()
 	if c.closed {
 		return 0, io.ErrClosedPipe
+	}
+	if c.broken != nil {
+		return 0, c.broken
 	}
 	if len(p) == 0 {
 		return 0, nil
@@ -1290,9 +1294,9 @@ func (c *chunkedWriter) Write(p []byte) (int, error) {
 	if err != nil {
 		return n, err
 	}
-	if _, err := c.w.Write([]byte("\r\n")); err != nil {
-		return n, err
-	}
+	// The client has all of p, so p was written, also if nothing can follow. A
+	// client may hang up as soon as it has read the last event of its answer.
+	_, c.broken = c.w.Write([]byte("\r\n"))
 	return n, nil
 }
 
@@ -1315,6 +1319,10 @@ func (c *chunkedWriter) closeLocked() error {
 			controller.DisableResponseReuse()
 		}
 		return nil
+	}
+	if c.broken != nil {
+		disableResponseReuse(c.w)
+		return c.broken
 	}
 	_, err := c.w.Write([]byte("0\r\n\r\n"))
 	return err

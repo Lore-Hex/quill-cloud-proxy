@@ -316,11 +316,13 @@ func (emitter *responsesWebSearchEmitter) Observe(delta adapter.StreamDelta) {
 	}
 }
 
-func (emitter *responsesWebSearchEmitter) Replay(result adapter.StreamResult) {
+func (emitter *responsesWebSearchEmitter) Replay(result adapter.StreamResult) error {
 	for _, thinking := range result.Thinking {
-		_ = emitter.emitReasoning(thinking.Text)
+		if err := emitter.emitReasoning(thinking.Text); err != nil {
+			return err
+		}
 	}
-	_ = emitter.emitText(result.Text)
+	return emitter.emitText(result.Text)
 }
 
 func (emitter *responsesWebSearchEmitter) startMessage() error {
