@@ -1414,21 +1414,15 @@ func TransformResponsesStreamControlled(
 				}
 			}
 			response := responsesObject(responseID, model, "", nil, inputTokens, 0, 0, 0, created, "incomplete", textConfig, meta)
-			if len(usageFields) > 0 {
-				responseUsage, _ := response["usage"].(map[string]any)
-				if responseUsage == nil {
-					responseUsage = map[string]any{}
-					response["usage"] = responseUsage
-				}
-				for key, value := range usageFields {
-					responseUsage[key] = value
-				}
-			}
 			response["output"] = compactItems
 			response["incomplete_details"] = map[string]any{"reason": map[bool]string{true: "max_output_tokens", false: "server_error"}[termination.TRFinishReason == "cap_reached"]}
 			response["tr_finish_reason"] = termination.TRFinishReason
 			if err := writeSettlementMetadata(w, control, result, nil, true); err != nil {
 				return err
+			}
+			// Not before: an asynchronous settlement fills the fields in just now.
+			if len(usageFields) > 0 {
+				response["usage"] = usageFields
 			}
 			if err := writeResponseEventSeq(w, &seq, "response.incomplete", map[string]any{"type": "response.incomplete", "response": response}); err != nil {
 				return err

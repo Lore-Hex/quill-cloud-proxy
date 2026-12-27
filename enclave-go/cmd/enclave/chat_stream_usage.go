@@ -14,15 +14,39 @@ func annotateChatTerminalUsage(terminal adapter.StreamTerminal, settlement *trus
 	if !settlement.HasCost() || terminal.UsageFields == nil {
 		return
 	}
-	prompt := usage.InputTokens
-	if !usage.UsageEstimated {
-		// Anthropic's count leaves out the cached tokens; an estimate does not.
-		prompt = adapter.FullPromptTokens(usage.InputTokens, usage.CacheReadInputTokens, usage.CacheCreationInputTokens, usage.InputExcludesCache)
-	}
+	prompt := fullPromptTokens(usage)
 	terminal.UsageFields["prompt_tokens"] = prompt
 	terminal.UsageFields["completion_tokens"] = usage.OutputTokens
 	terminal.UsageFields["total_tokens"] = prompt + usage.OutputTokens
 	terminal.UsageFields["usage_estimated"] = usage.UsageEstimated
+}
+
+// annotateCutResponsesUsage gives a Responses stream that the gateway itself has
+// cut off the counts that were submitted for settlement. If the control plane had
+// billed the stream's last heartbeat by then, and says for which counts, it is
+// those, so that they fit the cost.
+func annotateCutResponsesUsage(fields map[string]any, settlement *trustedrouter.SettleResult, usage trustedrouter.Usage) {
+	if fields == nil {
+		return
+	}
+	prompt, cached, output, reasoning := fullPromptTokens(usage), usage.CacheReadInputTokens, usage.OutputTokens, usage.ReasoningTokens
+	if settlement != nil && settlement.Disposition == trustedrouter.DispositionReapedSnapshot && settlement.InputTokens+settlement.OutputTokens > 0 {
+		prompt, cached, output, reasoning = settlement.InputTokens, settlement.CacheReadInputTokens, settlement.OutputTokens, settlement.ReasoningTokens
+		fields["usage_estimated"] = true // a heartbeat counts the bytes of the output
+	}
+	fields["input_tokens"] = prompt
+	fields["input_tokens_details"] = map[string]any{"cached_tokens": cached}
+	fields["output_tokens"] = output
+	fields["output_tokens_details"] = map[string]any{"reasoning_tokens": reasoning}
+	fields["total_tokens"] = prompt + output
+}
+
+func fullPromptTokens(usage trustedrouter.Usage) int {
+	if usage.UsageEstimated {
+		return usage.InputTokens
+	}
+	// Anthropic's count leaves out the cached tokens; an estimate does not.
+	return adapter.FullPromptTokens(usage.InputTokens, usage.CacheReadInputTokens, usage.CacheCreationInputTokens, usage.InputExcludesCache)
 }
 
 // Decorate existing usage frames at emission time, after winner selection and
