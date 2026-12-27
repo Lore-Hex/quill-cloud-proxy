@@ -105,6 +105,10 @@ func readMiniMaxAudio(resp *http.Response, req *Request) ([]byte, error) {
 }
 
 func validMiniMaxMP3(audio []byte) bool {
+	return validMP3(audio, 32000)
+}
+
+func validMP3(audio []byte, requiredRate int) bool {
 	// Strip the bounded ID3 tag before feeding the upstream decoder; it
 	// may otherwise allocate the declared tag length from untrusted input.
 	if bytes.HasPrefix(audio, []byte("ID3")) {
@@ -127,7 +131,7 @@ func validMiniMaxMP3(audio []byte) bool {
 		return false
 	}
 	decoder, err := mp3.NewDecoder(bytes.NewBuffer(audio))
-	if err != nil || decoder.SampleRate() != 32000 {
+	if err != nil || (requiredRate != 0 && decoder.SampleRate() != requiredRate) {
 		return false
 	}
 	var pcm [4096]byte

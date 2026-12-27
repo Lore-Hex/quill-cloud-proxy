@@ -8,27 +8,45 @@ import (
 
 func TestVideoModelsIncludeLaunchAndExpansionSet(t *testing.T) {
 	want := map[string]bool{
-		"bytedance/seedance-2.5":      false,
-		"bytedance/seedance-2.0":      false,
-		"bytedance/seedance-2.0-fast": false,
-		"google/veo-3.1":              false,
-		"google/veo-3.1-fast":         false,
-		"runway/gen-4.5":              false,
-		"kling/v4":                    false,
-		"kling/v3-pro":                false,
-		"kling/o3-pro":                false,
-		"alibaba/wan-2.7":             false,
-		"shengshu/vidu-q3":            false,
-		"pixverse/c1":                 false,
-		"lightricks/ltx-2.3":          false,
-		"lightricks/ltx-2.3-fast":     false,
-		"google/gemini-omni-flash":    false,
-		"minimax/hailuo-3":            false,
-		"minimax/h3-max":              false,
-		"x-ai/grok-imagine-video":     false,
-		"decart/lucy-2.5":             false,
-		"decart/lucy-vton-3.5":        false,
-		"decart/lucy-restyle-2":       false,
+		"tencent/kling-video-v4":                false,
+		"tencent/kling-video-v4-flash":          false,
+		"tencent/kling-video-v4.5-preview":      false,
+		"tencent/minimax-video-h3-highspeed":    false,
+		"tencent/minimax-video-h3-lite":         false,
+		"tencent/pixverse-video-v6.0-max":       false,
+		"tencent/pixverse-video-v7":             false,
+		"tencent/vidu-video-q3-pro":             false,
+		"tencent/vidu-video-q3-turbo":           false,
+		"tencent/vidu-video-q3":                 false,
+		"tencent/vidu-video-q4-preview":         false,
+		"tencent/wand-vega-video-1.0-lite":      false,
+		"tencent/wand-vega-video-1.0-rtc":       false,
+		"tencent/wand-vega-video-1.5-lite":      false,
+		"tencent/wand-vega-video-1.8-flash":     false,
+		"tencent/wand-vega-video-1.8-flash-hw":  false,
+		"tencent/wand-vega-video-1.8-flash-hwp": false,
+		"tencent/wand-vega-motion-1.0-lite":     false,
+		"bytedance/seedance-2.5":                false,
+		"bytedance/seedance-2.0":                false,
+		"bytedance/seedance-2.0-fast":           false,
+		"google/veo-3.1":                        false,
+		"google/veo-3.1-fast":                   false,
+		"runway/gen-4.5":                        false,
+		"kling/v4":                              false,
+		"kling/v3-pro":                          false,
+		"kling/o3-pro":                          false,
+		"alibaba/wan-2.7":                       false,
+		"shengshu/vidu-q3":                      false,
+		"pixverse/c1":                           false,
+		"lightricks/ltx-2.3":                    false,
+		"lightricks/ltx-2.3-fast":               false,
+		"google/gemini-omni-flash":              false,
+		"minimax/hailuo-3":                      false,
+		"minimax/h3-max":                        false,
+		"x-ai/grok-imagine-video":               false,
+		"decart/lucy-2.5":                       false,
+		"decart/lucy-vton-3.5":                  false,
+		"decart/lucy-restyle-2":                 false,
 	}
 	if falMediaAvailable {
 		want["sand-ai/magi-2"] = false
@@ -327,7 +345,7 @@ func TestModelsJSONIsTruthfulAboutProviderPrivacy(t *testing.T) {
 	if err := json.Unmarshal(body, &payload); err != nil {
 		t.Fatal(err)
 	}
-	wantCount := 21
+	wantCount := 39
 	if falMediaAvailable {
 		wantCount++
 	}
