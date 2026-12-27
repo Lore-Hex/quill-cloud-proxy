@@ -525,6 +525,9 @@ raise the limit.
 After a 429 the gateway goes to the next allowed provider at once. If Privatemode
 is the last one, it waits for the next UTC minute (plus 1 to 16 seconds, to
 spread the waiting requests) and asks again, at most twice. If that fails too,
-the caller gets the 429 with a `Retry-After` for the next minute. See
+the caller gets the 429 with a `Retry-After` for the next minute (not if the
+provider of the route is hidden). It does not wait for a client that has left, in
+a circuit breaker's probe, or for batch items and Pool grants, whose schedulers
+decide on the next try. See
 `enclave-go/cmd/enclave/provider_quota_wait.go`. More traffic than the quota
 allows for several minutes needs a higher limit from Privatemode.

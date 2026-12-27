@@ -1,11 +1,14 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"math/rand/v2"
 	"net/http"
 	"strconv"
 	"time"
 
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/upstreamerror"
 )
 
@@ -21,39 +24,48 @@ const (
 	// The waiting requests are spread out, so that they do not all arrive in
 	// the same instant.
 	providerQuotaSpread = 15 * time.Second
+	// A retry needs at least this long for its first output. With less time
+	// left it is not worth waiting for.
+	providerQuotaMinAttempt = time.Minute
 )
 
 // minuteQuotaRefusal reports whether err is provider's refusal for a quota that
-// starts again with the next UTC minute.
+// starts again with the next UTC minute. An account without funds, or a refusal
+// of the gateway's own, does not get better with the next minute.
 func minuteQuotaRefusal(provider string, err error) bool {
-	if provider != "privatemode" || isClientInputError(err) {
+	if provider != "privatemode" || isClientInputError(err) || upstreamerror.IsLocal(err) || upstreamerror.FundingExhausted(err) {
 		return false
 	}
 	status, ok := upstreamerror.Status(err)
 	return ok && status == http.StatusTooManyRequests
 }
 
-// untilNextQuotaMinute is the time from now until the next UTC minute has
-// safely begun.
-func untilNextQuotaMinute(now time.Time) time.Duration {
-	return now.Truncate(providerQuotaWindow).Add(providerQuotaWindow + providerQuotaMargin).Sub(now)
+// waitsForQuotaMinute reports whether the request should wait for the next
+// minute after err. Batch items and Pool grants keep the short waits: their
+// schedulers have to hear of the refusal soon, and a wait would hold a worker.
+func waitsForQuotaMinute(ctx context.Context, authorization *trustedrouter.Authorization, provider string, err error) bool {
+	return minuteQuotaRefusal(provider, err) && !isBatchExecutionContext(ctx) &&
+		!authorization.AuctionGranted() && !authorization.ForSealedItem()
 }
 
-// sameProviderRetryWait is how long to wait before asking provider again.
-func sameProviderRetryWait(provider string, err error, tryN int, now time.Time) time.Duration {
-	if minuteQuotaRefusal(provider, err) {
-		// #nosec G404 -- spreads retries over time; nothing depends on its secrecy.
-		return untilNextQuotaMinute(now) + rand.N(providerQuotaSpread)
-	}
-	return transientUpstreamBackoff(tryN)
+func nextQuotaMinute(after time.Time) time.Time {
+	return after.Truncate(providerQuotaWindow).Add(providerQuotaWindow + providerQuotaMargin)
+}
+
+// quotaMinuteWait is how long to wait from now before asking again.
+func quotaMinuteWait(now time.Time) time.Duration {
+	// #nosec G404 -- spreads retries over time; nothing depends on its secrecy.
+	return nextQuotaMinute(now).Sub(now) + rand.N(providerQuotaSpread)
 }
 
 // quotaRetryHeaders tells the caller when a quota refusal is worth repeating.
-// It returns nil for every other error.
-func quotaRetryHeaders(err error, now time.Time) map[string]string {
-	option, ok := invokeAttemptOption(err)
-	if !ok || !minuteQuotaRefusal(option.Provider, err) {
+// It returns nil for every other error, and for a route whose provider is not
+// public: only one provider's refusals have this header.
+func quotaRetryHeaders(err error, authorization *trustedrouter.Authorization, now time.Time) map[string]string {
+	var attempt *invokeAttemptError
+	if !errors.As(err, &attempt) || !minuteQuotaRefusal(attempt.option.Provider, err) ||
+		hidesUpstreamIdentity(authorization) || errorHidesUpstream(err) {
 		return nil
 	}
-	return map[string]string{"Retry-After": strconv.Itoa(retryAfterSeconds(untilNextQuotaMinute(now)))}
+	return map[string]string{"Retry-After": strconv.Itoa(retryAfterSeconds(nextQuotaMinute(attempt.at).Sub(now)))}
 }

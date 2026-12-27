@@ -465,8 +465,18 @@ func invokeProviderStream(
 			if providerCircuits.Tripped(circuitTicket) && providerDownFailure(err, false) {
 				break
 			}
-			backoff := sameProviderRetryWait(option.Provider, err, tryN, time.Now())
-			if time.Until(candidateDeadline) <= backoff {
+			backoff := transientUpstreamBackoff(tryN)
+			needed := time.Duration(0)
+			quotaWait := waitsForQuotaMinute(ctx, authorization, option.Provider, err)
+			if quotaWait {
+				// A probe that waited would keep every other request away from
+				// a provider that has just answered.
+				if providerCircuits.Tripped(circuitTicket) {
+					break
+				}
+				backoff, needed = quotaMinuteWait(time.Now()), providerQuotaMinAttempt
+			}
+			if time.Until(candidateDeadline) <= backoff+needed {
 				break
 			}
 			retryStart := phases.Now()
@@ -480,6 +490,16 @@ func invokeProviderStream(
 					sentErr = err
 				}
 				break
+			}
+			if quotaWait {
+				if gone := answerWatchFrom(ctx).clientLeft(); gone != nil {
+					err = gone
+					break
+				}
+				// Another provider may be available again by now.
+				if laterCandidateAllowed(options[i+1:], req.Model, tenant) {
+					break
+				}
 			}
 		}
 		if sentWriter == nil {
@@ -568,6 +588,7 @@ func preferredProviderError(previous, current error) error {
 type invokeAttemptError struct {
 	err    error
 	option llm.InvokeOptions
+	at     time.Time // when the attempt failed
 }
 
 func (e *invokeAttemptError) Error() string {
@@ -592,7 +613,7 @@ func withInvokeAttemptError(err error, option llm.InvokeOptions) error {
 	if errors.As(err, &existing) {
 		return err
 	}
-	return &invokeAttemptError{err: err, option: option}
+	return &invokeAttemptError{err: err, option: option, at: time.Now()}
 }
 
 func invokeAttemptOption(err error) (llm.InvokeOptions, bool) {

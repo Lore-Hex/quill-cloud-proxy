@@ -136,6 +136,19 @@ func (w *answerWatch) err() error {
 	return context.Cause(w.gone)
 }
 
+// clientLeft looks for the client now, however early it is, and returns
+// errClientLeft if it is gone. A connection that cannot tell counts as there.
+func (w *answerWatch) clientLeft() error {
+	if w == nil || w.conn == nil {
+		return nil
+	}
+	if connected, err := clientConnected(w.conn); err != nil || connected {
+		return nil
+	}
+	w.leave(errClientLeft)
+	return errClientLeft
+}
+
 // answerContext is for the work that an answer needs. It ends with the answer's
 // time, and when nobody waits for the answer any more.
 func answerContext(ctx context.Context) (context.Context, context.CancelFunc) {
