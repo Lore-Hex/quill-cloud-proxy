@@ -67,12 +67,6 @@ func (runner *fakeResponsesWebSearchRunner) Run(
 		return fusionCallResult{}, errors.New("unexpected model call")
 	}
 	result := runner.results[index]
-	if validate != nil {
-		if err := validate(result.Result); err != nil {
-			return fusionCallResult{}, err
-		}
-	}
-	runner.requests = append(runner.requests, cloneChatRequest(req))
 	if observer != nil {
 		for _, block := range result.Result.Thinking {
 			observer(adapter.StreamDelta{Type: "thinking_delta", Text: block.Text})
@@ -81,6 +75,12 @@ func (runner *fakeResponsesWebSearchRunner) Run(
 			observer(adapter.StreamDelta{Type: "text_delta", Text: result.Result.Text})
 		}
 	}
+	if validate != nil {
+		if err := validate(result.Result); err != nil {
+			return fusionCallResult{}, err
+		}
+	}
+	runner.requests = append(runner.requests, cloneChatRequest(req))
 	return result, nil
 }
 
@@ -456,6 +456,9 @@ func TestResponsesWebSearchStreamingUsesStableItemIDAndCompletes(t *testing.T) {
 		if !strings.Contains(stream, event) {
 			t.Fatalf("stream missing %q:\n%s", event, stream)
 		}
+	}
+	if deltas, done, last := strings.Count(stream, "event: response.output_text.delta\n"), strings.Index(stream, "event: response.output_text.done\n"), strings.LastIndex(stream, "event: response.output_text.delta\n"); deltas != 2 || last > done { // the answer and its sources
+		t.Fatalf("%d pieces of text, the last one at %d and the end at %d:\n%s", deltas, last, done, stream)
 	}
 	if len(outcome.WebCalls) != 1 {
 		t.Fatalf("web calls = %#v", outcome.WebCalls)

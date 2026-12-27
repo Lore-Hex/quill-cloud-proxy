@@ -86,10 +86,10 @@ func maybeServeChatWebSearch(
 		return true
 	}
 	outcome, err := executeResponsesWebSearch(ctx, req, runner, searcher, rootID, emitter)
+	endStream() // no comment may follow the last event
 	if err != nil {
 		logResponsesWebSearchEnd(requestLogID, started, outcome, err)
 		_ = emitter.Fail(err)
-		endStream()
 		_ = chunked.Complete()
 		return true
 	}
@@ -97,7 +97,6 @@ func maybeServeChatWebSearch(
 	if err := emitter.Finish(outcome); err != nil {
 		return true
 	}
-	endStream()
 	_ = chunked.Complete()
 	return true
 }

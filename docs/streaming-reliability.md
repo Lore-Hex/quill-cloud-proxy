@@ -15,9 +15,10 @@ gateway has received the request. It holds for all attempts of the request
 together, whatever a provider's own client allows. The hold on the caller's
 credit lasts 2 hours. An answer that runs into either limit fails and is
 refunded: a streamed one ends with an error event, any other one gets an error
-status. If a refund for a request that has run for 10 minutes or more does not
-get through, it is sent again, as every refund for a plain stream is. Other failed
-refunds leave the hold to end by itself.
+status. If the refund for a stream that failed on its way, for a client that has
+left, or for any request that has run for 10 minutes or more does not get through,
+it waits in the retry queue, as far as that has room. Other refunds are sent once.
+Without a refund the hold ends by itself.
 
 A client that is not streaming gets that time only while it is connected. From
 minute 10 on, the gateway looks at the connection four times a second and once
@@ -30,6 +31,11 @@ that is ready within 10 minutes is charged even if its client has left. A client
 that leaves after that last look, while the answer is billed and sent, is charged
 too. Most client libraries stop waiting after 10 minutes unless told otherwise,
 so stream long answers, or raise the library's timeout.
+
+A client that is streaming is gone when something can no longer be written to it.
+The first write after it has left still succeeds, so from minute 10 on the gateway
+also looks at the connection right before it bills the answer. A client that has
+closed only its sending side counts as gone then, too.
 
 These keep what the provider's client allows, mostly 10 minutes for each call:
 batch items, embeddings, rerank and other calls that do not write an answer.
@@ -45,7 +51,8 @@ later call fails or the client leaves during it. No call begins once the client
 is known to be gone or the time is over. A streamed search sends its status 200
 and first events before anything is authorized, so a refusal arrives as an error
 event. Comments keep the stream alive while the model plans, and tell the gateway
-when the client is gone. The text of an answer and its calls of the caller's
+when the client is gone. After a silence it also writes one before it bills a
+model call or begins the next step. The text of an answer and its calls of the caller's
 functions are written before the model call that made them is billed. Citations
 of a chat, usage and the last event follow.
 

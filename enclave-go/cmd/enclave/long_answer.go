@@ -47,10 +47,12 @@ func answerGone(err error) (*adapter.AdapterError, string) {
 // for the answer (answerContext) but never a call about the bill: a hold whose
 // authorization was broken off could not be given back.
 type answerWatch struct {
-	gone  context.Context // its cause is errClientLeft or errClientUnwatched
-	leave context.CancelCauseFunc
-	conn  io.Writer // to look at, if it says anything
-	from  time.Time // and from when on
+	gone     context.Context // its cause is errClientLeft or errClientUnwatched
+	leave    context.CancelCauseFunc
+	conn     io.Writer // to look at, if there is one
+	from     time.Time // and from when on
+	streamed bool      // so it need not be possible to look
+	ask      func()    // writes to the client of a stream, and leaves if that fails
 }
 
 type answerWatchKey struct{}
@@ -65,22 +67,27 @@ func answerWatchFrom(ctx context.Context) *answerWatch {
 // streamed has it as long as its client is there: from unwatchedAnswer on, the
 // request ends if the client is not, or if the connection cannot tell. So nobody
 // pays for an answer that came after they had given up. A client that leaves
-// earlier is charged for an answer that is ready by then, as ever. Nobody waits
-// for a batch item on its connection; it keeps what its provider's client allows,
-// mostly ten minutes. The function that limitAnswer returns ends the watch.
+// earlier is charged for an answer that is ready by then, as ever. Writing tells
+// when the client of a stream has left, but not at once: the first write after
+// that still succeeds. So a stream is looked at too, from the same time on, right
+// before it is billed. Nobody waits for a batch item on its connection; it keeps
+// what its provider's client allows, mostly ten minutes. The function that
+// limitAnswer returns ends the watch.
 func limitAnswer(ctx context.Context, conn io.Writer, streamed bool) (context.Context, func()) {
 	began := requestReceived(ctx)
 	if conn, ok := conn.(*responseStatsConn); ok {
 		conn.deliverBy(began.Add(deliveryLimit))
 	}
-	watch := &answerWatch{}
+	watch := &answerWatch{streamed: streamed}
 	watch.gone, watch.leave = context.WithCancelCause(context.WithoutCancel(ctx))
 	end := func() { watch.leave(nil) }
 	long := !isBatchExecutionContext(ctx)
+	if long {
+		watch.conn, watch.from = conn, began.Add(unwatchedAnswer)
+	}
 	if long && !streamed {
 		_, unwatched := clientConnected(conn)
 		long = unwatched == nil
-		watch.conn, watch.from = conn, began.Add(unwatchedAnswer)
 		looked := make(chan struct{})
 		timer := time.AfterFunc(time.Until(watch.from), func() {
 			defer close(looked)
@@ -115,11 +122,14 @@ func (w *answerWatch) err() error {
 		return nil
 	}
 	if w.conn != nil && time.Until(w.from) <= 0 {
-		if connected, err := clientConnected(w.conn); err != nil {
-			w.leave(errClientUnwatched)
-		} else if !connected {
+		if connected, err := clientConnected(w.conn); err == nil && !connected {
 			w.leave(errClientLeft)
+		} else if err != nil && !w.streamed {
+			w.leave(errClientUnwatched)
 		}
+	}
+	if w.ask != nil {
+		w.ask()
 	}
 	return context.Cause(w.gone)
 }
@@ -169,19 +179,32 @@ func refundIfGone(ctx context.Context, gateway *trustedrouter.Client, auth *trus
 // take ten minutes, so those that fail then do not crowd the queue, and their
 // callers have waited enough for their credit. Batch items are not repeated here.
 func refundIsRepeated(ctx context.Context) bool {
-	return answerWatchFrom(ctx) != nil && !isBatchExecutionContext(ctx) && time.Since(requestReceived(ctx)) >= unwatchedAnswer
+	return answerWatchFrom(ctx) != nil && !isBatchExecutionContext(ctx) && tookLong(ctx)
+}
+
+// tookLong tells whether the request has run for so long that its client may
+// have given up.
+func tookLong(ctx context.Context) bool {
+	return time.Since(requestReceived(ctx)) >= unwatchedAnswer
 }
 
 // streamWebSearch returns what the reply to a streamed web search is written to.
 // The model writes nothing while it plans, so comments go out in between, as in
 // every other stream. A client that does not take the reply any more is gone. The
-// function that it returns ends the comments.
+// watch writes one more before each step that costs something, if the last word is
+// older than clientCheckEvery. The function that it returns ends the comments.
 func streamWebSearch(ctx context.Context, chunked *chunkedWriter) (io.Writer, func()) {
+	watch := answerWatchFrom(ctx)
 	failed := func(error) {
 		chunked.Abort()
-		answerWatchFrom(ctx).leave(errClientLeft)
+		watch.leave(errClientLeft)
 	}
 	out, quiet := startSSEKeepalive(ctx, chunked, sseKeepaliveEvery, failed)
+	watch.ask = func() {
+		if err := out.pingAfter(clientCheckEvery); err != nil {
+			failed(err)
+		}
+	}
 	return clientWriter{out, failed}, quiet
 }
 

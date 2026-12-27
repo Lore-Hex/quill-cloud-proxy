@@ -696,6 +696,9 @@ func RelayAnthropicStreamWithOptions(r io.Reader, w io.Writer, messageID, model 
 		// eventName is the event as SSE names it, as a client reads it: the
 		// mode, and what a hidden route publishes, follow it.
 		eventName := anthropicEventName(raw, name, dataJSON)
+		if eventName == "message_stop" {
+			w = lastEventWriter{w}
+		}
 		if !modeChosen && anthropicStructuralEvent(eventName) {
 			modeChosen = true
 			passthrough = eventName == "message_start"
@@ -1485,6 +1488,19 @@ func canonicalSSEBlock(name string, payload map[string]any) ([]byte, error) {
 		return nil, err
 	}
 	return bytes.TrimSuffix(block.Bytes(), []byte("\n")), nil
+}
+
+// lastEventWriter is for the event that ends an answer. A client may hang up as
+// soon as it has read it, and then nothing is missing: an error that comes with
+// the whole of it written does not count.
+type lastEventWriter struct{ io.Writer }
+
+func (w lastEventWriter) Write(p []byte) (int, error) {
+	n, err := w.Writer.Write(p)
+	if n == len(p) {
+		return n, nil
+	}
+	return n, err
 }
 
 func writeSSEBlock(w io.Writer, block []byte) error {

@@ -276,10 +276,10 @@ func maybeServeResponsesWebSearch(
 		return true
 	}
 	outcome, err := executeResponsesWebSearch(ctx, req, runner, searcher, rootID, emitter)
+	endStream() // no comment may follow the last event
 	if err != nil {
 		logResponsesWebSearchEnd(requestLogID, started, outcome, err)
 		if emitter.Fail(err) == nil {
-			endStream()
 			_ = chunked.Complete()
 		}
 		return true
@@ -289,7 +289,6 @@ func maybeServeResponsesWebSearch(
 		fmt.Fprintf(os.Stderr, "enclave.responses_web_search_stream_failed request_log_id=%q err=%v\n", requestLogID, err)
 		return true
 	}
-	endStream()
 	_ = chunked.Complete()
 	return true
 }

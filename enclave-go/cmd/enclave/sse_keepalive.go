@@ -19,6 +19,7 @@ type sseKeepaliveWriter struct {
 	boundary    bool
 	lineContent bool
 	writeErr    error
+	wrote       time.Time
 }
 
 func (w *sseKeepaliveWriter) Write(p []byte) (int, error) {
@@ -45,16 +46,21 @@ func (w *sseKeepaliveWriter) Write(p []byte) (int, error) {
 			w.boundary = false
 		}
 	}
+	w.wrote = time.Now()
 	return n, nil
 }
 
-func (w *sseKeepaliveWriter) ping() error {
+func (w *sseKeepaliveWriter) ping() error { return w.pingAfter(0) }
+
+// pingAfter writes a comment if nothing has been written for that long. It says
+// whether the client still takes the stream.
+func (w *sseKeepaliveWriter) pingAfter(silence time.Duration) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.writeErr != nil {
 		return w.writeErr
 	}
-	if !w.boundary {
+	if !w.boundary || time.Since(w.wrote) < silence {
 		return nil
 	}
 	const comment = ": keepalive\n\n"
@@ -63,6 +69,7 @@ func (w *sseKeepaliveWriter) ping() error {
 		err = io.ErrShortWrite
 	}
 	w.writeErr = err
+	w.wrote = time.Now()
 	return err
 }
 

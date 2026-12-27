@@ -2877,6 +2877,16 @@ func serveStreaming(
 	beforeTerminal := stageDControl.BeforeTerminal
 	stageDControl.BeforeTerminal = func(terminal adapter.StreamTerminal) error {
 		stopKeepalive()
+		// The answer is billed soon, and a client that left while the model
+		// thought in silence has got nothing of it.
+		if gone := answerWatchFrom(ctx).err(); gone != nil {
+			return gone
+		}
+		if tookLong(ctx) {
+			if err := keepaliveW.pingAfter(clientCheckEvery); err != nil {
+				return err
+			}
+		}
 		if routeType != "chat.completions" || chatIncludeUsage(req) {
 			annotateTerminalCache(terminal, authorization, cacheRequestFor(ctx, anthropicReq), routeType)
 		}
@@ -3269,6 +3279,10 @@ func serveMessages(
 	var beforeTerminal func(adapter.StreamTerminal) error
 	if trEnabled {
 		beforeTerminal = func(terminal adapter.StreamTerminal) error {
+			// Claude's own web search is charged even if the client has left.
+			if gone := answerWatchFrom(ctx).err(); gone != nil && req.AdditionalCostReservationMicrodollars == 0 {
+				return gone
+			}
 			annotateTerminalCache(terminal, authorization, cacheRequestFor(ctx, anthropicReq), "messages")
 			settledBeforeTerminal = true
 			settleCtx, cancel := context.WithTimeout(ctx, stageDConfigFromEnv().settleBeforeTerminal)
