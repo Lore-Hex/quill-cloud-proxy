@@ -16,12 +16,15 @@ import (
 // The audio must be the last chunk.
 func finishFishWAV(b []byte) bool {
 	n := len(b)
-	if n <= 44 || n > MaxAudioBytes || n%2 != 0 || string(b[:4]) != "RIFF" ||
+	if n <= 44 || n > MaxAudioBytes {
+		return false
+	}
+	length, at := uint32(n), uint32(36)
+	if n%2 != 0 || string(b[:4]) != "RIFF" ||
 		!bytes.Equal(b[8:36], []byte("WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x44\xac\x00\x00\x88\x58\x01\x00\x02\x00\x10\x00")) {
 		return false
 	}
 	le := binary.LittleEndian
-	length, at := uint32(n), uint32(36)
 	for at+8 < length && string(b[at:at+4]) != "data" {
 		size, room := le.Uint32(b[at+4:at+8]), length-at-8
 		if string(b[at:at+4]) == "fmt " || size >= room || size+size%2 >= room {
