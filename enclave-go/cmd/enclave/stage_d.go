@@ -68,8 +68,17 @@ func stageDStreamEligible(config stageDConfig, auth *trustedrouter.Authorization
 	return routeType == "chat.completions" || routeType == "responses"
 }
 
+// Never trust an upstream field to switch the billing meter. Only these
+// authorized in-enclave workers produce counted text on translated streams.
+func stageDLocalMeter(a *trustedrouter.Authorization, endpoint string) bool {
+	return a != nil && a.StageD.Eligible && (a.RouteType == "chat.completions" || a.RouteType == "responses") &&
+		endpoint == a.EndpointID && trustedrouter.LocalIdentity(a.Provider, a.Model, a.UpstreamModel, endpoint, a.UsageType)
+}
+
 type stageDMeter struct {
 	promptTokens         int
+	localWorker          bool
+	localOutputTokens    int
 	semanticBytes        int
 	reasoningBytes       int
 	toolArgBytes         int
@@ -80,6 +89,12 @@ type stageDMeter struct {
 
 func (m *stageDMeter) admit(delta adapter.StreamDelta) {
 	if m == nil {
+		return
+	}
+	if m.localWorker {
+		// Semantic slicing can split one worker delta. Its cumulative count
+		// remains the same across slices, so never add it twice.
+		m.localOutputTokens = delta.LocalOutputTokens
 		return
 	}
 	size := len([]byte(delta.Text))
@@ -95,6 +110,9 @@ func (m *stageDMeter) admit(delta adapter.StreamDelta) {
 func (m *stageDMeter) outputTokens() int {
 	if m == nil {
 		return 0
+	}
+	if m.localWorker {
+		return m.localOutputTokens
 	}
 	return m.semanticBytes / 4
 }
@@ -159,7 +177,8 @@ func newStageDController(
 	price, ok := auth.CandidatePrice(endpointID)
 	return &stageDController{
 		ctx: ctx, gateway: gateway, auth: auth, cancel: cancel, closeProvider: closeProvider, config: config,
-		started: started, now: time.Now, endpointID: endpointID, meter: stageDMeter{promptTokens: promptTokens},
+		started: started, now: time.Now, endpointID: endpointID,
+		meter:                  stageDMeter{promptTokens: promptTokens, localWorker: stageDLocalMeter(auth, endpointID)},
 		authorizedPromptTokens: promptTokens,
 		capMicro:               auth.CapMicro, price: price, hasPrice: ok,
 		stopCh: make(chan struct{}),
@@ -227,7 +246,11 @@ func (c *stageDController) beforeSlice(delta adapter.StreamDelta) error {
 			return &adapter.ControlledTermination{FinishReason: "stop", TRFinishReason: "heartbeat_lost"}
 		}
 	}
-	if c.config.terminateAtCap && c.wouldExceedCapLocked(delta.Text) {
+	if c.meter.localWorker && (delta.Type != "text_delta" || delta.LocalOutputTokens <= 0 ||
+		delta.LocalOutputTokens < c.meter.localOutputTokens || delta.LocalOutputTokens > trustedrouter.LocalMaxOutputTokens) {
+		return errors.New("stage_d: invalid local worker progress")
+	}
+	if c.config.terminateAtCap && c.wouldExceedCapLocked(delta) {
 		termination := &adapter.ControlledTermination{FinishReason: "length", TRFinishReason: "cap_reached"}
 		if c.cancel != nil {
 			c.cancel()
@@ -342,12 +365,12 @@ func (c *stageDController) sendHeartbeatLocked(seq int64) error {
 	return nil
 }
 
-func (c *stageDController) wouldExceedCapLocked(text string) bool {
+func (c *stageDController) wouldExceedCapLocked(delta adapter.StreamDelta) bool {
 	if c.capMicro <= 0 || !c.hasPrice {
 		return false
 	}
 	prospective := c.meter
-	prospective.semanticBytes += len([]byte(text))
+	prospective.admit(delta)
 	tierPrompt := c.meter.promptTokens
 	if c.meter.priceTierInputTokens > 0 {
 		tierPrompt = c.meter.priceTierInputTokens

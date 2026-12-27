@@ -828,6 +828,14 @@ type StreamDelta struct {
 	Index     int
 	Text      string
 	Signature string
+	// Internal cumulative count, authoritative only for an independently
+	// authorized local worker. Never copied into the client event.
+	LocalOutputTokens int
+}
+
+func textStreamDelta(event, delta map[string]any) StreamDelta {
+	return StreamDelta{Type: "text_delta", Index: getInt(event, "index"), Text: getString(delta, "text"),
+		LocalOutputTokens: getInt(delta, "local_output_tokens")}
 }
 
 type StreamObserver func(StreamDelta)
@@ -835,6 +843,7 @@ type StreamFinishHook func(created int64) error
 
 const MAX_METER_CHUNK_TOKENS = 64
 const MaxMeterChunkTokens = MAX_METER_CHUNK_TOKENS
+const MaxMeterSliceBytes = MaxMeterChunkTokens * 4
 
 // StreamControl supports metered slices and final settlement metadata.
 // BeforeSlice runs before a semantic UTF-8 slice becomes client-visible;
@@ -925,7 +934,7 @@ func SemanticSlices(text string) []string {
 	if text == "" {
 		return nil
 	}
-	const maxBytes = MaxMeterChunkTokens * 4
+	const maxBytes = MaxMeterSliceBytes
 	result := make([]string, 0, (len(text)+maxBytes-1)/maxBytes)
 	for len(text) > 0 {
 		end := min(len(text), maxBytes)
@@ -1213,11 +1222,11 @@ func TransformStreamCaptureControlled(
 			}
 			switch getString(delta, "type") {
 			case "text_delta":
-				deltaText := getString(delta, "text")
-				if deltaText == "" {
+				text := textStreamDelta(dataJSON, delta)
+				if text.Text == "" {
 					continue
 				}
-				if err := emitSemantic(StreamDelta{Type: "text_delta", Index: getInt(dataJSON, "index"), Text: deltaText}, func(slice string) error {
+				if err := emitSemantic(text, func(slice string) error {
 					if err := sendRole(); err != nil {
 						return err
 					}

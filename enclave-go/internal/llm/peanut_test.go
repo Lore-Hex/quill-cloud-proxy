@@ -90,32 +90,43 @@ func TestPeanutFraming(t *testing.T) {
 	start := frame(12)
 	first := start + token("\xe2") + token("\x82\xac")
 	var out bytes.Buffer
-	u, reason, err := readPeanut(strings.NewReader(first+frame(0)), &out, 3)
+	u, reason, err := readPeanut(strings.NewReader(first+frame(0)), &out, 3, false)
 	if err != nil || reason != "end_turn" || u.PromptTokens != 12 || u.CompletionTokens != 3 || !strings.Contains(out.String(), "\u20ac") {
 		t.Fatalf("bad EOS: %v", err)
 	}
-	u, reason, err = readPeanut(strings.NewReader(first+frame(^uint32(0))), io.Discard, 2)
+	if strings.Contains(out.String(), "local_output_tokens") {
+		t.Fatal("worker progress sent on unmetered stream")
+	}
+	u, reason, err = readPeanut(strings.NewReader(first+frame(^uint32(0))), io.Discard, 2, false)
 	if err != nil || reason != "max_tokens" || u.CompletionTokens != 2 {
 		t.Fatalf("bad cap: %v", err)
 	}
 	out.Reset()
-	u, reason, err = readPeanut(strings.NewReader(first+token("x")+token("y")+frame(0)), &out, 5)
+	u, reason, err = readPeanut(strings.NewReader(first+token("x")+token("y")+frame(0)), &out, 5, true)
 	var texts []string
+	var counts []int
 	for _, line := range strings.Split(out.String(), "\n") {
 		if data, ok := strings.CutPrefix(line, "data:"); ok {
-			var frame struct{ Delta struct{ Text string } }
+			var frame struct {
+				Delta struct {
+					Text  string
+					Count int `json:"local_output_tokens"`
+				}
+			}
 			if json.Unmarshal([]byte(data), &frame) != nil {
 				t.Fatal("invalid text frame")
 			}
 			texts = append(texts, frame.Delta.Text)
+			counts = append(counts, frame.Delta.Count)
 		}
 	}
 	if err != nil || reason != "end_turn" || u.CompletionTokens != 5 ||
-		len(texts) < 2 || texts[0] != "\u20ac" || strings.Join(texts[1:], "") != "xy" {
+		len(texts) < 2 || texts[0] != "\u20ac" || strings.Join(texts[1:], "") != "xy" ||
+		counts[0] != 2 || counts[len(counts)-1] != 4 {
 		t.Fatal("first text or unflushed token tail lost")
 	}
 	for _, s := range []string{"", start, start + frame(0), start + frame(1025), start + token("\xff"), start + token("\xe2") + frame(0), first + frame(0) + "extra", first + frame(^uint32(0)), first + token("a") + token("b"), frame(2046) + token("x") + frame(0)} {
-		if _, _, err := readPeanut(strings.NewReader(s), io.Discard, 3); err == nil {
+		if _, _, err := readPeanut(strings.NewReader(s), io.Discard, 3, true); err == nil {
 			t.Fatal("invalid frame accepted")
 		}
 	}
