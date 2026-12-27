@@ -1,6 +1,7 @@
 package speech
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
@@ -8,76 +9,42 @@ import (
 	"mime"
 )
 
-const wavHeaderBytes = 44
-
-// finishFishWAV returns Fish's audio as a plain 44.1 kHz mono 16-bit PCM WAV
-// with true sizes, reusing b. Fish writes the header before it knows the
-// length, so its size fields hold placeholders, and which ones is up to its
-// audio library. The sizes are computed from what arrived instead.
-func finishFishWAV(b []byte) ([]byte, bool) {
-	if len(b) > MaxAudioBytes || len(b) < 12 || string(b[:4]) != "RIFF" || string(b[8:12]) != "WAVE" {
-		return nil, false
+// finishFishWAV checks a fully buffered 44.1 kHz mono PCM response and gives
+// it its real sizes. Fish's streaming writer leaves placeholders in both size
+// fields, and may put chunks of its own between the format and the audio:
+// since December 2026 there is one, "fshw". Those are kept as Fish sent them.
+// The audio must be the last chunk.
+func finishFishWAV(b []byte) bool {
+	n := len(b)
+	if n <= 44 || n > MaxAudioBytes {
+		return false
 	}
-	formatOK := false
-	for rest := b[12:]; len(rest) >= 8; {
-		id, size := string(rest[:4]), uint64(binary.LittleEndian.Uint32(rest[4:8]))
-		rest = rest[8:]
-		if id == "data" {
-			// Nothing, or more than we ever accept, is a placeholder. Any other
-			// size is a promise: fewer bytes than that is a clip cut short.
-			if size > 0 && size <= MaxAudioBytes {
-				if size > uint64(len(rest)) {
-					return nil, false
-				}
-				rest = rest[:size]
-			}
-			if !formatOK || len(rest) == 0 || len(rest)%2 != 0 {
-				return nil, false
-			}
-			return plainFishWAV(b, rest), true
-		}
-		padded := size + size%2
-		if padded > uint64(len(rest)) {
-			return nil, false
-		}
-		if id == "fmt " {
-			if formatOK || !fishPCM(rest[:size]) {
-				return nil, false
-			}
-			formatOK = true
-		}
-		rest = rest[padded:]
-	}
-	return nil, false
-}
-
-// fishPCM reports a "fmt " chunk that says 44.1 kHz mono 16-bit PCM, in the
-// plain form or the extensible one, whose real format is its sub-format id.
-func fishPCM(format []byte) bool {
-	const (
-		layout = "\x01\x00\x44\xac\x00\x00\x88\x58\x01\x00\x02\x00\x10\x00" // mono, 44100, 88200 bytes/s, 2 bytes, 16 bits
-		pcmID  = "\x01\x00\x00\x00\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71"
-	)
-	if len(format) < 16 || string(format[2:16]) != layout {
+	length, at := uint32(n), uint32(36)
+	if n%2 != 0 || string(b[:4]) != "RIFF" ||
+		!bytes.Equal(b[8:36], []byte("WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x44\xac\x00\x00\x88\x58\x01\x00\x02\x00\x10\x00")) {
 		return false
 	}
 	le := binary.LittleEndian
-	if le.Uint16(format) == 1 {
+	for at+8 < length && string(b[at:at+4]) != "data" {
+		size, room := le.Uint32(b[at+4:at+8]), length-at-8
+		if string(b[at:at+4]) == "fmt " || size >= room || size+size%2 >= room {
+			return false
+		}
+		at += 8 + size + size%2
+	}
+	audio := at + 8
+	if audio >= length {
+		return false
+	}
+	riffSize, dataSize := b[4:8], b[at+4:audio]
+	// The placeholders agree with each other as 32-bit fields do: the file's
+	// size is the audio's plus everything before it, and may wrap.
+	if le.Uint32(dataSize) == 0xffffff00 && le.Uint32(riffSize) == 0xffffff00+at {
+		le.PutUint32(riffSize, length-8)
+		le.PutUint32(dataSize, length-audio)
 		return true
 	}
-	return le.Uint16(format) == 0xfffe && len(format) >= 40 && le.Uint16(format[16:]) >= 22 &&
-		(le.Uint16(format[18:]) == 0 || le.Uint16(format[18:]) == 16) && string(format[24:40]) == pcmID
-}
-
-// plainFishWAV moves samples, which end somewhere inside b and never start
-// before the header's length, behind a 44-byte header at the start of b.
-func plainFishWAV(b, samples []byte) []byte {
-	size := len(samples)
-	copy(b[wavHeaderBytes:], samples)
-	copy(b, "RIFF\x00\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x44\xac\x00\x00\x88\x58\x01\x00\x02\x00\x10\x00data")
-	binary.LittleEndian.PutUint32(b[4:], uint32(wavHeaderBytes-8+size))
-	binary.LittleEndian.PutUint32(b[40:], uint32(size))
-	return b[:wavHeaderBytes+size]
+	return le.Uint32(riffSize) == length-8 && le.Uint32(dataSize) == length-audio
 }
 
 // generateContent reports modality breakdowns rather than Interactions steps.

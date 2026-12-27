@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -108,5 +109,28 @@ func TestSpeechRejectsBadUpstreamResponses(t *testing.T) {
 		if err == nil || strings.Contains(err.Error(), "private text") || calls != 1 {
 			t.Fatalf("response accepted or leaked: %v calls=%d", err, calls)
 		}
+	}
+}
+
+func TestFailuresSayWhoRefused(t *testing.T) {
+	req, err := Parse([]byte(`{"model":"fish-audio/s3-pro","input":"Hello","voice":"default"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	status := http.StatusOK
+	client := New(&http.Client{Transport: roundTrip(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: status, Header: http.Header{"Content-Type": {"audio/wav"}}, Body: io.NopCloser(strings.NewReader("private words"))}, nil
+	})}, map[string]string{"fish-audio": "test"})
+	var response *ResponseError
+	if _, err := client.Generate(t.Context(), req); !errors.As(err, &response) || strings.Contains(err.Error(), "private") {
+		t.Error("audio we could not accept:", err)
+	}
+	status = http.StatusPaymentRequired
+	var refused *ProviderError
+	if _, err := client.Generate(t.Context(), req); !errors.As(err, &refused) || refused.Status != status || errors.As(err, &response) {
+		t.Error("a refusal:", err)
+	}
+	if _, err := New(&http.Client{}, nil).Generate(t.Context(), req); !errors.Is(err, ErrNotConfigured) {
+		t.Error("no key:", err)
 	}
 }

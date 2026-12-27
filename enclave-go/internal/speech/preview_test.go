@@ -1,93 +1,27 @@
 package speech
 
 import (
-	"bytes"
 	"context"
 	"encoding/binary"
-	"errors"
+	"encoding/hex"
 	"io"
 	"net/http"
 	"strings"
 	"testing"
 )
 
-// wavFile builds a RIFF file with the given size field and chunks.
-func wavFile(riffSize uint32, chunks ...[]byte) []byte {
-	b := binary.LittleEndian.AppendUint32([]byte("RIFF"), riffSize)
-	return append(append(b, "WAVE"...), bytes.Join(chunks, nil)...)
-}
-
-func wavChunk(id string, size uint32, body string) []byte {
-	return append(binary.LittleEndian.AppendUint32([]byte(id), size), body...)
-}
-
-const (
-	fishFormat = "\x01\x00\x01\x00\x44\xac\x00\x00\x88\x58\x01\x00\x02\x00\x10\x00"
-	// The same format as WAVE_FORMAT_EXTENSIBLE spells it.
-	fishFormatLong = "\xfe\xff\x01\x00\x44\xac\x00\x00\x88\x58\x01\x00\x02\x00\x10\x00" +
-		"\x16\x00\x10\x00\x04\x00\x00\x00\x01\x00\x00\x00\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71"
-)
-
-func TestFishWAVGetsTrueSizes(t *testing.T) {
-	format := wavChunk("fmt ", 16, fishFormat)
-	want := wavFile(40, format, wavChunk("data", 4, "1234"))
-	for name, b := range map[string][]byte{
-		"already right":      want,
-		"placeholder":        wavFile(0xffffff24, format, wavChunk("data", 0xffffff00, "1234")),
-		"all ones":           wavFile(0xffffffff, format, wavChunk("data", 0xffffffff, "1234")),
-		"zero sizes":         wavFile(0, format, wavChunk("data", 0, "1234")),
-		"extra chunk before": wavFile(0, format, wavChunk("LIST", 3, "abc\x00"), wavChunk("data", 0, "1234")),
-		"extra chunk after":  wavFile(0, format, wavChunk("data", 4, "1234"), wavChunk("LIST", 4, "abcd")),
-		"extensible format":  wavFile(0, wavChunk("fmt ", 40, fishFormatLong), wavChunk("data", 0, "1234")),
-	} {
-		got, ok := finishFishWAV(bytes.Clone(b))
-		if !ok || !bytes.Equal(got, want) {
-			t.Errorf("%s: %v %x", name, ok, got)
+func TestFishStreamBounds(t *testing.T) {
+	b, _ := hex.DecodeString("5249464624ffffff57415645666d7420100000000100010044ac000088580100020010006461746100ffffff1234")
+	for _, n := range []int{0, 4, 8, 16, 20, 22, 24, 30, 32, 34, 36, 40} {
+		bad := append([]byte(nil), b...)
+		bad[n] ^= 1
+		if finishFishWAV(bad) {
+			t.Fatal(n)
 		}
 	}
-	flip := func(at int) string { // One wrong byte in the format chunk.
-		b := []byte(fishFormat)
-		b[at] ^= 2
-		return string(b)
+	if finishFishWAV(b[:44]) || finishFishWAV(b[:45]) || !finishFishWAV(b) || binary.LittleEndian.Uint32(b[4:]) != 38 || binary.LittleEndian.Uint32(b[40:]) != 2 {
+		t.Fatal("invalid WAV sizes")
 	}
-	data := wavChunk("data", 0, "1234")
-	for name, b := range map[string][]byte{
-		"empty":              nil,
-		"header only":        want[:44],
-		"odd sample bytes":   wavFile(0, format, wavChunk("data", 0, "123")),
-		"no format":          wavFile(0, data),
-		"format after audio": wavFile(0, data, format),
-		"no audio":           wavFile(0, format),
-		"not RIFF":           append([]byte("RIFX"), want[4:]...),
-		"not WAVE":           bytes.Replace(want, []byte("WAVE"), []byte("AVI "), 1),
-		"a JSON error":       []byte(`{"status":402,"message":"Insufficient Balance"}`),
-		"compressed":         wavFile(0, wavChunk("fmt ", 16, flip(0)), data),
-		"stereo":             wavFile(0, wavChunk("fmt ", 16, flip(2)), data),
-		"other sample rate":  wavFile(0, wavChunk("fmt ", 16, flip(4)), data),
-		"other sample size":  wavFile(0, wavChunk("fmt ", 16, flip(14)), data),
-		"other byte rate":    wavFile(0, wavChunk("fmt ", 16, flip(8)), data),
-		"other frame size":   wavFile(0, wavChunk("fmt ", 16, flip(12)), data),
-		"short format":       wavFile(0, wavChunk("fmt ", 8, fishFormat[:8]), data),
-		"format of 15 bytes": wavFile(0, wavChunk("fmt ", 15, fishFormat[:15]+"\x00"), data),
-		"format twice":       wavFile(0, format, format, data),
-		"cut short":          wavFile(0, format, wavChunk("data", 8, "1234")),
-		"extensible, short":  wavFile(0, wavChunk("fmt ", 39, fishFormatLong[:39]+"\x00"), data),
-		"extensible, 8 bits": wavFile(0, wavChunk("fmt ", 40, strings.Replace(fishFormatLong, "\x16\x00\x10\x00", "\x16\x00\x08\x00", 1)), data),
-		"extensible, no id":  wavFile(0, wavChunk("fmt ", 40, strings.Replace(fishFormatLong, "\x16\x00\x10\x00", "\x00\x00\x10\x00", 1)), data),
-		"ambisonic":          wavFile(0, wavChunk("fmt ", 40, strings.Replace(fishFormatLong, "\x38\x9b\x71", "\x38\x9b\x72", 1)), data),
-		"extensible float":   wavFile(0, wavChunk("fmt ", 40, strings.Replace(fishFormatLong, "\x04\x00\x00\x00\x01", "\x04\x00\x00\x00\x03", 1)), data),
-		"chunk past the end": wavFile(0, format, wavChunk("LIST", 0xffffffff, "abcd"), data),
-	} {
-		if got, ok := finishFishWAV(b); ok {
-			t.Errorf("%s was accepted: %x", name, got)
-		}
-	}
-}
-
-func TestFishSpeechRequest(t *testing.T) {
-	b := wavFile(0xffffff24, wavChunk("fmt ", 16, fishFormat), wavChunk("data", 0xffffff00, "1234"))
-	want := wavFile(40, wavChunk("fmt ", 16, fishFormat), wavChunk("data", 4, "1234"))
-	contentType := "audio/wav"
 	for _, id := range []string{"s3-pro", "s2-pro", "s2.1-pro", "drama-3"} {
 		req, err := Parse([]byte(`{"model":"fish-audio/` + id + `","input":"café","voice":"default"}`))
 		if err != nil {
@@ -101,18 +35,55 @@ func TestFishSpeechRequest(t *testing.T) {
 			if string(raw) != `{"format":"wav","text":"café"}` {
 				t.Fatal("text changed")
 			}
-			return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {contentType}}, Body: io.NopCloser(bytes.NewReader(b))}, nil
+			return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"audio/wav"}}, Body: io.NopCloser(strings.NewReader(string(b)))}, nil
 		})}, map[string]string{"fish-audio": "test"})
-		for _, contentType = range []string{"audio/wav", "audio/x-wav", "audio/wave"} {
-			got, err := c.Generate(context.Background(), req)
-			if err != nil || !bytes.Equal(got.Audio, want) || got.ContentType != "audio/wav" {
-				t.Fatal(id, contentType, err)
-			}
+		got, err := c.Generate(context.Background(), req)
+		if err != nil || len(got.Audio) != len(b) {
+			t.Fatal(id, err)
 		}
-		contentType = "audio/mpeg"
-		var response *ResponseError
-		if _, err := c.Generate(context.Background(), req); !errors.As(err, &response) {
-			t.Fatal("wrong content type", err)
+	}
+}
+
+// The header Fish sent on December 27, 2026: a 94-byte "fshw" chunk stands
+// before the audio. Its contents, zeros here, do not matter to the gateway.
+func TestFishExtraChunkBeforeTheAudio(t *testing.T) {
+	header, _ := hex.DecodeString("524946460000000057415645666d7420100000000100010044ac0000885801000200100066736877")
+	le := binary.LittleEndian
+	build := func(chunk, claimed uint32, audio []byte) []byte {
+		b := le.AppendUint32(append([]byte(nil), header...), claimed)
+		b = append(b, make([]byte, chunk)...)
+		b = append(b, "data\x00\xff\xff\xff"...)
+		le.PutUint32(b[4:], 0xffffff00+44+chunk)
+		return append(b, audio...)
+	}
+	for _, size := range []uint32{0, 1, 94, 300} {
+		b := build(size+size%2, size, []byte{1, 2, 3, 4})
+		start := len(b) - 4
+		if size == 94 && le.Uint32(b[4:]) != 0xffffff8a {
+			t.Fatal("not the size Fish sends")
+		}
+		kept := string(b[36 : start-8])
+		if !finishFishWAV(b) || int(le.Uint32(b[4:])) != len(b)-8 || le.Uint32(b[start-4:]) != 4 ||
+			string(b[start:]) != "\x01\x02\x03\x04" || string(b[36:start-8]) != kept {
+			t.Fatal(size)
+		}
+		if !finishFishWAV(b) {
+			t.Fatal("real sizes refused", size)
+		}
+	}
+	wrongSize := build(94, 94, []byte{1, 2})
+	wrongSize[4]++
+	secondFormat := build(94, 94, []byte{1, 2})
+	copy(secondFormat[36:], "fmt ")
+	for name, b := range map[string][]byte{
+		"no audio": build(94, 94, nil), "chunk past the end": build(94, 4096, []byte{1, 2}),
+		"chunk of the largest size":  build(94, 0xffffffff, []byte{1, 2}),
+		"chunk ends inside the next": build(94, 92, []byte{1, 2}),
+		"no audio chunk":             build(94, 104, []byte{1, 2, 3, 4}),
+		"odd audio":                  build(94, 94, []byte{1}), "wrong size": wrongSize, "second format": secondFormat,
+	} {
+		if finishFishWAV(b) {
+			t.Error(name)
 		}
 	}
 }

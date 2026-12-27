@@ -354,14 +354,10 @@ func readAudio(resp *http.Response, req *Request, spec Spec, legacy bool) (*Resu
 		return decodeGeminiAudio(data, spec, req.Format)
 	}
 	if spec.Provider == "fish-audio" {
-		if mediaType != "audio/wav" && mediaType != "audio/x-wav" && mediaType != "audio/wave" {
-			return nil, errors.New("invalid Fish content type")
-		}
-		audio, ok := finishFishWAV(data)
-		if !ok {
+		if mediaType != "audio/wav" || !finishFishWAV(data) {
 			return nil, errors.New("invalid Fish WAV")
 		}
-		return &Result{Audio: audio, ContentType: "audio/wav"}, nil
+		return &Result{Audio: data, ContentType: "audio/wav"}, nil
 	}
 	if spec.Provider == "deepinfra" {
 		var envelope struct {
