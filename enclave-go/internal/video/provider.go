@@ -72,6 +72,7 @@ func QueueTimeout(provider Provider) time.Duration {
 }
 
 type ProviderKeys struct {
+	Tencent        string
 	FALStandby     string
 	MiniMaxStandby string
 	BytePlus       string
@@ -104,6 +105,7 @@ type boundStandby struct {
 
 func NewRegistry(keys ProviderKeys, httpc *http.Client) *Registry {
 	r := NewRegistryWithProviders(
+		newTencentClient(keys.Tencent, httpc),
 		NewBytePlusClient(keys.BytePlus, httpc),
 		NewFALVideoClient(keys.FAL, httpc),
 		NewGoogleVeoClient(keys.Google, httpc),
@@ -261,6 +263,9 @@ func (r *Registry) supportsSeed(model Model) bool {
 }
 
 func directProviderForModel(modelID string) string {
+	if _, ok := tencentVideos[modelID]; ok {
+		return "tencent"
+	}
 	switch modelID {
 	case "bytedance/seedance-2.5", "bytedance/seedance-2.0", "bytedance/seedance-2.0-fast":
 		return "byteplus"

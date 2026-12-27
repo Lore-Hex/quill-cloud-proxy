@@ -319,6 +319,7 @@ func main() {
 	imageProviderGateway = imagegen.NewRegistry(imageProviderKeys(boot), llm.NewProviderHTTPClient())
 	webFetchProviderGateway = webfetch.New(llm.NewProviderHTTPClient(), boot.DeepSeekAPIKey)
 	speechProviderGateway = speech.New(llm.NewProviderHTTPClient(), map[string]string{
+		"tencent":    boot.ProviderAPIKeys["tencent"],
 		"fish-audio": boot.ProviderAPIKeys["fish-audio"],
 		"minimax":    boot.MiniMaxAPIKey,
 		"deepinfra":  boot.DeepInfraAPIKey,
@@ -326,7 +327,7 @@ func main() {
 		"google-ai-studio": boot.GeminiAPIKey,
 		"azure":            boot.AzureAPIKey, "elevenlabs": boot.ProviderAPIKeys["elevenlabs"],
 		"tinfoil": boot.TinfoilAPIKey,
-	}).WithTinfoilAttestation(llm.TinfoilAttestedHTTPClient)
+	}).WithTinfoilAttestation(llm.TinfoilAttestedHTTPClient).WithArtifactClient(llm.ProviderArtifactHTTPClient)
 	fileTranscriber := transcription.New(llm.NewProviderHTTPClient(), map[string]string{
 		"together": boot.TogetherAPIKey, "elevenlabs": boot.ProviderAPIKeys["elevenlabs"],
 		"fish-audio": boot.ProviderAPIKeys["fish-audio"], "grok": boot.GrokAPIKey,
@@ -1306,9 +1307,16 @@ func serveOneRequest(
 		serveWebFetch(ctx, conn, body, trGateway, bearer, idempotencyKey, attribution, requestLogID)
 		return
 	}
-	if routePath == "/v1/audio/speech" {
+	if routePath == "/v1/audio/speech" || routePath == "/v1/audio/music" {
 		if method != "POST" {
 			writeError(conn, 405, "method not allowed")
+			return
+		}
+		var selection struct {
+			Model string `json:"model"`
+		}
+		if json.Unmarshal(body, &selection) != nil || speech.Models[selection.Model].Music() != (routePath == "/v1/audio/music") {
+			writeError(conn, 400, "model is not supported on this audio endpoint")
 			return
 		}
 		serveSpeech(ctx, conn, body, trGateway, bearer, idempotencyKey, attribution, requestLogID)
