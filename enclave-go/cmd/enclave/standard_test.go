@@ -83,6 +83,9 @@ func TestStandardModelsListsOnlyMarkedRows(t *testing.T) {
 	if list.Object != "list" || len(list.Data) != 1 || list.Data[0].ID != "lab/good" {
 		t.Fatalf("standard list = %+v", list)
 	}
+	if old := httpBody(t, getModels(gateway, "/v1/aligned/models")); old != httpBody(t, getModels(gateway, "/v1/standard/models")) {
+		t.Fatalf("the old path lists something else: %s", old)
+	}
 	if all := getModels(gateway, "/v1/models"); !strings.Contains(all, "x/uncensored") || !strings.Contains(all, "x/unmarked") {
 		t.Fatalf("the ordinary list changed: %s", all)
 	}
@@ -101,15 +104,18 @@ func TestStandardModelsNamesOnlyStandardPoolMembers(t *testing.T) {
 }
 
 func TestStandardModelsFailsWhenTheControlPlaneMarksNone(t *testing.T) {
-	out := getModels(standardCatalog(t, `{"data":[{"id":"x/unmarked","trustedrouter":{"aligned":true}}]}`), "/v1/standard/models")
-	if !strings.Contains(out, "503") || strings.Contains(out, "x/unmarked") {
-		t.Fatal(out)
+	gateway := standardCatalog(t, `{"data":[{"id":"x/unmarked","trustedrouter":{"aligned":true}}]}`)
+	for _, path := range []string{"/v1/standard/models", "/v1/aligned/models"} {
+		out := getModels(gateway, path)
+		if !strings.Contains(out, "503") || strings.Contains(out, "x/unmarked") {
+			t.Errorf("%s: %s", path, out)
+		}
 	}
 }
 
 func TestStandardPathRefusesOtherAPIs(t *testing.T) {
 	gateway := standardCatalog(t, `{"data":[]}`)
-	for _, target := range []string{"POST /v1/standard/batches", "POST /v1/standard/images", "GET /v1/standard/key"} {
+	for _, target := range []string{"POST /v1/standard/batches", "POST /v1/standard/images", "GET /v1/standard/key", "POST /v1/aligned/batches"} {
 		conn := newScriptedConn(target+" HTTP/1.1\r\nHost: api.trustedrouter.com\r\nContent-Length: 2\r\n\r\n{}", nil)
 		serveOne(context.Background(), conn, nil, nil, nil, nil, gateway, nil)
 		if out := conn.writes.String(); !strings.Contains(out, "404 Not Found") {
