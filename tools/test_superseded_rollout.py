@@ -39,7 +39,12 @@ CANARY_FAILED = {"train": "success", "build-and-release": "success",
                  "rollout": {"conclusion": "failure", "steps": [
                      {"name": train.PRIMARY_PROMOTION_STEP, "conclusion": "skipped"}]}}
 # Built, then stopped where every new image waits for approval.
-AT_ADMISSION = {"train": "success", "build-and-release": "success", "admit-cloud": "failure", "rollout": "skipped"}
+WAITS = {"conclusion": "failure", "steps": [{"name": train.ADMISSION_STEP, "conclusion": "failure"}]}
+AT_ADMISSION = {"train": "success", "build-and-release": "success", "admit-cloud": WAITS, "rollout": "skipped"}
+# Approved, then a later step of the same job failed.
+APPROVED_THEN_FAILED = {"conclusion": "failure", "steps": [
+    {"name": train.ADMISSION_STEP, "conclusion": "success"},
+    {"name": "Reserve GCP across both repositories", "conclusion": "failure"}]}
 SKIPPED = {"train": "success", "build-and-release": "skipped", "rollout": "skipped"}
 
 
@@ -297,14 +302,34 @@ class RescueTests(unittest.TestCase):
         # 2026-12-27: 7a847970 stopped at admission as every release does; the
         # rescue re-ran a3919f55, which blocked the approval of a newer run.
         github = self.github(jobs={11: SKIPPED, 10: SKIPPED, 9: ROLLED, 12: AT_ADMISSION})
-        self.assertIn("waits at admission", rescue(github, rollout="skipped"))
+        self.assertIn("waits for approval", rescue(github, rollout="skipped"))
+        self.assertEqual(github.reruns, [])
+
+    def test_rerunning_only_the_rescue_job_still_sees_the_wait_for_approval(self):
+        github = self.github(jobs={11: SKIPPED, 10: SKIPPED, 9: ROLLED,
+                                   12: [AT_ADMISSION, {"rescue-skipped": "in_progress"}]})
+        self.assertIn("waits for approval", rescue(github, rollout="skipped"))
         self.assertEqual(github.reruns, [])
 
     def test_a_failure_after_approval_still_rescues(self):
-        # The latest attempt counts: approved on the second, then a failed canary.
+        # Re-running the failed jobs gives only those a second attempt.
+        for name, second in (("later admission step", {"admit-cloud": APPROVED_THEN_FAILED, "rollout": "skipped"}),
+                             ("canary", {"admit-cloud": "success", "rollout": CANARY_FAILED["rollout"]})):
+            with self.subTest(name):
+                github = self.github(jobs={11: SKIPPED, 10: SKIPPED, 9: ROLLED, 12: [AT_ADMISSION, second]})
+                self.assertIn("re-ran run 11", rescue(github, rollout="failure"))
+                self.assertEqual(github.reruns, [11])
+
+    def test_a_failure_before_admission_still_rescues(self):
         github = self.github(jobs={11: SKIPPED, 10: SKIPPED, 9: ROLLED,
-                                   12: [AT_ADMISSION, {**CANARY_FAILED, "admit-cloud": "success"}]})
-        self.assertIn("re-ran run 11", rescue(github, rollout="failure"))
+                                   12: {"train": "success", "build-and-release": "failure",
+                                        "admit-cloud": "skipped", "rollout": "skipped"}})
+        self.assertIn("re-ran run 11", rescue(github, rollout="skipped"))
+
+    def test_a_skipped_run_whose_rescue_job_was_rerun_still_counts_as_skipped(self):
+        github = self.github(jobs={11: [SKIPPED, {"rescue-skipped": "success"}], 10: SKIPPED, 9: ROLLED,
+                                   12: CANARY_FAILED})
+        self.assertIn("re-ran run 11", rescue(github))
         self.assertEqual(github.reruns, [11])
 
     def test_rolled_out_run_rescues_nothing(self):
@@ -705,7 +730,10 @@ class WorkflowTests(unittest.TestCase):
     def test_rescue_job_runs_after_any_outcome_of_a_push(self):
         rescue_job = self.jobs["rescue-skipped"]
         self.assertEqual(rescue_job["needs"], ["train", "rollout"])
-        self.assertIn(train.ADMISSION_JOB, self.jobs)
+        # The jobs API gives a job's `name:` when it has one, else its key.
+        admission = self.jobs[train.ADMISSION_JOB]
+        self.assertEqual(admission.get("name", train.ADMISSION_JOB), train.ADMISSION_JOB)
+        self.assertIn(train.ADMISSION_STEP, [step.get("name") for step in admission["steps"]])
         self.assertIn("!cancelled()", rescue_job["if"])
         self.assertIn("github.event_name == 'push'", rescue_job["if"])
         self.assertEqual(rescue_job["permissions"], {"actions": "write", "contents": "read"})
