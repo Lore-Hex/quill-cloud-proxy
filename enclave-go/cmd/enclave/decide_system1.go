@@ -29,7 +29,7 @@ func validateSystem1Decision(req *decideRequest) (string, string) {
 	if len(req.Images) == 0 {
 		return "", ""
 	}
-	if !strings.HasSuffix(req.Model, "/s1-vision") || len(req.Images) != 1 {
+	if _, native, _ := strings.Cut(req.Model, "/"); native != "s1-vision" || len(req.Images) != 1 {
 		return "System1 s1-vision accepts exactly one image; text models do not accept images", "images"
 	}
 	prefix, encoded, ok := strings.Cut(req.Images[0], ",")

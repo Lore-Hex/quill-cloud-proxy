@@ -320,6 +320,11 @@ func preparePolyphemus(ctx context.Context, req *types.OpenAIChatRequest, gatewa
 		return ctx, polyphemusError(400, "Polyphemus selection context exceeds 1 MiB")
 	}
 	catalog, err := gateway.PublicModels(ctx)
+	if err == nil && trustedrouter.AlignedOnly(ctx) {
+		// Telluvian may name any model. One that is not aligned has to be
+		// unavailable here, before its selection is charged.
+		catalog, err = filterAlignedModels(catalog)
+	}
 	if err != nil {
 		return ctx, polyphemusError(503, "Model catalog unavailable")
 	}

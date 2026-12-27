@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <grp.h>
 #include <sched.h>
+#include <string>
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <unistd.h>
@@ -22,6 +23,22 @@ struct TextFilter {
     const llama_vocab *vocab;
     Utf8Prefix prefix;
     uint32_t remaining;
+#ifdef WALNUT
+    // The direct-answer template closes thinking before the first sample.
+    // Prevent new template delimiters, including ones split between tokens.
+    std::string tail{};
+    bool allows(const char *piece, int n) const {
+        auto joined = tail;
+        joined.append(piece, n);
+        return joined.find("<|") == std::string::npos &&
+               joined.find("<think>") == std::string::npos &&
+               joined.find("</think>") == std::string::npos;
+    }
+    void remember(const char *piece, int n) {
+        tail.append(piece, n);
+        if (tail.size() > 7) tail.erase(0, tail.size() - 7);
+    }
+#endif
 };
 
 // Filter the 40 candidates in place before sampling. Keep the order and
@@ -38,6 +55,9 @@ static void filter_text(llama_sampler *sampler, llama_token_data_array *candidat
             auto next = state.prefix;
             int n = llama_token_to_piece(state.vocab, token, piece, sizeof(piece), 0, false);
             if (n <= 0 || n > int(sizeof(piece)) || !next.append(piece, n, state.remaining)) continue;
+#ifdef WALNUT
+            if (!state.allows(piece, n)) continue;
+#endif
         }
         candidates->data[kept++] = candidates->data[i];
     }
@@ -64,7 +84,11 @@ int main() {
     llama_backend_init();
     auto params = llama_model_default_params();
     params.n_gpu_layers = 0;
+#ifdef WALNUT
+    auto *model = llama_model_load_from_file("/walnut.gguf", params);
+#else
     auto *model = llama_model_load_from_file("/peanut.gguf", params);
+#endif
     if (!model) return 1;
     const auto *vocab = llama_model_get_vocab(model);
     auto cfg = llama_context_default_params();
@@ -75,13 +99,18 @@ int main() {
     auto *ctx = llama_init_from_model(model, cfg);
     if (!ctx) return 1;
     auto *sampler = llama_sampler_chain_init(llama_sampler_chain_default_params());
-    llama_sampler_chain_add(sampler, llama_sampler_init_penalties(llama_vocab_n_tokens(vocab), 64, 1.3f, 0, 0));
+#ifdef WALNUT
+    constexpr float repetition = 1.05f, top_p = 0.95f;
+#else
+    constexpr float repetition = 1.3f, top_p = 0.9f;
+#endif
+    llama_sampler_chain_add(sampler, llama_sampler_init_penalties(llama_vocab_n_tokens(vocab), 64, repetition, 0, 0));
     llama_sampler_chain_add(sampler, llama_sampler_init_top_k(40));
     TextFilter filter{vocab, {}, 0};
     llama_sampler_i filter_ops{};
     filter_ops.apply = filter_text;
     llama_sampler_chain_add(sampler, llama_sampler_init(&filter_ops, &filter));
-    llama_sampler_chain_add(sampler, llama_sampler_init_top_p(0.9f, 1));
+    llama_sampler_chain_add(sampler, llama_sampler_init_top_p(top_p, 1));
     llama_sampler_chain_add(sampler, llama_sampler_init_temp(0.6f));
     llama_sampler_chain_add(sampler, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
 
@@ -114,6 +143,10 @@ int main() {
         const int size = llama_token_to_piece(vocab, tokens[0], piece, sizeof(piece), 0, false);
         if (size <= 0 || size > int(sizeof(piece))) return 1;
         if (!filter.prefix.append(piece, size, filter.remaining)) return 1;
+#ifdef WALNUT
+        if (!filter.allows(piece, size)) return 1;
+        filter.remember(piece, size);
+#endif
         send_word(size);
         if (fwrite(piece, 1, size, stdout) != size || fflush(stdout)) return 1;
         batch = llama_batch_get_one(tokens.data(), 1);

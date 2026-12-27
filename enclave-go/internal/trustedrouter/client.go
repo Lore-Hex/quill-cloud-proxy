@@ -702,6 +702,7 @@ type Authorization struct {
 	ReceiptFeeBasisPoints                 int                                `json:"receipt_fee_basis_points"`
 	RampartFeeBasisPoints                 int                                `json:"rampart_fee_basis_points,omitempty"`
 	NativeBatchEligible                   bool                               `json:"native_batch_eligible"`
+	AlignedOnly                           bool                               `json:"aligned_only,omitempty"`
 	SpendLease                            *spendlease.Response               `json:"spend_lease,omitempty"`
 	SpendLeaseAdmission                   *spendlease.AdmissionMarker        `json:"spend_lease_admission,omitempty"`
 	SpendLeaseRemainingMicro              *int64                             `json:"spend_lease_remaining_micro,omitempty"`
@@ -997,7 +998,7 @@ func chatAuthorizeBody(c *Client, lookupHash, idempotencyKey string, minted bool
 	body := map[string]any{
 		"api_key_lookup_hash":    lookupHash,
 		"model":                  req.Model,
-		"estimated_input_tokens": EstimateInputTokens(req),
+		"estimated_input_tokens": EstimateInputTokens(req) + req.HostedToolPromptTokens,
 		"max_output_tokens":      outputTokenEstimate(req),
 		"max_tokens":             req.MaxTokens,
 		"region":                 c.region,

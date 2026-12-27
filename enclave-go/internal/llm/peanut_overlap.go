@@ -45,8 +45,13 @@ type peanutScheduler struct {
 
 var peanutCPU = peanutScheduler{start: startPeanut}
 
+// Share the single admission slot, never a speculative Peanut job.
+var walnutCPU = peanutScheduler{start: startWalnut}
+
 func (*multiClient) PreparePeanut(ctx context.Context, req *qtypes.OpenAIChatRequest, policy string) (context.Context, func()) {
-	if !peanutEnabled || policy == "" || req == nil || !req.Stream || req.Model != trustedrouter.PeanutModel || len(req.Models) != 0 ||
+	// The head start runs before authorize, which is where the aligned-only
+	// rule is applied.
+	if !peanutEnabled || trustedrouter.AlignedOnly(ctx) || policy == "" || req == nil || !req.Stream || req.Model != trustedrouter.PeanutModel || len(req.Models) != 0 ||
 		trustedrouter.ValidateHostRouting(ctx, req.Provider) != nil ||
 		!trustedrouter.PrivateEndpointDispatchAllowed(ctx, "trustedrouter", trustedrouter.PeanutModel,
 			trustedrouter.PeanutNative, trustedrouter.PeanutEndpoint, "Credits", false) {
@@ -135,7 +140,7 @@ func (s *peanutScheduler) claim(ctx context.Context, input []byte) (*peanutProce
 	select {
 	case peanutSlot <- struct{}{}:
 	default:
-		return nil, &upstreamerror.Error{Status: 429, Body: "Peanut is busy"}
+		return nil, &upstreamerror.Error{Status: 429, Body: "Local inference is busy"}
 	}
 	job, err := s.start(ctx, input)
 	if err != nil {

@@ -19,6 +19,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -67,6 +68,9 @@ func MessagesToAnthropic(req *AnthropicNativeRequest) (*types.AnthropicMessagesR
 	if req.MaxTokens <= 0 {
 		return nil, &AdapterError{Status: 400, Message: "max_tokens is required", Context: "max_tokens"}
 	}
+	if err := prepareBuiltinTools(req); err != nil {
+		return nil, err
+	}
 	messages, err := RewriteSystemMessages(req.Messages)
 	if err != nil {
 		return nil, err
@@ -92,6 +96,72 @@ func MessagesToAnthropic(req *AnthropicNativeRequest) (*types.AnthropicMessagesR
 		NativeContent:     true,
 	}
 	return out, nil
+}
+
+// ClaudeSearchTool is the version of Anthropic's web search that is supported.
+// Later versions run code at Anthropic unless told not to.
+const ClaudeSearchTool = "web_search_20250305"
+
+// A request may set max_uses up to maxClaudeSearches. One that sets none gets
+// defaultClaudeSearches, because Anthropic has no limit of its own and every
+// search costs money that has to be reserved.
+const (
+	defaultClaudeSearches = 5
+	maxClaudeSearches     = 10
+)
+
+// callerRunTool matches the types of Anthropic's bash, text editor and memory
+// tools: the exact name and a date, so that no other tool passes as one.
+var callerRunTool = regexp.MustCompile(`^(bash|text_editor|memory)_20[0-9]{6}$`)
+
+// prepareBuiltinTools lets through four of Anthropic's own tools, for the models
+// that know them: three that the caller runs and answers like any other tool,
+// and web search, which the provider runs and which is billed per search. It
+// refuses the rest. Most of those run at Anthropic, some for a fee that is not
+// billed here; others need a beta header, which is not forwarded.
+func prepareBuiltinTools(req *AnthropicNativeRequest) error {
+	searching := false
+	for i, tool := range req.Tools {
+		if tool.Builtin == nil {
+			continue
+		}
+		toolType := stringValue(tool.Builtin["type"])
+		message := fmt.Sprintf("tools.%d: the tool type %q is not supported", i, toolType)
+		claude := strings.HasPrefix(req.Model, "anthropic/") || strings.HasPrefix(req.Model, "claude-")
+		switch {
+		case toolType == ClaudeSearchTool && claude:
+			if searching {
+				return &AdapterError{Status: 400, Message: fmt.Sprintf("tools.%d: a request takes one web search tool", i), Context: fmt.Sprintf("tools[%d].type", i)}
+			}
+			searching = true
+			if tool.Builtin["max_uses"] == nil {
+				tool.Builtin["max_uses"] = float64(defaultClaudeSearches)
+			}
+			if searches, _ := tool.Builtin["max_uses"].(float64); searches != math.Trunc(searches) || searches < 1 || searches > maxClaudeSearches {
+				return &AdapterError{Status: 400, Message: fmt.Sprintf("tools.%d.max_uses must be a whole number from 1 to %d", i, maxClaudeSearches), Context: fmt.Sprintf("tools[%d].max_uses", i)}
+			}
+			continue
+		case callerRunTool.MatchString(toolType):
+			if claude {
+				continue
+			}
+			message = fmt.Sprintf("tools.%d: the tool type %q works only with Anthropic's models; for other models, describe the tool with a name and an input_schema", i, toolType)
+		case strings.HasPrefix(toolType, "web_search"):
+			message += `; with Anthropic's models use ` + ClaudeSearchTool + `, with other models use /v1/chat/completions or /v1/responses and the tool {"type": "web_search"}`
+		}
+		return &AdapterError{Status: 400, Message: message, Context: fmt.Sprintf("tools[%d].type", i)}
+	}
+	return nil
+}
+
+// ClaudeSearches is how many web searches the prepared tools allow.
+func ClaudeSearches(tools []types.AnthropicTool) int {
+	for _, tool := range tools {
+		if tool.Builtin["type"] == ClaudeSearchTool {
+			return getInt(tool.Builtin, "max_uses")
+		}
+	}
+	return 0
 }
 
 // RewriteSystemMessages bridges mid-conversation system text into user content:
@@ -296,6 +366,12 @@ func ChatToolsFromAnthropicTools(tools []types.AnthropicTool) []any {
 	}
 	out := make([]any, 0, len(tools))
 	for _, tool := range tools {
+		if tool.Builtin != nil {
+			// For the prompt estimate: a Claude request is not built from this
+			// form, and prepareBuiltinTools refuses these for other models.
+			out = append(out, tool.Builtin)
+			continue
+		}
 		fn := map[string]any{
 			"name":       tool.Name,
 			"parameters": tool.InputSchema,
@@ -357,6 +433,51 @@ func WriteMessagesResponse(
 	inputTokens int,
 	outputTokens int,
 ) error {
+	var content []map[string]any
+	stopReason := mapFinishReasonToAnthropic(result.FinishReason)
+	if result.Hosted == nil {
+		content = messageContent(result)
+	} else {
+		content = result.Hosted.Content
+		if result.Hosted.Paused {
+			stopReason = "pause_turn"
+		}
+	}
+	usageBody := map[string]any{
+		"input_tokens":  inputTokens,
+		"output_tokens": outputTokens,
+	}
+	if result.Usage != nil {
+		if result.Usage.CacheReadInputTokens > 0 {
+			usageBody["cache_read_input_tokens"] = result.Usage.CacheReadInputTokens
+		}
+		if result.Usage.CacheCreationInputTokens > 0 {
+			usageBody["cache_creation_input_tokens"] = result.Usage.CacheCreationInputTokens
+		}
+		if result.Usage.WebSearchRequests > 0 {
+			usageBody["server_tool_use"] = map[string]any{"web_search_requests": result.Usage.WebSearchRequests}
+		}
+	}
+	payload := map[string]any{
+		"id":            messageID,
+		"type":          "message",
+		"role":          "assistant",
+		"model":         model,
+		"content":       content,
+		"stop_reason":   stopReason,
+		"stop_sequence": nil,
+		"usage":         usageBody,
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	_, err = w.Write(body)
+	return err
+}
+
+// messageContent rebuilds a message's blocks from what was collected of it.
+func messageContent(result StreamResult) []map[string]any {
 	content := make([]map[string]any, 0, len(result.Thinking)+1+len(result.ToolCalls))
 	// Thinking blocks come first (before text/tool_use) and carry their
 	// signature — Anthropic requires them replayed verbatim on the next
@@ -385,34 +506,7 @@ func WriteMessagesResponse(
 			"input": input,
 		})
 	}
-	usageBody := map[string]any{
-		"input_tokens":  inputTokens,
-		"output_tokens": outputTokens,
-	}
-	if result.Usage != nil {
-		if result.Usage.CacheReadInputTokens > 0 {
-			usageBody["cache_read_input_tokens"] = result.Usage.CacheReadInputTokens
-		}
-		if result.Usage.CacheCreationInputTokens > 0 {
-			usageBody["cache_creation_input_tokens"] = result.Usage.CacheCreationInputTokens
-		}
-	}
-	payload := map[string]any{
-		"id":            messageID,
-		"type":          "message",
-		"role":          "assistant",
-		"model":         model,
-		"content":       content,
-		"stop_reason":   mapFinishReasonToAnthropic(result.FinishReason),
-		"stop_sequence": nil,
-		"usage":         usageBody,
-	}
-	body, err := json.Marshal(payload)
-	if err != nil {
-		return err
-	}
-	_, err = w.Write(body)
-	return err
+	return content
 }
 
 // RelayAnthropicStream pipes the internal Anthropic-SSE contract out to a

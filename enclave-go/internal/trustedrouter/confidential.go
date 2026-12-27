@@ -16,7 +16,11 @@ type requestFloorKey struct{}
 // knows a floor by every name that the control plane takes for it. Confidential
 // has the most: "verified" is the one the control plane prefers.
 func WithRequestPrivacy(ctx context.Context, model string, models []string, provider *qtypes.ProviderRouting) context.Context {
-	ctx = withProviderPin(ctx, provider, model == PeanutModel && len(models) == 0)
+	local := ""
+	if len(models) == 0 {
+		local = LocalEndpoint(model)
+	}
+	ctx = withProviderPin(ctx, provider, local)
 	if TrustedOnly(ctx) {
 		return ctx
 	}
@@ -97,7 +101,10 @@ func ValidateConfidentialRouting(provider *qtypes.ProviderRouting) *ControlPlane
 }
 
 func validateConfidentialAuthorization(ctx context.Context, authorization *Authorization) *ControlPlaneError {
-	if !validPeanutAuthorization(authorization) {
+	if err := validateAlignedAuthorization(ctx, authorization); err != nil {
+		return err
+	}
+	if !validLocalAuthorization(authorization) {
 		return &ControlPlaneError{StatusCode: 503, Type: "local_route_unavailable", Message: "Invalid local inference authorization."}
 	}
 	if authorization != nil && authorization.CustomModel != nil {

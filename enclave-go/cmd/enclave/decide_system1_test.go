@@ -28,7 +28,7 @@ func system1TestImage(t *testing.T) string {
 }
 
 func TestSystem1DecisionLimitsBeforeInference(t *testing.T) {
-	for _, model := range []string{"system1models/s1-fast", "system1models-eu/s1-fast", "decisionmodelsio/s1-fast", "decisionmodelsio-eu/s1-fast"} {
+	for _, model := range []string{"system1models/s1-fast", "system1models-eu/s1-fast", "decisionmodelsio/s1-fast", "decisionmodelsio-eu/s1-fast", "decisionmodelsio-eu/reax-1.5"} {
 		for _, change := range []string{"two_questions", "oversized_state", "image_on_text", "remote_image", "bad_image", "two_images"} {
 			t.Run(model+"/"+change, func(t *testing.T) {
 				body := map[string]any{"model": model, "state": "red", "questions": map[string]any{"q": map[string]any{"type": "boolean", "instructions": "Red?"}}}
@@ -56,6 +56,24 @@ func TestSystem1DecisionLimitsBeforeInference(t *testing.T) {
 					t.Fatalf("invalid input reached inference: status=%d", status)
 				}
 			})
+		}
+	}
+}
+
+// Decision Models charges about seven times as much for a request with an image,
+// and the control plane prices every model but s1-vision for text alone.
+func TestSystem1TakesAnImageOnlyOnTheVisionModel(t *testing.T) {
+	imageURL := system1TestImage(t)
+	probability := 0.9
+	for native, want := range map[string]int{
+		"s1-vision": 200, "s1-vision-2": 400, "s1-fast": 400, "reax-1.5": 400, "another-lab/s1-vision": 400,
+	} {
+		for _, provider := range []string{"decisionmodelsio", "decisionmodelsio-eu"} {
+			client := &fakeDecider{answers: map[string]decide.Answer{"q": {Type: decide.TypeBoolean, Probability: &probability}}}
+			status, _ := runDecide(t, client, `{"model":"`+provider+`/`+native+`","state":"red","images":["`+imageURL+`"],"questions":{"q":{"type":"boolean","instructions":"Red?"}}}`)
+			if status != want || (client.seen != nil) != (want == 200) {
+				t.Errorf("%s/%s with an image: status %d, reached inference %v", provider, native, status, client.seen != nil)
+			}
 		}
 	}
 }
@@ -150,7 +168,7 @@ func TestHostedSettlementUsesReportedInputExactlyOnce(t *testing.T) {
 
 func TestSystem1UsesVerifiedHostedPath(t *testing.T) {
 	probability := 0.9
-	for _, model := range []string{"system1models/s1-fast", "system1models-eu/s1-pro", "system1models/s1-future", "decisionmodelsio/s1-fast", "decisionmodelsio-eu/s1-pro", "decisionmodelsio/s1-future", "cloudflare/clef-flash"} {
+	for _, model := range []string{"system1models/s1-fast", "system1models-eu/s1-pro", "system1models/s1-future", "decisionmodelsio/s1-fast", "decisionmodelsio-eu/s1-pro", "decisionmodelsio/s1-future", "decisionmodelsio-eu/reax-1.5", "decisionmodelsio/another-lab/decision-4b", "cloudflare/clef-flash"} {
 		client := &fakeDecider{answers: map[string]decide.Answer{"q": {Type: decide.TypeBoolean, Probability: &probability}}}
 		status, _ := runDecide(t, client, `{"model":"`+model+`","state":"red","questions":{"q":{"type":"noul","instructions":"Red?"}}}`)
 		if status != 200 || client.seen == nil {

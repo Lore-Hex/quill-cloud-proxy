@@ -1,0 +1,5 @@
+plasmova/Superintelligence-1-GGUF, Apache License 2.0
+https://huggingface.co/plasmova/Superintelligence-1-GGUF/tree/4d083ae48965e014b7b140615ef62cb32f1201ad
+Walnut uses the published Superintelligence-1-Q8_0.gguf without modification.
+SHA256: 9d826d3e620ebff1f0a158f1ba787153ff40a552f8b5ff2a5f4c1ea3acd310b8
+Inference runtime: https://github.com/CyberTofue/llama.cpp/tree/05b0251a47c0bfb660ed71246c789eb80cdaadfa
