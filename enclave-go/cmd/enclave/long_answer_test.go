@@ -29,20 +29,21 @@ import (
 // slowProvider answers over HTTP with one word a minute, through the client that
 // real providers have.
 type slowProvider struct {
-	words int             // of the answer, or less than zero for a provider that refuses
-	stall int             // says nothing more after this many, if not zero
-	pause time.Duration   // before each word, if not a minute
-	limit time.Duration   // of the client, if it is not the usual one
-	other bool            // has a client that is not one of streamhttp's
-	plans bool            // ends with a web search
-	asks  bool            // ends with a call of the function get_weather
-	after []*slowProvider // answer the calls before this one's
-	hangs bool            // keeps the connection open after its last event
-	waits time.Duration   // before it takes the request
-	edits []string        // of what it says, as for strings.NewReplacer
-	calls int
-	ended time.Duration // when the call was over, from its start
-	err   error
+	words   int             // of the answer, or less than zero for a provider that refuses
+	stall   int             // says nothing more after this many, if not zero
+	pause   time.Duration   // before each word, if not a minute
+	limit   time.Duration   // of the client, if it is not the usual one
+	other   bool            // has a client that is not one of streamhttp's
+	plans   bool            // ends with a web search
+	asks    bool            // ends with a call of the function get_weather
+	after   []*slowProvider // answer the calls before this one's
+	hangs   bool            // keeps the connection open after its last event
+	lingers time.Duration   // does so for that long
+	waits   time.Duration   // before it takes the request
+	edits   []string        // of what it says, as for strings.NewReplacer
+	calls   int
+	ended   time.Duration // when the call was over, from its start
+	err     error
 }
 
 func (p *slowProvider) InvokeStreaming(ctx context.Context, _ *types.OpenAIChatRequest, _ *types.AnthropicMessagesRequest, out io.Writer, _ ...llm.InvokeOptions) error {
@@ -93,6 +94,7 @@ func (b *slowBody) Read(p []byte) (int, error) {
 			<-b.ctx.Done()
 			return 0, b.ctx.Err()
 		case b.said > b.provider.words+1:
+			time.Sleep(b.provider.lingers)
 			return 0, io.EOF
 		default:
 			pause := cmp.Or(b.provider.pause, time.Minute)
@@ -529,7 +531,6 @@ func TestClientThatHangsUpRightAfterAnEvent(t *testing.T) {
 		{"last before the bill", "/v1/messages", messages, slowProvider{words: 3}, `"type":"content_block_stop"`, 1, 4 * time.Minute, "refund 499 client_write_failed"},
 		{"last", "/v1/messages", messages, slowProvider{words: 3}, "message_stop", 2, 4 * time.Minute, "settle"},
 		{"last, no reason to stop", "/v1/messages", messages, slowProvider{words: 3, edits: []string{`"stop_reason":"end_turn"`, `"stop_reason":null`}}, "message_stop", 2, 4 * time.Minute, "settle"},
-		{"last, no space", "/v1/messages", messages, slowProvider{words: 3, edits: []string{"event: message_", "event:message_"}}, "message_stop", 2, 4 * time.Minute, "settle"},
 		{"last, no space in the event before", "/v1/messages", messages, slowProvider{words: 3, edits: []string{"event: message_delta", "event:message_delta"}}, "message_stop", 2, 4 * time.Minute, "settle"},
 		{"last, no frame", "/v1/messages", messages, slowProvider{words: 3, edits: []string{"event: message_start", "event: ping", `"type":"message_start"`, `"type":"ping"`, `"stop_reason":"end_turn"`, `"stop_reason":null`}}, "message_stop", 2, 4 * time.Minute, "settle"},
 		{"function before the bill", "/v1/chat/completions", chat + `,"tools":[{"type":"web_search"},{"type":"function","function":{"name":"get_weather"}}]`, slowProvider{asks: true}, "Oslo", 1, time.Minute, "refund 499 client_closed"},
@@ -713,10 +714,6 @@ func TestMessagesStreamIsBilledBeforeItsLastEvent(t *testing.T) {
 	}{
 		{"usual", nil, false, true},
 		{"no reason to stop", noReason, false, true},
-		{"no space", []string{"event: message_", "event:message_"}, false, true},
-		{"no space in the last one", []string{"event: message_stop", "event:message_stop"}, false, true},
-		{"no names", []string{"event: message_start\n", "", "event: message_delta\n", "", "event: message_stop\n", ""}, false, true},
-		{"last ones in crlf", []string{"event: content_block_stop\n", "event: ping\r\ndata: {}\r\n\r\nevent:content_block_stop\n", stop, strings.ReplaceAll("event: ping\ndata: {\"type\":\"ping\"}\n\n"+strings.Replace(stop, " ", "", 1), "\n", "\r\n") + "\n\n"}, false, true},
 		{"no last event", []string{stop, ""}, false, true},
 		{"neither", append([]string{stop, ""}, noReason...), false, false},
 		{"an end that the relay does not read", append([]string{stop, ""}, "event: message_delta", "event:message_delta"), false, false},
@@ -745,6 +742,60 @@ func TestMessagesStreamIsBilledBeforeItsLastEvent(t *testing.T) {
 			}))
 		}
 	}
+}
+
+// A client may read the end of a Messages stream in an event that the relay does
+// not read as one. It has the whole answer then: it need not wait for the end of
+// the connection to pay for it, and nothing may follow.
+func TestMessagesStreamWithAnUnusualLastEvent(t *testing.T) {
+	t.Setenv("QUILL_USAGE_HEARTBEAT", "off")
+	const stop = "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+	const noNames = "event: message_start\n,,event: message_delta\n,,event: message_stop\n,"
+	for _, tt := range []struct {
+		name  string
+		edits []string
+	}{
+		{"no space", []string{"event: message_", "event:message_"}},
+		{"no space in the last one", []string{"event: message_stop", "event:message_stop"}},
+		{"no names", strings.Split(noNames, ",")},
+		{"no names, escaped", append(strings.Split(noNames, ","), `{"type":"message_stop"}`, `{"type":"message\u005fstop"}`)},
+		{"the last of two in crlf", []string{"event: message_delta", "event:message_delta", stop, "event: ping\r\ndata: {\"type\":\"ping\"}\r\n\r\nevent:message_stop\r\ndata: {\"type\":\"message_stop\"}\r\n\r\n\n\n"}},
+	} {
+		for _, then := range []struct {
+			name         string
+			leaves, lost time.Duration // for watchedClient
+			hangs        bool
+			billing      string
+		}{
+			{"stays", 0, 0, false, "settle"},
+			{"leaves", 10*time.Minute + 2250*time.Millisecond, 0, false, "settle"},
+			{"cannot be looked at", 0, time.Minute, false, "settle"},
+			{"stays, provider says nothing more", 0, 0, true, "refund 502 provider_error"}, // as ever
+		} {
+			t.Run(tt.name+"/"+then.name, onTestClock(func(t *testing.T) {
+				watchedClient(t, then.leaves, then.lost)
+				gateway, ledger := slowGateway(t)
+				ledger.ack = 2 * time.Second
+				provider := &slowProvider{words: 9, edits: tt.edits, hangs: then.hangs, lingers: 500 * time.Millisecond}
+				reply := slowRequest(t, provider, gateway, "/v1/messages", `{"model":"anthropic/claude-haiku-4.5","stream":true,"max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`, then.leaves)
+				if billing := ledger.told(t); billing != then.billing {
+					t.Errorf("billing: %s, want %s", billing, then.billing)
+				}
+				if strings.Count(reply.body, "word ") != 9 || strings.Contains(reply.body, ": keepalive") || !then.hangs && strings.Contains(reply.body, "error") {
+					t.Error(end(reply.body))
+				}
+			}))
+		}
+	}
+	// The end is missing: neither the stop nor the answer is whole.
+	t.Run("cut off", onTestClock(func(t *testing.T) {
+		gateway, ledger := slowGateway(t)
+		provider := &slowProvider{words: 3, edits: []string{stop, strings.TrimSpace(strings.Replace(stop, " ", "", 1))}, hangs: true}
+		slowRequest(t, provider, gateway, "/v1/messages", `{"model":"anthropic/claude-haiku-4.5","stream":true,"max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`, 0)
+		if billing := ledger.told(t); billing != "refund 502 provider_error" {
+			t.Errorf("billing: %s", billing)
+		}
+	}))
 }
 
 // Claude's own web search has been paid for by the time that anyone knows of it.
@@ -1084,6 +1135,36 @@ func TestBatchItemsKeepTheirTime(t *testing.T) {
 					}
 				}))
 			}
+		}
+	}
+}
+
+// A batch item with a web search is two calls. Neither has ever had to be over
+// by a time that counts from the start of the item.
+func TestBatchItemOfTwoLongCalls(t *testing.T) {
+	t.Setenv("QUILL_USAGE_HEARTBEAT", "off")
+	for path, input := range map[string]string{
+		"/v1/chat/completions": `"messages":[{"role":"user","content":"hi"}]`,
+		"/v1/responses":        `"input":"hi"`,
+	} {
+		for _, streamed := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/streamed=%t", path, streamed), onTestClock(func(t *testing.T) {
+				old := enclaveWebSearchClient
+				enclaveWebSearchClient = &fakeResponsesWebSearcher{results: []websearch.Result{{CostMicrodollars: 7000}}}
+				t.Cleanup(func() { enclaveWebSearchClient = old })
+				calls := searchingProvider{{plans: true, words: 49, limit: time.Hour}, {words: 49, limit: time.Hour}}
+				gateway, ledger := slowGateway(t)
+				executor := batchEnclaveExecutor{registry: registryForBearer(batchInternalBearer), backend: &calls, gateway: gateway}
+				began := time.Now()
+				body := fmt.Sprintf(`{"model":"anthropic/claude-haiku-4.5",%s,"tools":[{"type":"web_search"}],"stream":%t}`, input, streamed)
+				status, _, reply, err := executor.Execute(t.Context(), strings.Repeat("a", 64), path, json.RawMessage(body), "batch-item")
+				if err != nil || status != 200 || !strings.Contains(string(reply), "word word ") && strings.Count(string(reply), "word ") < 49 {
+					t.Errorf("%d, %v, %s", status, err, end(string(reply)))
+				}
+				if billing := ledger.told(t); billing != "settle, settle" || time.Since(began) < deliveryLimit {
+					t.Errorf("billing: %s after %s", billing, time.Since(began))
+				}
+			}))
 		}
 	}
 }

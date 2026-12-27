@@ -20,10 +20,10 @@ credit lasts 2 hours. An answer that runs into either limit fails and is
 refunded: a streamed one ends with an error event, any other one gets an error
 status.
 
-A refund that does not get through waits in the retry queue, if that has room (it
-never takes the place of another entry), in these cases: the request has run for 10 minutes or more, its client has
-left, or it is a stream of one model call that failed on its way. Other refunds
-are sent once. That includes a web search that fails within 10 minutes, streamed
+A refund that does not get through waits in the retry queue in these cases: the
+request has run for 10 minutes or more, its client has left, or it is a stream of
+one model call that failed on its way. In a full queue it gives way to charges
+that have failed. Other refunds are sent once. That includes a web search that fails within 10 minutes, streamed
 or not, and at any time a new hold that the gateway cannot use and gives back at
 once. Without a refund the hold ends by itself.
 
@@ -49,8 +49,11 @@ Not all of this holds everywhere. Batch items, embeddings, rerank and models tha
 one task and answer in one piece, such as ScaleDown's and the decision models, keep
 the limits that they had, mostly 10 minutes for each call or less. So do Fusion,
 advisor and subagent requests, and the gateway does not look for their clients: who
-leaves pays for the calls that finish. Maple ends an answer after 90 seconds of
-silence.
+leaves pays for the calls that finish.
+
+Some providers' clients are stricter. Maple's ends an answer after 90 seconds of
+silence, Hixtube's after 30. GLM 5.3 Flash from NEAR gets 5 minutes in all, and
+the model that runs inside the gateway 15 seconds.
 
 ### Web search
 

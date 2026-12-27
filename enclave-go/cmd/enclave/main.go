@@ -3280,7 +3280,8 @@ func serveMessages(
 	if trEnabled {
 		beforeTerminal = func(terminal adapter.StreamTerminal) error {
 			// Claude's own web search is charged even if the client has left.
-			if req.AdditionalCostReservationMicrodollars == 0 {
+			// So is an answer whose end the client has read.
+			if req.AdditionalCostReservationMicrodollars == 0 && !terminal.Ended {
 				if gone := answerWatchFrom(ctx).err(); gone != nil {
 					return gone
 				}

@@ -585,6 +585,7 @@ func RelayAnthropicStreamWithOptions(r io.Reader, w io.Writer, messageID, model 
 	toolCallsByIndex := map[int]*types.ToolCall{}
 	var toolOrder []int
 	sawUpstreamBytes := false
+	ended := false // for a client, see StreamTerminal.Ended
 
 	writeEvent := func(name string, payload map[string]any) error {
 		if options.HideUpstreamIdentity {
@@ -629,7 +630,7 @@ func RelayAnthropicStreamWithOptions(r io.Reader, w io.Writer, messageID, model 
 		}
 		return beforeTerminal(StreamTerminal{
 			Result:      relayResult(captured.String(), finishReason, usage, toolCallsByIndex, toolOrder),
-			UsageFields: usageFields, FinishReason: finishReason, Emit: emit,
+			UsageFields: usageFields, FinishReason: finishReason, Ended: ended, Emit: emit,
 		})
 	}
 	ensureStarted := func() error {
@@ -675,7 +676,7 @@ func RelayAnthropicStreamWithOptions(r io.Reader, w io.Writer, messageID, model 
 			}
 			return beforeTerminal(StreamTerminal{
 				Result:      relayResult(captured.String(), finishReason, usage, toolCallsByIndex, toolOrder),
-				UsageFields: map[string]any{}, FinishReason: finishReason, Emit: func() error { return nil },
+				UsageFields: map[string]any{}, FinishReason: finishReason, Ended: ended, Emit: func() error { return nil },
 			})
 		}
 		delta, raw := terminalDelta, terminalRaw
@@ -775,23 +776,13 @@ func RelayAnthropicStreamWithOptions(r io.Reader, w io.Writer, messageID, model 
 				return StreamResult{}, err
 			}
 		}
-		// The settlement hook runs before a client can read the end, also if
-		// that is an event which the relay does not read as one.
-		ends := name == "message_stop" || !terminal && wantOut && endsAnthropicStream(out)
-		if ends {
-			if err := flushTerminal(); err != nil {
-				return StreamResult{}, err
-			}
-		}
+		ended = ended || wantOut && !terminal && name != "message_stop" && endsAnthropicStream(out)
 		if !modeChosen {
 			// A preamble event (a ping, say) precedes the first frame. Relay it
 			// and pick the mode at the first frame, so a native stream is never
 			// mistaken for one that needs synthetic framing.
 			if err := writeSSEBlock(w, out); err != nil {
 				return StreamResult{}, err
-			}
-			if ends {
-				return relayResult(captured.String(), finishReason, usage, toolCallsByIndex, toolOrder), nil
 			}
 			continue
 		}
@@ -814,9 +805,14 @@ func RelayAnthropicStreamWithOptions(r io.Reader, w io.Writer, messageID, model 
 			terminalHeld, terminalDelta, terminalRaw = true, pub, string(out)
 			continue
 		}
+		if name == "message_stop" {
+			if err := flushTerminal(); err != nil {
+				return StreamResult{}, err
+			}
+		}
 
 		if passthrough {
-			if name == "message_delta" && !ends && beforeTerminal != nil && !options.HideUpstreamIdentity {
+			if name == "message_delta" && beforeTerminal != nil && !options.HideUpstreamIdentity {
 				if err := writeEvent(name, pub); err != nil {
 					return StreamResult{}, err
 				}
@@ -827,7 +823,7 @@ func RelayAnthropicStreamWithOptions(r io.Reader, w io.Writer, messageID, model 
 			if err := writeSSEBlock(w, out); err != nil {
 				return StreamResult{}, err
 			}
-			if ends {
+			if name == "message_stop" {
 				return relayResult(captured.String(), finishReason, usage, toolCallsByIndex, toolOrder), nil
 			}
 			continue
@@ -949,8 +945,8 @@ func anthropicStructuralEvent(name string) bool {
 // may hold several events if its line ends are not LF.
 func endsAnthropicStream(block []byte) bool {
 	const stop = "message_stop"
-	if !bytes.Contains(block, []byte(stop)) {
-		return false
+	if !bytes.Contains(block, []byte(stop)) && !bytes.Contains(block, []byte(`\u`)) {
+		return false // nor is it there in escaped letters
 	}
 	for _, event := range sseEvents(block) {
 		if event.name == stop || event.name == "" && getString(event.payload(), "type") == stop {

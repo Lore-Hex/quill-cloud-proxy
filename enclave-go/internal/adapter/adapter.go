@@ -898,7 +898,11 @@ type StreamTerminal struct {
 	Created        int64
 	FinishReason   string
 	TRFinishReason string
-	Emit           func() error
+	// Ended is set if a client has read the end of the stream already, in an
+	// event that the adapter does not read as one. The answer is whole then,
+	// whatever has become of the connection, and nothing may follow.
+	Ended bool
+	Emit  func() error
 }
 
 // ControlledTermination asks an adapter to stop consuming provider output and

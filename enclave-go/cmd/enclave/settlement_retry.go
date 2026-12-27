@@ -81,6 +81,7 @@ type settlementRetryQueue struct {
 	startOnce   sync.Once
 	idleChecks  chan chan bool
 	jobs        chan settlementRetryJob
+	addMu       sync.Mutex // held to put into jobs, or to tell whether it is empty
 	maxAttempts int
 	baseDelay   time.Duration
 	maxDelay    time.Duration
@@ -322,29 +323,8 @@ func (q *settlementRetryQueue) Enqueue(job settlementRetryJob) bool {
 	if q.deferUntilDue(job) {
 		return true
 	}
-	select {
-	case q.jobs <- job:
-		fmt.Fprintf(os.Stderr,
-			"enclave.settlement_retry_enqueue request_log_id=%q request_id=%q auth_id=%q attempt=%d queued=%d capacity=%d\n",
-			job.requestLogID,
-			job.usage.RequestID,
-			authorizationID(job.authorization),
-			job.attempt,
-			len(q.jobs),
-			cap(q.jobs),
-		)
-		return true
-	default:
-	}
-
-	// A refund that is lost costs its caller nothing in the end: the hold runs
-	// out. A lost settlement is an answer that nobody pays for. So a refund never
-	// takes the place of another job.
-	if job.kind == "refund" {
-		return q.dropNewest(job)
-	}
-	select {
-	case dropped := <-q.jobs:
+	dropped, evicted, queued := q.add(job)
+	if evicted {
 		fmt.Fprintf(os.Stderr,
 			"enclave.settlement_retry_drop_oldest request_log_id=%q request_id=%q auth_id=%q dropped_attempt=%d queued=%d capacity=%d\n",
 			dropped.requestLogID,
@@ -355,39 +335,74 @@ func (q *settlementRetryQueue) Enqueue(job settlementRetryJob) bool {
 			cap(q.jobs),
 		)
 		q.park(dropped, "evicted")
-	default:
 	}
-
-	select {
-	case q.jobs <- job:
+	if !queued {
 		fmt.Fprintf(os.Stderr,
-			"enclave.settlement_retry_enqueue request_log_id=%q request_id=%q auth_id=%q attempt=%d queued=%d capacity=%d after_drop=true\n",
+			"enclave.settlement_retry_drop request_log_id=%q request_id=%q auth_id=%q reason=%q queued=%d capacity=%d\n",
 			job.requestLogID,
 			job.usage.RequestID,
 			authorizationID(job.authorization),
-			job.attempt,
+			"queue_full",
 			len(q.jobs),
 			cap(q.jobs),
 		)
-		return true
-	default:
-		return q.dropNewest(job)
+		q.park(job, "queue_full")
+		return false
 	}
-}
-
-// dropNewest gives up a job that the full queue has no room for.
-func (q *settlementRetryQueue) dropNewest(job settlementRetryJob) bool {
+	afterDrop := ""
+	if evicted {
+		afterDrop = " after_drop=true"
+	}
 	fmt.Fprintf(os.Stderr,
-		"enclave.settlement_retry_drop request_log_id=%q request_id=%q auth_id=%q reason=%q queued=%d capacity=%d\n",
+		"enclave.settlement_retry_enqueue request_log_id=%q request_id=%q auth_id=%q attempt=%d queued=%d capacity=%d%s\n",
 		job.requestLogID,
 		job.usage.RequestID,
 		authorizationID(job.authorization),
-		"queue_full",
+		job.attempt,
 		len(q.jobs),
 		cap(q.jobs),
+		afterDrop,
 	)
-	q.park(job, "queue_full")
-	return false
+	return true
+}
+
+// add queues job. A full queue gives up its oldest refund for a settlement, or
+// else its oldest job, but nothing for a refund: the hold that a lost refund
+// would have given back runs out by itself, while a lost settlement is an answer
+// that nobody pays for.
+func (q *settlementRetryQueue) add(job settlementRetryJob) (dropped settlementRetryJob, evicted, queued bool) {
+	// Only add puts jobs into the queue, one at a time, so there is always room
+	// for those that it takes out and puts back.
+	q.addMu.Lock()
+	defer q.addMu.Unlock()
+	select {
+	case q.jobs <- job:
+		return dropped, false, true
+	default:
+	}
+	if job.kind == "refund" {
+		return dropped, false, false
+	}
+	for range len(q.jobs) { // once around, which keeps their order
+		select {
+		case next := <-q.jobs:
+			if !evicted && next.kind == "refund" {
+				dropped, evicted = next, true
+				continue
+			}
+			q.jobs <- next
+		default: // the worker has taken the rest
+		}
+	}
+	if !evicted && len(q.jobs) == cap(q.jobs) {
+		select {
+		case dropped = <-q.jobs:
+			evicted = true
+		default:
+		}
+	}
+	q.jobs <- job
+	return dropped, evicted, true
 }
 
 // releaseSignal returns the channel ReleaseDeferred closes, and whether it
@@ -480,7 +495,11 @@ func (q *settlementRetryQueue) run(ctx context.Context) {
 			// deferred first: a held job is pushed before its counter drops, so a
 			// zero count means every released job is already in q.jobs, which
 			// only this goroutine drains. The reverse order can miss one in flight.
-			check <- q.deferred.Load() == 0 && len(q.jobs) == 0
+			// The lock is for the jobs that add has taken out for a moment.
+			q.addMu.Lock()
+			idle := q.deferred.Load() == 0 && len(q.jobs) == 0
+			q.addMu.Unlock()
+			check <- idle
 		}
 	}
 }

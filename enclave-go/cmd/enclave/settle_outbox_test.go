@@ -11,6 +11,7 @@ import (
 	"go/types"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -258,27 +259,51 @@ func TestEvictedJobIsParked(t *testing.T) {
 	}
 }
 
-// A refund never takes the place of a settlement: the hold that it would give
-// back runs out by itself.
-func TestRefundDoesNotEvict(t *testing.T) {
-	gateway, _ := frozenRetryGateway(t, nil)
-	store := newOutboxTestStore()
-	q := &settlementRetryQueue{jobs: make(chan settlementRetryJob, 1), maxAttempts: 3}
-	q.SetOutbox(outboxTestWriter(t, store, nil))
-
-	settle, refund := outboxSettleJob(gateway), outboxSettleJob(gateway)
-	refund.kind, refund.refundStatus, refund.refundType = "refund", 502, "provider_error"
-	if !q.Enqueue(settle) || q.Enqueue(refund) {
-		t.Fatal("the settlement was refused, or the refund was not")
-	}
-	if objects := store.parked(t, 1); objects[0].Reason != "queue_full" || !bytes.Contains(objects[0].Body, []byte("provider_error")) {
-		t.Fatalf("parked object = %+v body = %s", objects[0], objects[0].Body)
-	}
-	if queued := <-q.jobs; queued.kind == "refund" {
-		t.Fatal("the refund evicted the settlement")
-	}
-	if !q.Enqueue(refund) {
-		t.Fatal("a refund was refused though there was room")
+// Jobs of a full queue give way in turn, but a refund before any settlement, and
+// none for a refund: the hold that it would give back runs out by itself.
+func TestFullQueueKeepsSettlements(t *testing.T) {
+	for jobs, want := range map[string]struct{ queued, parked string }{
+		"S1 S2 S3":       {"S2 S3", "S1 evicted"},
+		"S1 S2 R3":       {"S1 S2", "R3 queue_full"},
+		"S1 R2 S3":       {"S1 S3", "R2 evicted"},
+		"R1 S2 S3":       {"S2 S3", "R1 evicted"},
+		"R1 R2 S3":       {"R2 S3", "R1 evicted"},
+		"R1 R2 R3":       {"R1 R2", "R3 queue_full"},
+		"R1 S2 S3 S4 R5": {"S3 S4", "R1 evicted, S2 evicted, R5 queue_full"},
+		"S1 R2 S3 S4":    {"S1 S3 S4", "R2 evicted"},
+	} {
+		t.Run(jobs, func(t *testing.T) {
+			gateway, _ := frozenRetryGateway(t, nil)
+			store := newOutboxTestStore()
+			room := len(strings.Fields(want.queued))
+			q := &settlementRetryQueue{jobs: make(chan settlementRetryJob, room), maxAttempts: 3}
+			q.SetOutbox(outboxTestWriter(t, store, nil))
+			for i, name := range strings.Fields(jobs) {
+				job := outboxSettleJob(gateway)
+				auth := *job.authorization
+				auth.AuthorizationID = name
+				job.authorization, job.attempt = &auth, i+1 // the later ones have been here before
+				if name[0] == 'R' {
+					job.kind, job.refundStatus, job.refundType = "refund", 502, "provider_error"
+				}
+				if queued := q.Enqueue(job); queued == strings.Contains(want.parked, name+" queue_full") {
+					t.Errorf("%s queued: %t", name, queued)
+				}
+			}
+			var queued, parked []string
+			for len(q.jobs) > 0 {
+				queued = append(queued, (<-q.jobs).authorization.AuthorizationID)
+			}
+			for _, object := range store.parked(t, 1+strings.Count(want.parked, ",")) {
+				parked = append(parked, object.AuthorizationID+" "+object.Reason)
+			}
+			slices.Sort(parked)
+			wantParked := strings.Split(want.parked, ", ")
+			slices.Sort(wantParked)
+			if got := strings.Join(queued, " "); got != want.queued || !slices.Equal(parked, wantParked) {
+				t.Errorf("queued %s, parked %s, want %s and %s", got, parked, want.queued, wantParked)
+			}
+		})
 	}
 }
 

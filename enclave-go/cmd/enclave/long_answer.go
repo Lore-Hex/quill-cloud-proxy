@@ -70,20 +70,21 @@ func answerWatchFrom(ctx context.Context) *answerWatch {
 // earlier is charged for an answer that is ready by then, as ever. Writing tells
 // when the client of a stream has left, but not at once: the first write after
 // that still succeeds. So a stream is looked at too, from the same time on, right
-// before it is billed. Nobody waits for a batch item on its connection; it keeps
-// what its provider's client allows, mostly ten minutes. The function that
-// limitAnswer returns ends the watch.
+// before it is billed. A batch item gets no limit here, not even on writing its
+// answer: nobody waits for it on its connection, and it keeps what its provider's
+// client allows for each call, mostly ten minutes. The function that limitAnswer
+// returns ends the watch.
 func limitAnswer(ctx context.Context, conn io.Writer, streamed bool) (context.Context, func()) {
 	began := requestReceived(ctx)
-	if conn, ok := conn.(*responseStatsConn); ok {
-		conn.deliverBy(began.Add(deliveryLimit))
-	}
 	watch := &answerWatch{streamed: streamed}
 	watch.gone, watch.leave = context.WithCancelCause(context.WithoutCancel(ctx))
 	end := func() { watch.leave(nil) }
 	ctx = context.WithValue(ctx, answerWatchKey{}, watch)
 	if isBatchExecutionContext(ctx) {
 		return ctx, end
+	}
+	if conn, ok := conn.(*responseStatsConn); ok {
+		conn.deliverBy(began.Add(deliveryLimit))
 	}
 	long := true
 	watch.conn, watch.from = conn, began.Add(unwatchedAnswer)
