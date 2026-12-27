@@ -12,19 +12,13 @@ import (
 // it. Models whose refusals were removed are neither listed nor served there.
 const standardPathPrefix = "/v1/standard/"
 
-// oldStandardPathPrefix is the name the path had on its first day.
-const oldStandardPathPrefix = "/v1/aligned/"
-
 // standardRoute maps a path below the standard-only base to the route that
 // serves it. It is an explicit list: a new API has to show that the rule
 // reaches its model choice before it is offered here.
 func standardRoute(method, path string) (route string, standard, ok bool) {
 	rest, standard := strings.CutPrefix(path, standardPathPrefix)
 	if !standard {
-		rest, standard = strings.CutPrefix(path, oldStandardPathPrefix)
-	}
-	if !standard {
-		return path, path == "/v1/standard" || path == "/v1/aligned", false
+		return path, path == "/v1/standard", false
 	}
 	serves := "POST"
 	switch route = "/v1/" + rest; route {
