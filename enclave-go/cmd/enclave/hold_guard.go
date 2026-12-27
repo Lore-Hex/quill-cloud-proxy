@@ -19,21 +19,17 @@ var refundHoldFailures atomic.Int64
 // difference is that a failure is no longer silent: it is counted and logged,
 // by request and authorization and never by customer.
 //
-// Except for an answer that took long (refundIsRepeated), it adds no retry and
-// queues nothing. The client sends the refund once, or, for the later attempt of
-// a sealed batch's item, until it is answered or the attempt is over. A refund
-// that fails leaves the hold to the control plane's expiry sweep, as it always
-// has. Queueing all refunds safely means they can never cost a settle its place
-// in the retry queue, the worker's time at shutdown, or its room in the outbox,
-// and that is a change of its own. The other paths that queue a failed refund
-// for retry (refundFailedStream on every stream and for a client that has left,
-// and the Polyphemus fallback) do not come through here.
+// It adds no retry and it queues nothing. The client sends the refund once, or,
+// for the later attempt of a sealed batch's item, until it is answered or the
+// attempt is over. A refund that fails leaves the hold to the control plane's
+// expiry sweep, as it always has. Queueing refunds safely means they can never
+// cost a settle its place in the retry queue, the worker's time at shutdown,
+// or its room in the outbox, and that is a change of its own. The paths that
+// already queued a failed refund for retry (refundFailedStream on the chat and
+// responses stream, and the Polyphemus fallback) are untouched and do not come
+// through here.
 func refundHold(ctx context.Context, gateway *trustedrouter.Client, auth *trustedrouter.Authorization, status int, reason string, elapsedSeconds float64, metadata map[string]any) {
 	if gateway == nil || !gateway.Enabled() || auth == nil {
-		return
-	}
-	if refundIsRepeated(ctx) {
-		refundFailedStream(ctx, gateway, auth, trustedrouter.RequestLogIDFromContext(ctx), status, reason, elapsedSeconds, metadata)
 		return
 	}
 	if err := gateway.Refund(ctx, auth, status, reason, elapsedSeconds, metadata); err != nil {

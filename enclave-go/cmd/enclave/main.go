@@ -2181,7 +2181,7 @@ func serveResponsesNonStreaming(
 	pr, selectedRoute := invocation.reader, invocation.selectedRoute
 	result, err := adapter.CollectAnthropicText(pr)
 	_ = pr.Close()
-	if gone := refundIfGone(ctx, trGateway, authorization, requestLogID, requestStarted, req.Metadata); gone != nil {
+	if gone := refundIfGone(ctx, trGateway, authorization, requestStarted, req.Metadata); gone != nil {
 		writeUpstreamError(conn, "responses", gone, authorization)
 		return
 	}
@@ -2329,7 +2329,7 @@ func serveChatNonStreaming(
 	pr, selectedRoute := invocation.reader, invocation.selectedRoute
 	result, err := adapter.CollectAnthropicText(pr)
 	_ = pr.Close()
-	if gone := refundIfGone(ctx, trGateway, authorization, requestLogID, requestStarted, req.Metadata); gone != nil {
+	if gone := refundIfGone(ctx, trGateway, authorization, requestStarted, req.Metadata); gone != nil {
 		writeUpstreamError(conn, "chat.completions", gone, authorization)
 		return
 	}
@@ -3128,7 +3128,7 @@ func serveMessages(
 		}
 		result, err := collect(pr)
 		_ = pr.Close()
-		if gone := refundIfGone(ctx, trGateway, authorization, requestLogID, requestStarted, req.Metadata); gone != nil {
+		if gone := refundIfGone(ctx, trGateway, authorization, requestStarted, req.Metadata); gone != nil {
 			writeUpstreamError(conn, "messages", gone, authorization)
 			return
 		}
@@ -3218,7 +3218,7 @@ func serveMessages(
 		_ = pr.Close()
 		status, _ := upstreamErrorResponse(providerErr)
 		if trEnabled {
-			refundFailedStream(ctx, trGateway, authorization, requestLogID, status, failureReason(providerErr), time.Since(requestStarted).Seconds(), req.Metadata)
+			refundHold(ctx, trGateway, authorization, status, failureReason(providerErr), time.Since(requestStarted).Seconds(), req.Metadata)
 		}
 		writeUpstreamError(conn, "messages", providerErr, authorization)
 		return
@@ -3227,7 +3227,7 @@ func serveMessages(
 		// The client went away before the stream head was written. No output
 		// was delivered, so the hold is refunded, as the chat stream does.
 		_ = pr.Close()
-		refundFailedStream(ctx, trGateway, authorization, requestLogID, 499, "client_write_failed", time.Since(requestStarted).Seconds(), req.Metadata)
+		refundHold(ctx, trGateway, authorization, 499, "client_write_failed", time.Since(requestStarted).Seconds(), req.Metadata)
 		return
 	}
 	chunkW := newChunkedWriter(conn)
@@ -3317,7 +3317,7 @@ func serveMessages(
 		fmt.Fprintf(os.Stderr, "enclave.messages_relay_failed model=%q err=%v\n", req.Model, errorClass(err))
 		if trEnabled && !settledBeforeTerminal {
 			status, reason := streamRefundCause(err, clientErr())
-			refundFailedStream(ctx, trGateway, authorization, requestLogID, status, reason, time.Since(requestStarted).Seconds(), req.Metadata)
+			refundHold(ctx, trGateway, authorization, status, reason, time.Since(requestStarted).Seconds(), req.Metadata)
 		}
 		if writeErr := writeStreamingProviderErrorAs(statsW, "messages", messageID, responseModel, err, streamErrorVisibility(authorization), nil); writeErr == nil {
 			_ = chunkW.Complete()

@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -229,7 +230,8 @@ func watchedClient(t *testing.T, leaves, lost time.Duration) {
 type slowReply struct {
 	status int
 	body   string
-	err    error // of reading it
+	retry  string // what x-should-retry says
+	err    error  // of reading it
 	took   time.Duration
 }
 
@@ -257,7 +259,7 @@ func slowRequest(t *testing.T, provider llm.Client, gateway *trustedrouter.Clien
 	if err == nil {
 		var body []byte
 		body, err = io.ReadAll(response.Body)
-		reply.status, reply.body = response.StatusCode, string(body)
+		reply.status, reply.body, reply.retry = response.StatusCode, string(body), response.Header.Get("X-Should-Retry")
 	}
 	reply.err = err
 	_ = client.Close()
@@ -388,9 +390,11 @@ func TestAnswersThatTakeLongerThanTenMinutesCountFromTheRequest(t *testing.T) {
 	}
 }
 
-// The hold of a long answer that failed, or whose client has left, ends soon
-// even if the first refund does not get through.
-func TestRefundOfALongAnswerIsRepeated(t *testing.T) {
+// A refund that does not get through must not cost a settlement its place in the
+// queue, or the worker's time (see refundHold). So one that ends a long answer is
+// sent once, like all the others, and the hold then ends by itself. The streams of
+// chat and Responses have always queued theirs.
+func TestRefundsTakeNoPlaceInTheRetryQueue(t *testing.T) {
 	t.Setenv("QUILL_USAGE_HEARTBEAT", "off")
 	const gone, unwatched, hungUp, failed = "refund 499 client_closed", "refund 504 client_unwatched", "refund 499 client_write_failed", "refund 502 provider_error"
 	const search = `"tools":[{"type":"web_search"}]`
@@ -445,50 +449,8 @@ func TestRefundOfALongAnswerIsRepeated(t *testing.T) {
 				enclaveWebSearchClient = endlessSearcher{}
 			}
 			slowRequest(t, provider, gateway, tt.path, `{"model":"anthropic/claude-haiku-4.5",`+tt.body+`}`, tt.hangsUp)
-			if len(ledger.open) != 1 || len(queue.jobs) != 1 {
-				t.Fatalf("%v, %d holds open, %d refunds wait", ledger.calls, len(ledger.open), len(queue.jobs))
-			}
-			ledger.refundsFail = false
-			queue.process(t.Context(), <-queue.jobs)
-			if billing := ledger.told(t); billing != tt.billing+", "+tt.billing {
-				t.Errorf("billing: %s, want %s twice", billing, tt.billing)
-			}
-		}))
-	}
-}
-
-// Other failures are many when a provider or the control plane is in trouble,
-// and must not take the place of settlements in the queue. Batches repeat on
-// their own.
-func TestOtherRefundsAreNotRepeated(t *testing.T) {
-	t.Setenv("QUILL_USAGE_HEARTBEAT", "off")
-	for _, tt := range []struct {
-		name  string
-		words int
-		batch bool
-	}{
-		{"within ten minutes", -1, false},
-		{"batch", 45, true},
-	} {
-		t.Run(tt.name, onTestClock(func(t *testing.T) {
-			queue := &settlementRetryQueue{jobs: make(chan settlementRetryJob, 4)}
-			old := settlementRetries
-			settlementRetries = queue
-			t.Cleanup(func() { settlementRetries = old })
-			gateway, ledger := slowGateway(t)
-			ledger.refundsFail = true
-			provider := &slowProvider{words: tt.words}
-			const body = `{"model":"anthropic/claude-haiku-4.5","messages":[{"role":"user","content":"hi"}]}`
-			if tt.batch {
-				executor := batchEnclaveExecutor{registry: registryForBearer(batchInternalBearer), backend: provider, gateway: gateway}
-				if _, _, _, err := executor.Execute(t.Context(), strings.Repeat("a", 64), "/v1/chat/completions", json.RawMessage(body), "batch-item"); err != nil {
-					t.Fatal(err)
-				}
-			} else {
-				slowRequest(t, provider, gateway, "/v1/chat/completions", body, 0)
-			}
-			if got := strings.Join(ledger.calls, ", "); got != "refund 502 provider_error" || len(queue.jobs) != 0 {
-				t.Errorf("billing: %s, %d refunds wait", got, len(queue.jobs))
+			if billing := strings.Join(ledger.calls, ", "); billing != tt.billing || len(ledger.open) != 1 || len(queue.jobs) != 0 {
+				t.Errorf("billing: %s, %d holds open, %d refunds wait, want %s", billing, len(ledger.open), len(queue.jobs), tt.billing)
 			}
 		}))
 	}
@@ -781,8 +743,36 @@ func TestMessagesStreamWithAnUnusualLastEvent(t *testing.T) {
 				if billing := ledger.told(t); billing != then.billing {
 					t.Errorf("billing: %s, want %s", billing, then.billing)
 				}
-				if strings.Count(reply.body, "word ") != 9 || strings.Contains(reply.body, ": keepalive") || !then.hangs && strings.Contains(reply.body, "error") {
-					t.Error(end(reply.body))
+				var last []string // what a client reads after the words
+				for _, block := range strings.Split(strings.ReplaceAll(reply.body, "\r\n", "\n"), "\n\n") {
+					var event struct {
+						Type  string
+						Delta struct {
+							StopReason string `json:"stop_reason"`
+						}
+						Usage struct {
+							OutputTokens int `json:"output_tokens"`
+						}
+					}
+					_, data, _ := strings.Cut(block, "data: ")
+					if json.Unmarshal([]byte(data), &event) == nil && (event.Type == "message_delta" || event.Type == "message_stop" || event.Type == "error") {
+						last = append(last, strings.TrimSpace(fmt.Sprintf("%s %s %d", event.Type, event.Delta.StopReason, event.Usage.OutputTokens)))
+					}
+				}
+				want := []string{"message_delta end_turn 9", "message_stop  0"}
+				if tt.name == "no space in the last one" { // the relay holds the first one back until the end
+					want = []string{"message_stop  0", "message_delta end_turn 9", "message_stop  0"}
+				}
+				switch {
+				case then.hangs && len(want) == 3:
+					want = []string{"message_stop  0", "error  0"}
+				case then.hangs:
+					want = append(want, "error  0")
+				case then.leaves != 0 && len(want) == 3: // it has left by the end
+					want = want[:1]
+				}
+				if strings.Count(reply.body, "word ") != 9 || strings.Contains(reply.body, ": keepalive") || !slices.Equal(last, want) {
+					t.Errorf("%q, want %q: %s", last, want, end(reply.body))
 				}
 			}))
 		}
@@ -1023,6 +1013,8 @@ func TestWebSearchAnswersThatTakeLongerThanTenMinutes(t *testing.T) {
 			{name: "whole, client leaves", plan: &slowProvider{words: 7}, answer: &slowProvider{words: 45}, leaves: 11 * time.Minute, planned: 8 * time.Minute, ends: 3 * time.Minute, took: 11 * time.Minute, billing: "settle, refund 499 client_closed"},
 			{name: "whole, client leaves just before the end", plan: &slowProvider{words: 7}, answer: &slowProvider{words: 9, pause: 60010 * time.Millisecond}, leaves: 18*time.Minute + 50*time.Millisecond, planned: 8 * time.Minute, ends: 10 * 60010 * time.Millisecond, took: 18*time.Minute + 100*time.Millisecond, billing: "settle, refund 499 client_closed"},
 			{name: "whole, client cannot be watched", answer: &slowProvider{words: 45, limit: time.Hour}, unwatched: true, ends: 10 * time.Minute, took: 10 * time.Minute, billing: "refund 504 client_unwatched"},
+			{name: "whole, client cannot be watched after a search", plan: &slowProvider{words: 4}, answer: &slowProvider{words: 45, limit: time.Hour}, unwatched: true, planned: 5 * time.Minute, ends: 5 * time.Minute, took: 10 * time.Minute, billing: "settle, refund 504 client_unwatched"},
+			{name: "whole, one hour in all", plan: &slowProvider{words: 19}, answer: &slowProvider{words: 45}, planned: 20 * time.Minute, ends: 40 * time.Minute, took: time.Hour, billing: "settle, refund 502 provider_error"},
 			{name: "whole within ten minutes, client cannot be watched", plan: &slowProvider{words: 2}, answer: &slowProvider{words: 5}, unwatched: true, planned: 3 * time.Minute, ends: 6 * time.Minute, took: 9 * time.Minute, billing: "settle, settle"},
 		} {
 			t.Run(api.path+"/"+tt.name, onTestClock(func(t *testing.T) {
@@ -1082,6 +1074,9 @@ func TestWebSearchAnswersThatTakeLongerThanTenMinutes(t *testing.T) {
 				}
 				if !whole && !tt.stream && reply.status < 400 || !whole && !tt.stream && strings.Contains(tt.billing, "refund") && !saysWhy(reply.body, tt.billing) {
 					t.Errorf("the failure is not told: %d, %s", reply.status, reply.body)
+				}
+				if want := map[bool]string{true: "false"}[!whole && !tt.stream && strings.HasPrefix(tt.billing, "settle")]; reply.retry != want {
+					t.Errorf("x-should-retry: %q, want %q", reply.retry, want) // it would cost again
 				}
 				if tt.stream {
 					// One event ends the reply, and one mark after it.
@@ -1158,8 +1153,12 @@ func TestBatchItemOfTwoLongCalls(t *testing.T) {
 				began := time.Now()
 				body := fmt.Sprintf(`{"model":"anthropic/claude-haiku-4.5",%s,"tools":[{"type":"web_search"}],"stream":%t}`, input, streamed)
 				status, _, reply, err := executor.Execute(t.Context(), strings.Repeat("a", 64), path, json.RawMessage(body), "batch-item")
-				if err != nil || status != 200 || !strings.Contains(string(reply), "word word ") && strings.Count(string(reply), "word ") < 49 {
-					t.Errorf("%d, %v, %s", status, err, end(string(reply)))
+				want := 49
+				if streamed && path == "/v1/responses" {
+					want = 5 * 49 // in pieces, and whole at the end of the text, its part, its item and the response
+				}
+				if words := strings.Count(string(reply), "word "); err != nil || status != 200 || words != want {
+					t.Errorf("%d, %v, %d words, %s", status, err, words, end(string(reply)))
 				}
 				if billing := ledger.told(t); billing != "settle, settle" || time.Since(began) < deliveryLimit {
 					t.Errorf("billing: %s after %s", billing, time.Since(began))

@@ -20,24 +20,26 @@ credit lasts 2 hours. An answer that runs into either limit fails and is
 refunded: a streamed one ends with an error event, any other one gets an error
 status.
 
-A refund that does not get through waits in the retry queue in these cases: the
-request has run for 10 minutes or more, its client has left, or it is a stream of
-one model call that failed on its way. In a full queue it gives way to charges
-that have failed. Other refunds are sent once. That includes a web search that fails within 10 minutes, streamed
-or not, and at any time a new hold that the gateway cannot use and gives back at
-once. Without a refund the hold ends by itself.
+The provider has 5 minutes to accept the request, or 20 seconds if another one can
+take over. If the answer is not streamed, and for the plan of a web search, the
+first words or readable thoughts have to come within that time too: a sign that
+the provider is still working is not enough.
+
+A refund is sent once, as before. If it does not get through, the hold ends by
+itself. Only the streams of `/v1/chat/completions` and `/v1/responses` that are
+one model call keep such a refund in the retry queue.
 
 A client that is not streaming gets that time only while it is connected. From
 minute 10 on, the gateway looks at the connection four times a second and once
 more before it bills the answer. If the client has closed it, the gateway stops
 the provider and refunds the request (`499 client_closed`), so nobody pays for an
 answer that came after they had given up. If the connection cannot be looked at,
-the request fails and is refunded (`504 client_unwatched`). Both are the `code`
-of the error, whose `source` is `router`. As before, an answer
-that is ready within 10 minutes is charged even if its client has left. A client
-that leaves after that last look, while the answer is billed and sent, is charged
-too. Most client libraries stop waiting after 10 minutes unless told otherwise,
-so stream long answers, or raise the library's timeout.
+the request fails and is refunded (`504 client_unwatched`). Both are the `code` of
+the error, whose `source` is `router`. As before, an answer that is ready within
+10 minutes is charged even if its client has left. A client that leaves after that
+last look, while the answer is billed and sent, is charged too. Most client
+libraries stop waiting after 10 minutes unless told otherwise, so stream long
+answers, or raise the library's timeout.
 
 A client that is streaming is gone when something can no longer be written to it.
 The first write after it has left still succeeds, so from minute 10 on the gateway
@@ -45,11 +47,11 @@ also looks at the connection right before it bills the answer, and writes one mo
 comment. If it can look, a client that has closed only its sending side counts as
 gone, too. Claude's own web search is the exception (see below).
 
-Not all of this holds everywhere. Batch items, embeddings, rerank and models that do
-one task and answer in one piece, such as ScaleDown's and the decision models, keep
-the limits that they had, mostly 10 minutes for each call or less. So do Fusion,
-advisor and subagent requests, and the gateway does not look for their clients: who
-leaves pays for the calls that finish.
+Some requests keep the limits that they had. Batch items have what their
+provider's client allows, mostly 10 minutes for each call. So do the models of
+ScaleDown and Clairic, which do one task and answer in one piece. Fusion, advisor
+and subagent requests have limits of their own, and the gateway does not look for
+their clients: who leaves pays for the calls that finish.
 
 Some providers' clients are stricter. Maple's ends an answer after 90 seconds of
 silence, Hixtube's after 30. GLM 5.3 Flash from NEAR gets 5 minutes in all, and
@@ -60,15 +62,16 @@ the model that runs inside the gateway 15 seconds.
 With the gateway's own web search on `/v1/chat/completions` and `/v1/responses`,
 planning, searching and writing are one answer and share the 60 minutes. Each
 model call is billed on its own, so a plan and its searches stay charged when a
-later call fails or the client leaves during it. No call begins once the client
-is known to be gone or the time is over. A streamed search sends its status 200
-and first events before anything is authorized, so a refusal arrives as an error
-event. Comments keep the stream alive while the model plans, and tell the gateway
-when the client is gone. The gateway also writes one before it bills a model call
-or begins the next step: always from minute 10 on, before that only after a
-silence. The text of an answer and its calls of the caller's
-functions are written before the model call that made them is billed. Citations
-of a chat, usage and the last event follow.
+later call fails or the client leaves during it. If it is not streamed, the error
+then says `x-should-retry: false`, since another try would cost that again. No
+call begins once the client is known to be gone or the time is over. A streamed
+search sends its status 200 and first events before anything is authorized, so a
+refusal arrives as an error event. Comments keep the stream alive while the model
+plans, and tell the gateway when the client is gone. The gateway also writes one
+before it bills a model call or begins the next step: always from minute 10 on,
+before that only after a silence. The text of an answer and its calls of the
+caller's functions are written before the model call that made them is billed.
+Citations of a chat, usage and the last event follow.
 
 Claude's own web search on `/v1/messages` is one call to the provider. The
 searches that it makes are known, and billed, only at its end. So the gateway

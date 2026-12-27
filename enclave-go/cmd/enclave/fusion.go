@@ -2217,7 +2217,7 @@ func runAuthorizedFusionCallAttempt(
 	if len(options) > 0 && options[0].Model != "" {
 		req.Model = options[0].Model
 	}
-	if gone := refundIfGone(ctx, trGateway, authz, requestLogID, requestStarted, req.Metadata); gone != nil {
+	if gone := refundIfGone(ctx, trGateway, authz, requestStarted, req.Metadata); gone != nil {
 		return fusionCallResult{}, gone
 	}
 	anthropicReq, err := adapter.ToAnthropic(req, req.Model)
@@ -2295,7 +2295,7 @@ func runAuthorizedFusionCallAttempt(
 		}
 		return fusionCallResult{}, &fusionModelFallbackError{err: &adapter.AdapterError{Status: 502, Message: "trustedrouter/synth model exceeded unproductive thinking budget", Context: routeType}}
 	}
-	if gone := refundIfGone(ctx, trGateway, authz, requestLogID, requestStarted, req.Metadata); gone != nil {
+	if gone := refundIfGone(ctx, trGateway, authz, requestStarted, req.Metadata); gone != nil {
 		return fusionCallResult{}, gone
 	}
 	providerErr := err
@@ -2321,7 +2321,7 @@ func runAuthorizedFusionCallAttempt(
 	}
 	if providerErr == nil && validateBeforeSettle != nil {
 		err := validateBeforeSettle(result)
-		if gone := refundIfGone(ctx, trGateway, authz, requestLogID, requestStarted, req.Metadata); gone != nil {
+		if gone := refundIfGone(ctx, trGateway, authz, requestStarted, req.Metadata); gone != nil {
 			return fusionCallResult{}, gone
 		}
 		if err != nil {

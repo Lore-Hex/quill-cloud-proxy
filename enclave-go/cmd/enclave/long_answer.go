@@ -167,21 +167,14 @@ func answerOver(ctx context.Context) error {
 
 // refundIfGone gives the hold back if nobody waits for the answer any more, and
 // says why. Every request that is not settled yet asks this right before.
-func refundIfGone(ctx context.Context, gateway *trustedrouter.Client, auth *trustedrouter.Authorization, requestLogID string, started time.Time, metadata map[string]any) error {
+func refundIfGone(ctx context.Context, gateway *trustedrouter.Client, auth *trustedrouter.Authorization, started time.Time, metadata map[string]any) error {
 	gone := answerWatchFrom(ctx).err()
 	if gone == nil {
 		return nil
 	}
 	refund, reason := answerGone(gone)
-	refundFailedStream(ctx, gateway, auth, requestLogID, refund.Status, reason, time.Since(started).Seconds(), metadata)
+	refundHold(ctx, gateway, auth, refund.Status, reason, time.Since(started).Seconds(), metadata)
 	return gone
-}
-
-// refundIsRepeated tells whether a refund that fails is sent again. Few answers
-// take ten minutes, so those that fail then do not crowd the queue, and their
-// callers have waited enough for their credit. Batch items are not repeated here.
-func refundIsRepeated(ctx context.Context) bool {
-	return answerWatchFrom(ctx) != nil && !isBatchExecutionContext(ctx) && tookLong(ctx)
 }
 
 // tookLong tells whether the request has run for so long that its client may

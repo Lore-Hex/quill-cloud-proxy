@@ -227,7 +227,7 @@ func maybeServeResponsesWebSearch(
 		return true
 	}
 	if err := preflightResponsesWebSearchPrivacy(ctx, req, trGateway, bearer); err != nil {
-		writeResponsesWebSearchError(conn, err)
+		writeResponsesWebSearchError(conn, err, nil)
 		return true
 	}
 
@@ -901,8 +901,8 @@ func classifiedWebSearchError(err error) error {
 
 // writeResponsesWebSearchFailure renders a failed non-streaming web-search
 // run. A provider circuit refusal keeps the plain chat path's contract (503,
-// Retry-After, x-should-retry); a retry is free only when no model call of
-// this run settled.
+// Retry-After, x-should-retry). A retry is free only when no model call of
+// this run settled; if one did, x-should-retry: false says so.
 func writeResponsesWebSearchFailure(conn io.Writer, outcome responsesWebSearchOutcome, err error) {
 	if circuitErr, ok := providerCircuitOpenFrom(err); ok {
 		refusal := *circuitErr
@@ -910,18 +910,22 @@ func writeResponsesWebSearchFailure(conn io.Writer, outcome responsesWebSearchOu
 		writeProviderCircuitOpen(conn, "web_search", &refusal)
 		return
 	}
-	writeResponsesWebSearchError(conn, err)
+	var headers map[string]string
+	if len(outcome.ModelCalls) > 0 {
+		headers = map[string]string{shouldRetryHeader: "false"}
+	}
+	writeResponsesWebSearchError(conn, err, headers)
 }
 
-func writeResponsesWebSearchError(conn io.Writer, err error) {
-	if gone, _ := answerGone(err); gone != nil {
-		writeUpstreamError(conn, "web_search", err, nil)
+func writeResponsesWebSearchError(conn io.Writer, err error, headers map[string]string) {
+	if gone, code := answerGone(err); gone != nil {
+		writeOpenAIErrorWithHeaders(conn, gone.Status, gone.Message, "server_error", code, "", headers)
 		return
 	}
 	var adapterErr *adapter.AdapterError
 	if errors.As(err, &adapterErr) {
-		writeAdapterOpenAIError(conn, adapterErr)
+		writeAdapterOpenAIErrorWithHeaders(conn, adapterErr, headers)
 		return
 	}
-	writeOpenAIError(conn, statusFromControlPlaneError(err), messageFromControlPlaneError(err, "web search failed"), "server_error", "web_search_failed", "web_search")
+	writeOpenAIErrorWithHeaders(conn, statusFromControlPlaneError(err), messageFromControlPlaneError(err, "web search failed"), "server_error", "web_search_failed", "web_search", headers)
 }

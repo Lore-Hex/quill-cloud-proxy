@@ -1045,13 +1045,17 @@ func publicErrorCode(status int, message string) string {
 }
 
 func writeAdapterOpenAIError(w io.Writer, err *adapter.AdapterError) {
+	writeAdapterOpenAIErrorWithHeaders(w, err, nil)
+}
+
+func writeAdapterOpenAIErrorWithHeaders(w io.Writer, err *adapter.AdapterError, extra map[string]string) {
 	errType := "invalid_request_error"
 	code := "bad_request"
 	if err.Status == 501 {
 		errType = "not_supported_in_alpha"
 		code = "not_supported_in_alpha"
 	}
-	writeOpenAIError(w, err.Status, err.Message, errType, code, err.Context)
+	writeOpenAIErrorWithHeaders(w, err.Status, err.Message, errType, code, err.Context, extra)
 }
 
 func writeOpenAIError(w io.Writer, status int, message, errType, code, param string) {
