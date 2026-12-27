@@ -14,6 +14,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/adapter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/upstreamerror"
@@ -84,7 +85,7 @@ func peanutInput(req *qtypes.OpenAIChatRequest) ([]byte, int, error) {
 		return nil, 0, errPeanutContext
 	}
 	binary.BigEndian.PutUint32(buf, uint32(size))
-	if cap < 1 || cap > 1024 {
+	if cap < 1 || cap > trustedrouter.LocalMaxOutputTokens {
 		return nil, 0, errPeanutInput
 	}
 	binary.BigEndian.PutUint32(buf[4:], uint32(cap))
@@ -110,7 +111,7 @@ func invokePeanut(ctx context.Context, req *qtypes.OpenAIChatRequest, out io.Wri
 	// An early worker belongs to the request, not the later attempt context.
 	stop := context.AfterFunc(ctx, job.cancel)
 	defer stop()
-	usage, reason, err := readPeanut(job.stdout, out, limit)
+	usage, reason, err := readPeanut(job.stdout, out, limit, req.Stream && o.LocalStreamMeter)
 	if err != nil {
 		job.cancel()
 	}
@@ -154,7 +155,7 @@ func (s *peanutScheduler) startCold(ctx context.Context, input []byte) (*peanutP
 // Each piece corresponds to exactly one sampled token. An EOS consumes one
 // token too. Preserve split UTF-8 characters across piece boundaries, and
 // require the terminal marker plus clean process exit before reporting usage.
-func readPeanut(src io.Reader, out io.Writer, limit int) (*openAIStreamUsage, string, error) {
+func readPeanut(src io.Reader, out io.Writer, limit int, metered bool) (*openAIStreamUsage, string, error) {
 	r := bufio.NewReader(src)
 	word := func() (uint32, error) { var n uint32; err := binary.Read(r, binary.BigEndian, &n); return n, err }
 	n, err := word()
@@ -173,11 +174,12 @@ func readPeanut(src io.Reader, out io.Writer, limit int) (*openAIStreamUsage, st
 	var delta bytes.Buffer
 	var last time.Time
 	pieces := 0
+	var deltaTokens int
 	flush := func() error {
 		if delta.Len() == 0 {
 			return nil
 		}
-		if err := writeAnthropicTextDelta(out, delta.String()); err != nil {
+		if err := writeTextDelta(out, delta.String(), deltaTokens); err != nil {
 			return err
 		}
 		visible, pieces, last = true, 0, time.Now()
@@ -224,6 +226,18 @@ func readPeanut(src io.Reader, out io.Writer, limit int) (*openAIStreamUsage, st
 			i += width
 		}
 		if i > 0 {
+			if metered {
+				// Don't charge a later piece in an earlier semantic slice. An
+				// oversized single piece can itself span several slices.
+				if delta.Len()+i > adapter.MaxMeterSliceBytes {
+					if err := flush(); err != nil {
+						return nil, "", err
+					}
+				}
+				// Include all pieces completing a split rune. Only the final
+				// usage includes EOS, which carries no text.
+				deltaTokens = usage.CompletionTokens
+			}
 			delta.Write(pending[:i])
 			pieces++
 			// Always flush first text. Group only subsequent complete UTF-8

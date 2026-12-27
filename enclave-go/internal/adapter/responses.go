@@ -1539,11 +1539,11 @@ func TransformResponsesStreamControlled(
 			}
 			switch getString(delta, "type") {
 			case "text_delta":
-				deltaText := getString(delta, "text")
-				if deltaText == "" {
+				text := textStreamDelta(dataJSON, delta)
+				if text.Text == "" {
 					continue
 				}
-				if err := emitSemantic(StreamDelta{Type: "text_delta", Index: getInt(dataJSON, "index"), Text: deltaText}, func(slice string) error {
+				if err := emitSemantic(text, func(slice string) error {
 					if err := startMessage(); err != nil {
 						return err
 					}

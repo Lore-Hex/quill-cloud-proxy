@@ -820,10 +820,18 @@ type openAIPromptTokenDetails struct {
 }
 
 func writeAnthropicTextDelta(w io.Writer, text string) error {
+	return writeTextDelta(w, text, 0)
+}
+
+func writeTextDelta(w io.Writer, text string, localTokens int) error {
+	delta := map[string]any{"type": "text_delta", "text": text}
+	if localTokens > 0 {
+		delta["local_output_tokens"] = localTokens
+	}
 	payload := map[string]any{
 		"type":  "content_block_delta",
 		"index": 0,
-		"delta": map[string]any{"type": "text_delta", "text": text},
+		"delta": delta,
 	}
 	body, _ := json.Marshal(payload)
 	_, err := fmt.Fprintf(w, "event: content_block_delta\ndata: %s\n\n", body)

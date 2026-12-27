@@ -3,12 +3,13 @@ package trustedrouter
 // These local models are part of the measured gateway. Their namespace is
 // unrelated to Hixtube's remote pilot; only this local operator can serve it.
 const (
-	PeanutModel    = "hixtube/peanut"
-	PeanutNative   = "vertex-0.6-15m-instruct-q4-0"
-	PeanutEndpoint = PeanutModel + "@trustedrouter/prepaid"
-	WalnutModel    = "hixtube/walnut"
-	WalnutNative   = "nkthebass/tinybrainbot-53m-a9m-hybrid-instruct-pure-q4-0"
-	WalnutEndpoint = WalnutModel + "@trustedrouter/prepaid"
+	LocalMaxOutputTokens = 1024
+	PeanutModel          = "hixtube/peanut"
+	PeanutNative         = "vertex-0.6-15m-instruct-q4-0"
+	PeanutEndpoint       = PeanutModel + "@trustedrouter/prepaid"
+	WalnutModel          = "hixtube/walnut"
+	WalnutNative         = "nkthebass/tinybrainbot-53m-a9m-hybrid-instruct-pure-q4-0"
+	WalnutEndpoint       = WalnutModel + "@trustedrouter/prepaid"
 )
 
 func LocalNative(model string) string {
