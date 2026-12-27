@@ -75,7 +75,7 @@ func TestPeanutPublicProviderPin(t *testing.T) {
 func TestPeanutExactAuthorization(t *testing.T) {
 	c := RouteCandidate{Provider: "trustedrouter", Model: PeanutModel, UpstreamModel: PeanutNative, EndpointID: PeanutEndpoint, UsageType: "Credits"}
 	a := Authorization{Provider: c.Provider, Model: c.Model, UpstreamModel: c.UpstreamModel, EndpointID: c.EndpointID, UsageType: c.UsageType, RouteCandidates: []RouteCandidate{c}}
-	if !validPeanutAuthorization(&a) {
+	if !validLocalAuthorization(&a) {
 		t.Fatal("local identity rejected")
 	}
 	for _, change := range []func(*Authorization){
@@ -95,7 +95,7 @@ func TestPeanutExactAuthorization(t *testing.T) {
 			t.Fatal("admitted mutated identity")
 		}
 	}
-	if validPeanutAuthorization(&Authorization{Model: "other", RouteCandidates: []RouteCandidate{c}}) {
+	if validLocalAuthorization(&Authorization{Model: "other", RouteCandidates: []RouteCandidate{c}}) {
 		t.Fatal("admitted implicit Peanut fallback")
 	}
 }
