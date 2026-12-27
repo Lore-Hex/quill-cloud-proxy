@@ -958,7 +958,7 @@ func invokeAnthropicCompatibleStreamingWithClient(
 		return &upstreamHTTPError{status: resp.StatusCode, body: string(errBody), requestID: providerRequestID(resp.Header)}
 	}
 	upstreamerror.Open(out)
-	return RelayAnthropicStream(resp.Body, out)
+	return relayAnthropicStream(resp.Body, out)
 }
 
 func anthropicTemperature(modelID string, temperature *float64) *float64 {

@@ -31,7 +31,7 @@ func TestProviderStreamErrorEvents(t *testing.T) {
 			return translateOpenAIStreamToAnthropicForProvider(r, w, "tencent")
 		}},
 		{"delta", "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n", "data: {\"choices\":[{\"delta\":" + failure + "}]}\n\n", translateOpenAIStreamToAnthropic},
-		{"anthropic", content, "event: error\ndata: " + failure + "\n\n", RelayAnthropicStream},
+		{"anthropic", content, "event: error\ndata: " + failure + "\n\n", relayAnthropicStream},
 		{"responses", "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n", "data: {\"type\":\"response.failed\",\"response\":" + failure + "}\n\n", translateOpenAIResponsesStream},
 	} {
 		for _, partial := range []bool{false, true} {
@@ -132,7 +132,7 @@ func TestUpstreamOpenPrecedesBodyRead(t *testing.T) {
 
 func TestNativeStreamEventSizeBound(t *testing.T) {
 	var out bytes.Buffer
-	err := RelayAnthropicStream(strings.NewReader(strings.Repeat(": comment\n", adapter.MaxSSEBlockBytes/10+1)), &out)
+	err := relayAnthropicStream(strings.NewReader(strings.Repeat(": comment\n", adapter.MaxSSEBlockBytes/10+1)), &out)
 	if err != bufio.ErrTooLong || out.Len() != 0 {
 		t.Fatalf("err=%v bytes=%d", err, out.Len())
 	}

@@ -37,7 +37,7 @@ func framingProviders(t *testing.T) []framingProvider {
 		// runs in a separate goroutine and has its own delivery barrier above.
 		{"chutes", strings.ReplaceAll(strings.TrimSuffix(chutesTestEncryptedStreamWithTerminal(t, base64.StdEncoding.EncodeToString(key.EncapsulationKey().Bytes()), false, openai), "data: [DONE]\n\n"), "\n\n", "\n"), true, func(r io.Reader, w io.Writer) error { return decryptChutesStream(r, w, key) }},
 		{"responses", "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n", false, translateOpenAIResponsesStream},
-		{"anthropic", native, false, RelayAnthropicStream},
+		{"anthropic", native, false, relayAnthropicStream},
 		{"bedrock", native, false, relayBedrockTestEvents},
 	}
 }

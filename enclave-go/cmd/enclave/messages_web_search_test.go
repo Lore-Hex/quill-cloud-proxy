@@ -76,8 +76,8 @@ type claudeSearchLLM struct {
 
 func (s *claudeSearchLLM) InvokeStreaming(_ context.Context, _ *types.OpenAIChatRequest, body *types.AnthropicMessagesRequest, out io.Writer, _ ...llm.InvokeOptions) error {
 	s.body = body
-	err := llm.RelayAnthropicStream(strings.NewReader(s.stream), out)
-	if err == nil && !strings.Contains(s.stream, `"type":"message_stop"`) {
+	_, err := io.WriteString(out, s.stream)
+	if err == nil && !strings.Contains(s.stream, "event: message_stop") {
 		err = io.ErrUnexpectedEOF
 	}
 	return err
@@ -259,17 +259,6 @@ func TestMessagesClaudeSearchIsSettledWhenTheClientHangsUp(t *testing.T) {
 	t.Run("closed", func(t *testing.T) {
 		check(t, claudeSearchExchange(t, search, claudeSearchStream, `"encrypted_content":"abc"`, nil))
 	})
-	for name, spelled := range map[string][]string{
-		"no spaces": {"event: ", "event:", "data: ", "data:"}, "crlf": {"\n", "\r\n"}, "data in two lines": {"data: {", "data: {\ndata: "},
-	} {
-		stream := strings.NewReplacer(spelled...).Replace(claudeSearchStream)
-		t.Run("closed, "+name, func(t *testing.T) {
-			check(t, claudeSearchExchange(t, search, stream, `"encrypted_content":"abc"`, nil))
-		})
-		t.Run("not streamed, "+name, func(t *testing.T) {
-			check(t, claudeSearchExchange(t, strings.Replace(search, "true", "false", 1), stream, "", nil))
-		})
-	}
 	t.Run("one write timed out", func(t *testing.T) {
 		got := claudeSearchExchange(t, search, claudeSearchStream, "", func(conn net.Conn) net.Conn {
 			return &stallingConn{Conn: conn, after: `"encrypted_content":"abc"`}

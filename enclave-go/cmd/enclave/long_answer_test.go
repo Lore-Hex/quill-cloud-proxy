@@ -53,7 +53,7 @@ func (p *slowProvider) InvokeStreaming(ctx context.Context, _ *types.OpenAIChatR
 	}
 	if p.other {
 		upstreamerror.Open(out)
-		p.err = llm.RelayAnthropicStream(&slowBody{ctx: ctx, provider: p}, out)
+		_, p.err = io.Copy(out, &slowBody{ctx: ctx, provider: p})
 		p.ended = time.Since(began)
 		return p.err
 	}
@@ -70,7 +70,7 @@ func (p *slowProvider) InvokeStreaming(ctx context.Context, _ *types.OpenAIChatR
 	}
 	defer response.Body.Close()
 	upstreamerror.Open(out)
-	p.err = llm.RelayAnthropicStream(response.Body, out)
+	_, p.err = io.Copy(out, response.Body)
 	p.ended = time.Since(began)
 	return p.err
 }
@@ -530,7 +530,6 @@ func TestClientThatHangsUpRightAfterAnEvent(t *testing.T) {
 		{"last", "/v1/messages", messages, slowProvider{words: 3}, "message_stop", 2, 4 * time.Minute, "settle"},
 		{"last, no reason to stop", "/v1/messages", messages, slowProvider{words: 3, edits: []string{`"stop_reason":"end_turn"`, `"stop_reason":null`}}, "message_stop", 2, 4 * time.Minute, "settle"},
 		{"last, no space in the event before", "/v1/messages", messages, slowProvider{words: 3, edits: []string{"event: message_delta", "event:message_delta"}}, "message_stop", 2, 4 * time.Minute, "settle"},
-		{"last, no space", "/v1/messages", messages, slowProvider{words: 3, edits: []string{"event: message_", "event:message_"}}, "message_stop", 2, 4 * time.Minute, "settle"},
 		{"last, no frame", "/v1/messages", messages, slowProvider{words: 3, edits: []string{"event: message_start", "event: ping", `"type":"message_start"`, `"type":"ping"`, `"stop_reason":"end_turn"`, `"stop_reason":null`}}, "message_stop", 2, 4 * time.Minute, "settle"},
 		{"function before the bill", "/v1/chat/completions", chat + `,"tools":[{"type":"web_search"},{"type":"function","function":{"name":"get_weather"}}]`, slowProvider{asks: true}, "Oslo", 1, time.Minute, "refund 499 client_closed"},
 		{"function before the bill", "/v1/responses", `"input":"hi","tools":[{"type":"web_search"},{"type":"function","name":"get_weather"}]`, slowProvider{asks: true}, "Oslo", 1, time.Minute, "refund 499 client_closed"},
@@ -683,7 +682,7 @@ func TestClientThatLeavesAfterACallOfItsFunction(t *testing.T) {
 						{5 * time.Second, sseEvents(`{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":9}}`, `{"type":"message_stop"}`)},
 					} {
 						time.Sleep(part.pause)
-						if err := llm.RelayAnthropicStream(strings.NewReader(part.events), out); err != nil {
+						if _, err := io.WriteString(out, part.events); err != nil {
 							return err
 						}
 					}
@@ -698,9 +697,9 @@ func TestClientThatLeavesAfterACallOfItsFunction(t *testing.T) {
 	}
 }
 
-// A Messages stream is billed before its last event, however it ends and however
-// its events are spelled. So its client is always looked for first, and nothing
-// that happens after the last event takes the bill back.
+// A Messages stream is billed before its last event, however it ends. So its
+// client is always looked for first, and nothing that happens after the last event
+// takes the bill back.
 func TestMessagesStreamIsBilledBeforeItsLastEvent(t *testing.T) {
 	t.Setenv("QUILL_USAGE_HEARTBEAT", "off")
 	noReason := []string{`"stop_reason":"end_turn"`, `"stop_reason":null`}
@@ -712,17 +711,10 @@ func TestMessagesStreamIsBilledBeforeItsLastEvent(t *testing.T) {
 		stops  bool // the reply ends with message_stop
 	}{
 		{"usual", nil, false, true},
-		{"no space", []string{"event: message_", "event:message_"}, false, true},
-		{"no space in the last one", []string{"event: message_stop", "event:message_stop"}, false, true},
-		{"no names", []string{"event: message_start\n", "", "event: message_delta\n", "", "event: message_stop\n", ""}, false, true},
-		{"no space after data either", []string{"event: ", "event:", "data: ", "data:"}, false, true},
-		{"crlf", []string{"\n", "\r\n"}, false, true},
-		{"crlf until the last one", []string{stop, strings.Replace(stop, " ", "", 1), "\n", "\r\n"}, false, true},
-		{"cr", []string{"\n", "\r"}, false, true},
-		{"data in two lines", []string{"data: {", "data: {\ndata: "}, false, true},
 		{"no reason to stop", noReason, false, true},
 		{"no last event", []string{stop, ""}, false, true},
 		{"neither", append([]string{stop, ""}, noReason...), false, false},
+		{"an end that the relay does not read", append([]string{stop, ""}, "event: message_delta", "event:message_delta"), false, false},
 		{"neither, and no words", append([]string{stop, ""}, noReason...), true, false},
 	} {
 		if tt.silent {

@@ -6,11 +6,8 @@ checks. A comment is emitted only between complete SSE events. Comments are
 transport liveness, not model tokens, usage, receipt events, or completion.
 Clients must ignore comments and require the route's real terminal framing.
 A Messages stream passes on the provider's own pings instead. It gets one comment,
-right before an answer that took 10 minutes or more is billed.
-
-A provider's native Anthropic events are framed alike before anything reads them,
-whatever line ends and spaces the provider uses and also if it sends no event
-names: each has an `event: ` line and its JSON on one `data: ` line.
+right before an answer that took 10 minutes or more is billed, but none if it may
+use Claude's own web search.
 
 ## How long an answer may take
 
@@ -45,7 +42,8 @@ so stream long answers, or raise the library's timeout.
 A client that is streaming is gone when something can no longer be written to it.
 The first write after it has left still succeeds, so from minute 10 on the gateway
 also looks at the connection right before it bills the answer, and writes one more
-comment. A client that has closed only its sending side counts as gone then, too.
+comment. If it can look, a client that has closed only its sending side counts as
+gone, too. Claude's own web search is the exception (see below).
 
 These keep what the provider's client allows, mostly 10 minutes for each call:
 batch items, embeddings, rerank and other calls that do not write an answer.

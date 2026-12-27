@@ -14,7 +14,7 @@ func TestNativeTerminalDoesNotBlockAtEOF(t *testing.T) {
 	defer pr.Close()
 	done := make(chan error, 1)
 	go func() {
-		err := RelayAnthropicStream(strings.NewReader("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"), pw)
+		err := relayAnthropicStream(strings.NewReader("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"), pw)
 		_ = pw.CloseWithError(err)
 		done <- err
 	}()
@@ -35,7 +35,7 @@ func TestNativeMultilineErrorReachesCollector(t *testing.T) {
 				"event: error\ndata: {\"type\":\"error\",\n: keepalive\ndata: \"error\":{\"type\":\"overloaded_error\",\"message\":\"overloaded\"}}" + end
 			pr, pw := io.Pipe()
 			defer pr.Close()
-			go func() { _ = pw.CloseWithError(RelayAnthropicStream(strings.NewReader(wire), pw)) }()
+			go func() { _ = pw.CloseWithError(relayAnthropicStream(strings.NewReader(wire), pw)) }()
 			result, err := adapter.CollectAnthropicText(pr)
 			if err == nil || upstreamerror.Parse(err).Status != 529 {
 				t.Fatalf("multiline error became success: result=%+v err=%v", result, err)
