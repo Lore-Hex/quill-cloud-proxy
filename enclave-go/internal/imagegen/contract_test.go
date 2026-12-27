@@ -1302,7 +1302,7 @@ func TestBFLJobOutcomes(t *testing.T) {
 					return
 				}
 				var failure *ProviderError
-				if !errors.As(err, &failure) || failure.StatusCode != tc.status || failure.Reason != tc.reason {
+				if !errors.As(err, &failure) || failure.StatusCode != tc.status || failure.Reason != tc.reason || strings.Contains(err.Error(), "private") {
 					t.Fatalf("%#v", err)
 				}
 			})
