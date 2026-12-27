@@ -49,20 +49,22 @@ func (a *Authorization) StartPeanutPayment() func() *Authorization {
 	return func() *Authorization { <-d.done; return d.paid }
 }
 
+type peanutGrant struct {
+	Digest    string `json:"request_sha256"`
+	Nonce     string `json:"invocation_nonce"`
+	Region    string `json:"region"`
+	Workspace string `json:"workspace_id"`
+	Key       string `json:"api_key_hash"`
+	Model     string `json:"model"`
+	Provider  string `json:"provider"`
+	Endpoint  string `json:"endpoint_id"`
+	Native    string `json:"upstream_model"`
+	Usage     string `json:"usage_type"`
+	Estimate  int64  `json:"estimate_micro"`
+}
+
 func (c *Client) bindPeanutDelivery(o *opening, raw json.RawMessage, body map[string]any, signed []byte, nonce string, authority int) (*Authorization, error) {
-	var grant struct {
-		Digest    string `json:"request_sha256"`
-		Nonce     string `json:"invocation_nonce"`
-		Region    string `json:"region"`
-		Workspace string `json:"workspace_id"`
-		Key       string `json:"api_key_hash"`
-		Model     string `json:"model"`
-		Provider  string `json:"provider"`
-		Endpoint  string `json:"endpoint_id"`
-		Native    string `json:"upstream_model"`
-		Usage     string `json:"usage_type"`
-		Estimate  int64  `json:"estimate_micro"`
-	}
+	var grant peanutGrant
 	h := sha256.Sum256(signed)
 	if json.Unmarshal(raw, &grant) != nil || o == nil || o.offer.SelectedEndpointID != PeanutEndpoint ||
 		authority < 0 || len(nonce) != 32 || grant.Digest != hex.EncodeToString(h[:]) || grant.Nonce != nonce ||
@@ -71,6 +73,10 @@ func (c *Client) bindPeanutDelivery(o *opening, raw json.RawMessage, body map[st
 		grant.Estimate <= 0 || grant.Estimate > 32 || time.Since(o.start) > 5*time.Second {
 		return nil, errOpening
 	}
+	return c.peanutPayment(o, grant, body, nonce, authority)
+}
+
+func (c *Client) peanutPayment(o *opening, grant peanutGrant, body map[string]any, nonce string, authority int) (*Authorization, error) {
 	// Freeze the ordinary payment request before returning control to the
 	// handler. Do not retain the user's bearer or any mutable request state.
 	delete(body, "peanut_delivery_v1")

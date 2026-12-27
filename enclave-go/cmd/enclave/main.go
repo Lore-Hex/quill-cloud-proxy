@@ -777,12 +777,13 @@ func serveOne(
 	attestationCount := 0
 	healthRequestCount := 0
 	requestCount := 0
+	var peanut trustedrouter.PeanutConnection
 	for {
 		if !markConnectionIdle(ctx) {
 			break
 		}
 		armRequestReadDeadline(deadlineConn, requestReader, requestCount, config)
-		if !serveOneRequest(ctx, conn, statsConn, requestReader, deadlineConn, reg, br, deviceBlob, trGateway, byokSecrets, &attestationCount, &healthRequestCount, &requestCount, config) {
+		if !serveOneRequest(peanut.Begin(ctx), conn, statsConn, requestReader, deadlineConn, reg, br, deviceBlob, trGateway, byokSecrets, &attestationCount, &healthRequestCount, &requestCount, config) {
 			break
 		}
 		// Pipelined bytes are legal, but bound the amount carried across a
@@ -2633,6 +2634,7 @@ func serveStreaming(
 	deliveredOutput := false
 	settlementContext := ctx
 	chargeAuth := authorization
+	var paidPeanut *trustedrouter.SettleResult
 	settleStream := func(settleCtx context.Context, result adapter.StreamResult) (*trustedrouter.SettleResult, trustedrouter.Usage, error) {
 		usageAvailableAt := time.Now()
 		inputTokens, outputTokens, usageEstimated := tokensForSettlement(
@@ -2679,6 +2681,9 @@ func serveStreaming(
 				requestLogID: requestLogID, clientContext: trustedrouter.ClientContextFromContext(ctx),
 			})
 			return nil, usage, settleErr
+		}
+		if joinPayment != nil && chargeAuth != nil {
+			paidPeanut = settlement
 		}
 		return settlement, usage, nil
 	}
@@ -2970,12 +2975,12 @@ func serveStreaming(
 		}
 		return
 	}
-	if stageDController != nil || settledBeforeTerminal {
-		_ = chunkW.Complete()
-		return
+	if stageDController == nil && !settledBeforeTerminal {
+		_, _, _ = settleStream(ctx, result)
 	}
-	_, _, _ = settleStream(ctx, result)
-	_ = chunkW.Complete()
+	if err := chunkW.Complete(); err == nil && paidPeanut != nil {
+		trGateway.ConfirmPeanutRepeat(ctx, chargeAuth, paidPeanut)
+	}
 }
 
 func serveMessages(

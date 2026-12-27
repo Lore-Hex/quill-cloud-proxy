@@ -123,6 +123,31 @@ After a successful prompt handoff, give the active worker 35 ms of exclusive
 use of the Peanut core before starting one fresh process to load public
 weights. If the job finishes sooner, refill on reap without waiting for
 the timer. Do not offer the replacement until the old process is reaped.
+
+### Single-use authorization on a warm connection
+
+Deploy the control plane first. Only an eligible new typed payment opening
+can delegate delivery with `repeat_window_ms=1000`. A gateway without this
+extension ignores it; a missing grant always takes the online path. After
+successful completion and positive final settlement, the enclave signs a
+single local permission using the attested boot key. No bearer, text, hold
+or reusable credit is cached. The next HTTP request on that connection
+consumes the slot even on a miss. The same lookup hash, routing parameters,
+privacy floor and token estimate are required. New nonces, idempotency keys,
+signed payment requests, usage and settlement are still mandatory.
+
+The one second runs from the previous request's start, not the end of
+settlement. A concurrent revocation or policy change can race at most one
+pre-approved follow-up per such connection during that second. The payment
+path checks the current policy and cannot renew on refusal. Disable issuance
+by rolling back the control-plane change; outstanding permissions expire
+locally without contacting the issuer.
+
+Check one cold request separately from sequential, same-socket warm calls.
+Measure first non-whitespace content, not response headers, and verify each
+terminal receipt, charge and no-fallback identity. A local hit removes the
+blocking authorize call, not the signed payment call. A failed payment or
+unknown settlement must not prime the next call.
 Measure processing start from receipt of the complete request to entry
 into the first model decode. This excludes connection setup and is not
 time to the first generated token or to visible text.
