@@ -112,7 +112,7 @@ func serveSpeech(ctx context.Context, conn io.Writer, raw []byte, gateway *trust
 				status = upstream.Status
 			}
 		}
-		refund(status, "speech_provider_error")
+		refund(status, speechFailureReason(err))
 		writeProviderError(conn, status, "speech generation failed")
 		return
 	}
@@ -141,5 +141,21 @@ func serveSpeech(ctx context.Context, conn io.Writer, raw []byte, gateway *trust
 	_, err = fmt.Fprintf(conn, "HTTP/1.1 200 OK\r\nContent-Type: %s\r\nContent-Length: %d\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Generation-Id: %s\r\nX-Request-Id: %s\r\nX-Usage-Input-Characters: %d\r\n%sX-Usage-Cost: %v\r\nConnection: %s\r\n\r\n", result.ContentType, len(result.Audio), settled.GenerationID, requestLogID, meta.SpeechInputCharacters, byteHeader, settled.Cost, responseConnection(conn))
 	if err == nil {
 		_, _ = conn.Write(result.Audio)
+	}
+}
+
+// speechFailureReason says in a fixed code why a generation failed. Nothing
+// this process logs leaves the enclave, so the refund's reason is the only
+// place an operator can tell a refused request from audio we could not accept.
+func speechFailureReason(err error) string {
+	var upstream *speech.ProviderError
+	var response *speech.ResponseError
+	switch {
+	case errors.As(err, &upstream):
+		return fmt.Sprintf("speech_provider_http_%d", upstream.Status)
+	case errors.As(err, &response):
+		return "speech_provider_invalid_response"
+	default:
+		return "speech_provider_error"
 	}
 }

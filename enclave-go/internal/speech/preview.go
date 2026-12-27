@@ -1,7 +1,6 @@
 package speech
 
 import (
-	"bytes"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
@@ -9,26 +8,63 @@ import (
 	"mime"
 )
 
-// Fish's streaming writer starts both size fields at placeholders. Only
-// rewrite that exact pair, on a fully buffered 44.1 kHz mono PCM response.
-func finishFishWAV(b []byte) bool {
-	n := len(b)
-	if n <= 44 || n > MaxAudioBytes {
-		return false
-	}
-	length := uint32(n)
-	if n%2 != 0 || string(b[:4]) != "RIFF" ||
-		!bytes.Equal(b[8:40], []byte("WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x44\xac\x00\x00\x88\x58\x01\x00\x02\x00\x10\x00data")) {
-		return false
+const wavHeaderBytes = 44
+
+// finishFishWAV returns Fish's audio as a plain 44.1 kHz mono 16-bit PCM WAV
+// with true sizes. Fish writes the header before it knows the length, so its
+// size fields hold placeholders, and which ones is up to its audio library. The
+// response is fully buffered here: a cut-off download failed before this. So
+// only the format is checked, and the sizes are computed from what arrived.
+func finishFishWAV(b []byte) ([]byte, bool) {
+	if len(b) > MaxAudioBytes || len(b) < 12 || string(b[:4]) != "RIFF" || string(b[8:12]) != "WAVE" {
+		return nil, false
 	}
 	le := binary.LittleEndian
-	size, data := le.Uint32(b[4:8]), le.Uint32(b[40:44])
-	if size == 0xffffff24 && data == 0xffffff00 {
-		le.PutUint32(b[4:8], length-8)
-		le.PutUint32(b[40:44], length-44)
-		return true
+	formatOK := false
+	for rest := b[12:]; len(rest) >= 8; {
+		id, size := string(rest[:4]), uint64(le.Uint32(rest[4:8]))
+		rest = rest[8:]
+		if id == "data" {
+			// A size of nothing, or of more than arrived, is a placeholder.
+			if size > 0 && size < uint64(len(rest)) {
+				rest = rest[:size]
+			}
+			if !formatOK || len(rest) == 0 || len(rest)%2 != 0 {
+				return nil, false
+			}
+			return pcmWAV(rest), true
+		}
+		if size += size % 2; size > uint64(len(rest)) {
+			return nil, false
+		}
+		if id == "fmt " {
+			formatOK = size >= 16 && (le.Uint16(rest) == 1 || extensiblePCM(rest[:size])) &&
+				le.Uint16(rest[2:]) == 1 && le.Uint32(rest[4:]) == 44100 && le.Uint16(rest[14:]) == 16
+			if !formatOK {
+				return nil, false
+			}
+		}
+		rest = rest[size:]
 	}
-	return size == length-8 && data == length-44
+	return nil, false
+}
+
+// extensiblePCM reports a WAVE_FORMAT_EXTENSIBLE chunk whose real format,
+// the start of its sub-format id, is PCM.
+func extensiblePCM(format []byte) bool {
+	le := binary.LittleEndian
+	return len(format) >= 40 && le.Uint16(format) == 0xfffe && le.Uint16(format[24:]) == 1
+}
+
+// pcmWAV puts a 44.1 kHz mono 16-bit header in front of the samples.
+func pcmWAV(samples []byte) []byte {
+	le := binary.LittleEndian
+	out := make([]byte, 0, wavHeaderBytes+len(samples))
+	out = append(out, "RIFF"...)
+	out = le.AppendUint32(out, uint32(wavHeaderBytes-8+len(samples)))
+	out = append(out, "WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x44\xac\x00\x00\x88\x58\x01\x00\x02\x00\x10\x00data"...)
+	out = le.AppendUint32(out, uint32(len(samples)))
+	return append(out, samples...)
 }
 
 // generateContent reports modality breakdowns rather than Interactions steps.

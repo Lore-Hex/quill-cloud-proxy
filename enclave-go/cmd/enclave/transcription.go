@@ -123,12 +123,15 @@ func serveTranscription(ctx context.Context, conn io.Writer, raw []byte, gateway
 		return
 	}
 	if err != nil {
-		status := 502
+		status, reason := 502, "transcription_provider_error"
 		var upstream *transcription.ProviderError
-		if errors.As(err, &upstream) && upstream.Status == 429 {
-			status = 429
+		if errors.As(err, &upstream) {
+			reason = fmt.Sprintf("transcription_provider_http_%d", upstream.Status)
+			if upstream.Status == 429 {
+				status = 429
+			}
 		}
-		refund(status, "transcription_provider_error")
+		refund(status, reason)
 		writeProviderError(conn, status, "transcription failed")
 		return
 	}

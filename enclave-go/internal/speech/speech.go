@@ -161,6 +161,13 @@ type ProviderError struct{ Status int }
 
 func (e *ProviderError) Error() string { return "speech provider failed" }
 
+// ResponseError is an answer the provider called a success but whose audio or
+// usage failed our checks. Err says which check, never any of the content.
+type ResponseError struct{ Err error }
+
+func (e *ResponseError) Error() string { return e.Err.Error() }
+func (e *ResponseError) Unwrap() error { return e.Err }
+
 type Client struct {
 	http              *http.Client
 	keys              map[string]string
@@ -311,8 +318,17 @@ func (c *Client) Generate(ctx context.Context, req *Request) (*Result, error) {
 	if resp.StatusCode != http.StatusOK {
 		return nil, &ProviderError{Status: resp.StatusCode}
 	}
-	// Mistral wraps audio in base64 JSON; xAI returns binary. Buffer before
-	// charging so truncated/error payloads cannot become successful generations.
+	result, err := readAudio(resp, req, spec, legacy)
+	if err != nil {
+		return nil, &ResponseError{Err: err}
+	}
+	return result, nil
+}
+
+// readAudio checks a successful answer and takes the audio out of it. Mistral
+// wraps audio in base64 JSON; xAI returns binary. It is buffered before
+// charging so truncated/error payloads cannot become successful generations.
+func readAudio(resp *http.Response, req *Request, spec Spec, legacy bool) (*Result, error) {
 	limit := int64(MaxAudioBytes)
 	if spec.Provider == "mistral" || spec.Provider == "deepinfra" || spec.TokenBilled() {
 		limit = MaxAudioBytes*4/3 + 65536
@@ -335,10 +351,14 @@ func (c *Client) Generate(ctx context.Context, req *Request) (*Result, error) {
 		return decodeGeminiAudio(data, spec, req.Format)
 	}
 	if spec.Provider == "fish-audio" {
-		if mediaType != "audio/wav" || !finishFishWAV(data) {
+		if mediaType != "audio/wav" && mediaType != "audio/x-wav" && mediaType != "audio/wave" {
+			return nil, errors.New("invalid Fish content type")
+		}
+		audio, ok := finishFishWAV(data)
+		if !ok {
 			return nil, errors.New("invalid Fish WAV")
 		}
-		return &Result{Audio: data, ContentType: "audio/wav"}, nil
+		return &Result{Audio: audio, ContentType: "audio/wav"}, nil
 	}
 	if spec.Provider == "deepinfra" {
 		var envelope struct {
