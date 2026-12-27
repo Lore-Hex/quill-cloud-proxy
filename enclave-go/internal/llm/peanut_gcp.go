@@ -44,6 +44,12 @@ func ConfigurePeanut() {
 		runtime.GOMAXPROCS(2)
 		preloadPeanut()
 		peanutEnabled = true
+		for _, file := range []string{"/walnut", "/walnut.gguf"} {
+			if st, err := os.Stat(file); err != nil || !st.Mode().IsRegular() {
+				return
+			}
+		}
+		walnutEnabled = true
 		return
 	}
 	if mask != all || unix.SchedSetaffinity(0, &serving) != nil {
