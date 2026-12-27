@@ -130,9 +130,7 @@ func invokePeanut(ctx context.Context, req *qtypes.OpenAIChatRequest, out io.Wri
 	if err := writeAnthropicStop(out, reason, usage, nil, nil, nil); err != nil {
 		return err
 	}
-	if cpu == &peanutCPU {
-		peanutCPU.remember(ctx)
-	}
+	cpu.remember(ctx)
 	return nil
 }
 

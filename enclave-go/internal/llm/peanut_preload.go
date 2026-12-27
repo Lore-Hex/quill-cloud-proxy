@@ -18,8 +18,13 @@ type unusedPeanut struct {
 	out io.ReadCloser
 }
 
-func newUnusedPeanut() *unusedPeanut {
-	cmd := exec.Command("/peanut")
+func newUnusedPeanut(walnut bool) *unusedPeanut {
+	var cmd *exec.Cmd
+	if walnut {
+		cmd = exec.Command("/peanut", "walnut")
+	} else {
+		cmd = exec.Command("/peanut")
+	}
 	cmd.Env = []string{}
 	return launchPeanut(cmd)
 }
@@ -42,18 +47,15 @@ func launchPeanut(cmd *exec.Cmd) *unusedPeanut {
 	return &unusedPeanut{cmd, in, out}
 }
 
-func preloadPeanut() {
-	peanutCPU.preload(newUnusedPeanut)
-}
-
 func (s *peanutScheduler) preload(spawn func() *unusedPeanut) {
+	cold := s.start
 	idle := spawn()
 	s.idle = func() bool { return idle != nil }
 	s.start = func(parent context.Context, input []byte) (*peanutProcess, error) {
 		child := idle
 		idle = nil
 		if child == nil {
-			return startPeanut(parent, input)
+			return cold(parent, input)
 		}
 		ctx, cancel := context.WithTimeout(parent, 15*time.Second)
 		stop := context.AfterFunc(ctx, func() { _ = child.cmd.Process.Kill() })
