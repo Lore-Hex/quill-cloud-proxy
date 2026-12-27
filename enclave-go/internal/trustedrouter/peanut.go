@@ -1,35 +1,55 @@
 package trustedrouter
 
-// Peanut is part of the measured gateway. The public model namespace is
+// These local models are part of the measured gateway. Their namespace is
 // unrelated to Hixtube's remote pilot; only this local operator can serve it.
 const (
 	PeanutModel    = "hixtube/peanut"
 	PeanutNative   = "vertex-0.6-15m-instruct-q4-0"
 	PeanutEndpoint = PeanutModel + "@trustedrouter/prepaid"
+	WalnutModel    = "hixtube/walnut"
+	WalnutNative   = "nkthebass/tinybrainbot-53m-a9m-hybrid-instruct-pure-q4-0"
+	WalnutEndpoint = WalnutModel + "@trustedrouter/prepaid"
 )
 
-func PeanutIdentity(provider, model, native, endpoint, usage string) bool {
-	return provider == "trustedrouter" && model == PeanutModel && native == PeanutNative &&
-		endpoint == PeanutEndpoint && usage == "Credits"
+func LocalEndpoint(model string) string {
+	switch model {
+	case PeanutModel:
+		return PeanutEndpoint
+	case WalnutModel:
+		return WalnutEndpoint
+	}
+	return ""
 }
 
-func validPeanutAuthorization(a *Authorization) bool {
+// Any local identity field forces the guarded path, including mixed tuples.
+func LocalRoute(model, native, endpoint string) bool {
+	return LocalEndpoint(model) != "" || native == PeanutNative || native == WalnutNative ||
+		endpoint == PeanutEndpoint || endpoint == WalnutEndpoint
+}
+
+func LocalIdentity(provider, model, native, endpoint, usage string) bool {
+	return provider == "trustedrouter" && usage == "Credits" && endpoint == LocalEndpoint(model) &&
+		((model == PeanutModel && native == PeanutNative) || (model == WalnutModel && native == WalnutNative))
+}
+
+func validLocalAuthorization(a *Authorization) bool {
 	if a == nil {
 		return true
 	}
-	local := a.Model == PeanutModel || a.UpstreamModel == PeanutNative || a.EndpointID == PeanutEndpoint || a.RequestedModel == PeanutModel
-	if local && (!PeanutIdentity(a.Provider, a.Model, a.UpstreamModel, a.EndpointID, a.UsageType) ||
+	local := LocalRoute(a.Model, a.UpstreamModel, a.EndpointID) || LocalEndpoint(a.RequestedModel) != ""
+	if local && (!LocalIdentity(a.Provider, a.Model, a.UpstreamModel, a.EndpointID, a.UsageType) ||
+		(a.RequestedModel != "" && a.RequestedModel != a.Model) ||
 		a.BYOKProvider != "" || a.BYOKSecretRef != "" || a.BYOKEncryptedSecret != nil || a.BYOKCacheKey != "" ||
 		len(a.RouteCandidates) > 1 || len(a.BroadcastDestinations) != 0) {
 		return false
 	}
 	for _, c := range a.RouteCandidates {
 		if local {
-			if !PeanutIdentity(c.Provider, c.Model, c.UpstreamModel, c.EndpointID, c.UsageType) ||
+			if c.Model != a.Model || !LocalIdentity(c.Provider, c.Model, c.UpstreamModel, c.EndpointID, c.UsageType) ||
 				c.BYOKProvider != "" || c.BYOKSecretRef != "" || c.BYOKEncryptedSecret != nil || c.BYOKCacheKey != "" {
 				return false
 			}
-		} else if c.Model == PeanutModel || c.UpstreamModel == PeanutNative || c.EndpointID == PeanutEndpoint {
+		} else if LocalRoute(c.Model, c.UpstreamModel, c.EndpointID) {
 			return false
 		}
 	}

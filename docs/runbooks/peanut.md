@@ -1,12 +1,30 @@
-# Peanut: first-party GCP smoke model
+# Peanut and Walnut: first-party GCP smoke models
 
-Only `hixtube/peanut@trustedrouter/prepaid` (native
-`vertex-0.6-15m-instruct-q4-0`) runs in the gateway. This is not the remote
-Hixtube pilot, a new external provider or a Google Vertex API. The checkpoint
-is VertexResearch 15M Instruct, not a reliable factual or instruction model.
-The [weights notice](../../enclave-go/peanut/NOTICE.vertex) records immutable
-source and derivative hashes. Both the static CPU runner and its weights must
-be part of the signed, independently rebuilt GCP image. No runtime download.
+These are local Credits routes, not the remote Hixtube pilot. Neither is a
+reliable factual or instruction model. Pin the static CPU worker and both
+weights in the signed, independently rebuilt GCP image. No runtime download.
+
+| Exact endpoint | Native ID | Weights |
+| --- | --- | --- |
+| `hixtube/peanut@trustedrouter/prepaid` | `vertex-0.6-15m-instruct-q4-0` | [VertexResearch](../../enclave-go/peanut/NOTICE.vertex) |
+| `hixtube/walnut@trustedrouter/prepaid` | `nkthebass/tinybrainbot-53m-a9m-hybrid-instruct-pure-q4-0` | [TinyBrainBot](../../enclave-go/peanut/NOTICE.walnut) |
+
+## Walnut scope, 2026-12-27
+
+The GCP operator and physical boundary below are unchanged. Walnut uses the
+same single-use worker, UID, CPU pair, pipes and one shared admission slot.
+Only a matching managed authorization may select the fixed `walnut` argument.
+It never takes a preloaded Peanut worker, speculative output, or a combined
+Peanut opening. Text ChatML only, thinking off, no tools, no remote model
+or fallback. Reject a mixed model/native/endpoint tuple. The 2,048-token
+context includes output (maximum 1,024). The default Q4_0 conversion is
+not equivalent to the reviewed `--pure Q4_0` weights.
+
+Before listing Walnut, verify both identities with the isolated test below,
+then verify the finalized image in all four GCP regions. After the catalog
+deploy, use JSON and SSE with the public Hixtube pin for each exact ID. Check
+Trusted, Credits, terminal usage, settlement and no fallback. Hold or withdraw
+Walnut alone if its eligibility or serving proof fails.
 
 ## Route-specific operator review, 2026-12-22
 
@@ -32,7 +50,7 @@ be part of the signed, independently rebuilt GCP image. No runtime download.
   storage. It uses pipes and exits after each generation. Prompt and output
   content are not settlement data. Normal usage metadata remains. Forbid
   BYOK, alternate origins, fallback lists, broadcast and Pool grants.
-- Assessment applies only to this identity on the verified image. It is not
+- Assessment applies only to the reviewed identities on the verified image. It is not
   approval of Hixtube or all TrustedRouter aliases. Require new review for a
   different model, operator, cloud, retention path or execution boundary.
 

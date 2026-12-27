@@ -1,9 +1,21 @@
 #include "utf8.h"
+#include "walnut.h"
 #include <cassert>
 #include <initializer_list>
 #include <cstring>
 
 int main() {
+    for (const char *marker : {"<|", "<think>", "</think>", "<tool_call>",
+                               "</tool_call>", "<tool_response>", "</tool_response>"}) {
+        for (size_t split = 0; split < strlen(marker); ++split) {
+            WalnutText text;
+            text.commit("ordinary visible answer", 23);
+            assert(text.allows(marker, split));
+            text.commit(marker, split);
+            assert(!text.allows(marker + split, strlen(marker) - split));
+            assert(text.allows("ok", 2));
+        }
+    }
     for (const auto *p : {"\x80", "\xc0\x81", "\xc1\xaf", "\xc2\x20",
                          "\xe0\x9f\xbf", "\xed\xa0\x80", "\xf0\x8f\xbf\xbf",
                          "\xf4\x90\x80\x80", "\xf5\x80\x80\x80", "\xff"}) {
