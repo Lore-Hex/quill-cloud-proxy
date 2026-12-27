@@ -92,16 +92,10 @@ func peanutInput(req *qtypes.OpenAIChatRequest) ([]byte, int, error) {
 }
 
 func invokePeanut(ctx context.Context, req *qtypes.OpenAIChatRequest, out io.Writer, o InvokeOptions) error {
-	if !peanutEnabled || req == nil || req.Model != o.Model || len(req.Models) != 0 ||
+	cpu := localCPU(o.Model)
+	if cpu == nil || req == nil || req.Model != o.Model || len(req.Models) != 0 ||
 		!trustedrouter.LocalIdentity(o.Provider, o.Model, o.UpstreamModel, o.EndpointID, o.UsageType) || o.ProviderAPIKey != "" {
 		return errPeanut
-	}
-	cpu := &peanutCPU
-	if req.Model == trustedrouter.WalnutModel {
-		if !walnutEnabled {
-			return errPeanut
-		}
-		cpu = &walnutCPU
 	}
 	input, limit, err := peanutInput(req)
 	if err != nil {
@@ -134,23 +128,20 @@ func invokePeanut(ctx context.Context, req *qtypes.OpenAIChatRequest, out io.Wri
 	return nil
 }
 
-func startPeanut(ctx context.Context, input []byte) (*peanutProcess, error) {
-	return startLocal(ctx, input, false)
-}
-
-func startWalnut(ctx context.Context, input []byte) (*peanutProcess, error) {
-	return startLocal(ctx, input, true)
-}
-
-func startLocal(ctx context.Context, input []byte, walnut bool) (*peanutProcess, error) {
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+func (s *peanutScheduler) command(ctx context.Context) *exec.Cmd {
 	var cmd *exec.Cmd
-	if walnut {
+	if s.walnut {
 		cmd = exec.CommandContext(ctx, "/peanut", "walnut")
 	} else {
 		cmd = exec.CommandContext(ctx, "/peanut")
 	}
 	cmd.Env = []string{}
+	return cmd
+}
+
+func (s *peanutScheduler) startCold(ctx context.Context, input []byte) (*peanutProcess, error) {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	cmd := s.command(ctx)
 	cmd.Stdin = bytes.NewReader(input)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil || cmd.Start() != nil {
