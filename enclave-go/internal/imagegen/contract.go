@@ -377,6 +377,8 @@ var modelSpecs = func() map[string]ModelSpec {
 		fixedSquareSpec("qwen/qwen-image-3", "alibaba", "qwen-image-3.0", "png", map[string]int{"1k": 24_754}),
 		fixedSquareSpec("tencent/hy-image-v3.5-preview", "tencent", "hy-image-v3.5-preview", "png", map[string]int{"1k": 24_000}),
 		fixedSquareSpec("tencent/hy-image-v3.5", "tencent", "hy-image-v3.5", "png", map[string]int{"1k": 24_000}),
+		fixedSquareSpec("tencent/seedream-image-v5.0-flash", "tencent", "seedream-image-v5.0-flash", "png", map[string]int{"1k": 18_000}),
+		fixedSquareSpec("tencent/seedream-image-v5.5", "tencent", "seedream-image-v5.5", "png", map[string]int{"1k": 20_000}),
 		fixedSquareSpec("qwen/qwen-image-3-pro", "alibaba", "qwen-image-3.0-pro", "png", map[string]int{"1k": 34_380}),
 		fixedSquareSpec("qwen/qwen-image-2.1-pro", "alibaba", "qwen-image-2.1-pro", "png", map[string]int{"1k": 35_333}),
 		fixedSquareSpec("qwen/qwen-image-2.1-turbo", "alibaba", "qwen-image-2.1-turbo", "png", map[string]int{"1k": 14_133}),
@@ -443,6 +445,11 @@ func Parse(raw []byte) (*ResolvedRequest, error) {
 	}
 	if len(req.Prompt) > MaxPromptBytes {
 		return nil, &RequestError{Message: "prompt is too long", Param: "prompt"}
+	}
+	if _, ok := tencentSeedream[spec.UpstreamID]; spec.Provider == "tencent" && ok {
+		if err := validateSeedreamPrompt(req.Prompt); err != nil {
+			return nil, err
+		}
 	}
 	if spec.Provider == "atlas-cloud" {
 		if err := validateAtlasPrompt(req.Prompt); err != nil {
