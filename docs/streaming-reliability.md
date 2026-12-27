@@ -5,6 +5,12 @@ Chat Completions and Responses streams send `: keepalive` SSE comments every
 checks. A comment is emitted only between complete SSE events. Comments are
 transport liveness, not model tokens, usage, receipt events, or completion.
 Clients must ignore comments and require the route's real terminal framing.
+A Messages stream passes on the provider's own pings instead. It gets one comment,
+right before an answer that took 10 minutes or more is billed.
+
+A provider's native Anthropic events are framed alike before anything reads them,
+whatever line ends and spaces the provider uses and also if it sends no event
+names: each has an `event: ` line and its JSON on one `data: ` line.
 
 ## How long an answer may take
 
@@ -20,8 +26,9 @@ status.
 A refund that does not get through waits in the retry queue, as far as that has
 room, in these cases: the request has run for 10 minutes or more, its client has
 left, or it is a stream of one model call that failed on its way. Other refunds
-are sent once, also those of a web search that fails within 10 minutes, streamed
-or not. Without a refund the hold ends by itself.
+are sent once. That includes a web search that fails within 10 minutes, streamed
+or not, and at any time a new hold that the gateway cannot use and gives back at
+once. Without a refund the hold ends by itself.
 
 A client that is not streaming gets that time only while it is connected. From
 minute 10 on, the gateway looks at the connection four times a second and once
@@ -37,8 +44,8 @@ so stream long answers, or raise the library's timeout.
 
 A client that is streaming is gone when something can no longer be written to it.
 The first write after it has left still succeeds, so from minute 10 on the gateway
-also looks at the connection right before it bills the answer. A client that has
-closed only its sending side counts as gone then, too.
+also looks at the connection right before it bills the answer, and writes one more
+comment. A client that has closed only its sending side counts as gone then, too.
 
 These keep what the provider's client allows, mostly 10 minutes for each call:
 batch items, embeddings, rerank and other calls that do not write an answer.

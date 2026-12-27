@@ -3280,8 +3280,15 @@ func serveMessages(
 	if trEnabled {
 		beforeTerminal = func(terminal adapter.StreamTerminal) error {
 			// Claude's own web search is charged even if the client has left.
-			if gone := answerWatchFrom(ctx).err(); gone != nil && req.AdditionalCostReservationMicrodollars == 0 {
-				return gone
+			if req.AdditionalCostReservationMicrodollars == 0 {
+				if gone := answerWatchFrom(ctx).err(); gone != nil {
+					return gone
+				}
+				if tookLong(ctx) {
+					if err := statsW.ping(); err != nil {
+						return err
+					}
+				}
 			}
 			annotateTerminalCache(terminal, authorization, cacheRequestFor(ctx, anthropicReq), "messages")
 			settledBeforeTerminal = true

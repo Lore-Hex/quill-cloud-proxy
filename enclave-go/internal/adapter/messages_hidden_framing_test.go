@@ -170,7 +170,7 @@ func TestRelayAnthropicStreamHiddenLineEndings(t *testing.T) {
 		if len(terminals) != 1 || len(publicTerminals) != 1 {
 			t.Fatalf("%s: hook ran %d times hidden, %d public, want once", name, len(terminals), len(publicTerminals))
 		}
-		if terminals[0].UsageFields["output_tokens"] != nil && !strings.Contains(hooked, `"cost":0.5`) {
+		if strings.Contains(publicHooked, `"cost":0.5`) && !strings.Contains(hooked, `"cost":0.5`) {
 			t.Fatalf("%s: hidden stream lost the hook's usage annotation:\n%s", name, hooked)
 		}
 		assertSameSettlementOrNone(t, hiddenResult, publicResult)

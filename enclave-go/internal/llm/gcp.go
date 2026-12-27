@@ -247,7 +247,7 @@ func (c *gcpClient) InvokeStreaming(
 	// The response is already Anthropic-native SSE bytes. Just pump them
 	// through to the adapter — no re-emission needed.
 	upstreamerror.Open(out)
-	return relayAnthropicStream(resp.Body, out)
+	return RelayAnthropicStream(resp.Body, out)
 }
 
 // newVertex constructs the Vertex-direct client. Used as THE Client in

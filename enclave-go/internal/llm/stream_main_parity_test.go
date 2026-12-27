@@ -83,7 +83,7 @@ func TestMainParityNativeLargeDelta(t *testing.T) {
 	text := strings.Repeat("x", 1100000)
 	wire := "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"" + text + "\"}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
 	var out bytes.Buffer
-	if err := relayAnthropicStream(strings.NewReader(wire), &out); err != nil {
+	if err := RelayAnthropicStream(strings.NewReader(wire), &out); err != nil {
 		t.Fatal(err)
 	}
 	result, err := adapter.CollectAnthropicText(&out)

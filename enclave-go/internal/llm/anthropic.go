@@ -191,7 +191,7 @@ func (c *anthropicClient) InvokeStreaming(
 	// Response is native Anthropic SSE bytes. Pump them through to the
 	// adapter — no re-emission needed.
 	upstreamerror.Open(out)
-	return relayAnthropicStream(resp.Body, out)
+	return RelayAnthropicStream(resp.Body, out)
 }
 
 func mapModelID(quillModel string) string {

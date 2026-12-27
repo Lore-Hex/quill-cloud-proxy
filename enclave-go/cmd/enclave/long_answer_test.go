@@ -53,7 +53,7 @@ func (p *slowProvider) InvokeStreaming(ctx context.Context, _ *types.OpenAIChatR
 	}
 	if p.other {
 		upstreamerror.Open(out)
-		_, p.err = io.Copy(out, &slowBody{ctx: ctx, provider: p})
+		p.err = llm.RelayAnthropicStream(&slowBody{ctx: ctx, provider: p}, out)
 		p.ended = time.Since(began)
 		return p.err
 	}
@@ -70,7 +70,7 @@ func (p *slowProvider) InvokeStreaming(ctx context.Context, _ *types.OpenAIChatR
 	}
 	defer response.Body.Close()
 	upstreamerror.Open(out)
-	_, p.err = io.Copy(out, response.Body)
+	p.err = llm.RelayAnthropicStream(response.Body, out)
 	p.ended = time.Since(began)
 	return p.err
 }
@@ -631,7 +631,12 @@ func TestClientThatLeavesWhileNothingIsSaid(t *testing.T) {
 	for path, body := range map[string]string{
 		"/v1/chat/completions": `"messages":[{"role":"user","content":"hi"}],"include_reasoning":false,"stream_options":{"include_usage":true}`,
 		"/v1/responses":        `"input":"hi","reasoning":{"exclude":true}`,
+		"/v1/messages":         `"messages":[{"role":"user","content":"hi"}],"max_tokens":64`,
 	} {
+		edits := onlyThinks
+		if path == "/v1/messages" {
+			edits = []string{sseEvents(`{"type":"content_block_stop","index":0}`), "", `"text":"word "`, `"text":""`} // its reasoning is never hidden
+		}
 		for _, tt := range []struct {
 			pause, leaves time.Duration // the last comment is written after eleven minutes
 			billing       string
@@ -642,10 +647,51 @@ func TestClientThatLeavesWhileNothingIsSaid(t *testing.T) {
 		} {
 			t.Run(fmt.Sprint(path, "/", tt.leaves), onTestClock(func(t *testing.T) {
 				gateway, ledger := slowGateway(t)
-				provider := &slowProvider{words: 10, pause: tt.pause, edits: onlyThinks}
+				provider := &slowProvider{words: 10, pause: tt.pause, edits: edits}
 				reply := slowRequest(t, provider, gateway, path, `{"model":"anthropic/claude-haiku-4.5","stream":true,`+body+`}`, tt.leaves)
 				if billing := ledger.told(t); billing != tt.billing || reply.took != 11*tt.pause || strings.Contains(reply.body, "word ") {
 					t.Errorf("billing: %s after %s, want %s: %s", billing, reply.took, tt.billing, end(reply.body))
+				}
+			}))
+		}
+	}
+}
+
+// A call of a function may be complete long before the provider ends its answer,
+// and then nothing is written in between.
+func TestClientThatLeavesAfterACallOfItsFunction(t *testing.T) {
+	t.Setenv("QUILL_USAGE_HEARTBEAT", "off")
+	const tool = `"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}`
+	for path, body := range map[string]string{
+		"/v1/chat/completions": `"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{` + tool + `}}]`,
+		"/v1/responses":        `"input":"hi","tools":[{"type":"function",` + tool + `}]`,
+	} {
+		for leaves, want := range map[time.Duration]string{0: "settle", 11*time.Minute + time.Second: "refund 499 client_write_failed"} {
+			t.Run(fmt.Sprint(path, "/", leaves), onTestClock(func(t *testing.T) {
+				gateway, ledger := slowGateway(t)
+				provider := streamingProviderFunc(func(_ context.Context, out io.Writer, _ llm.InvokeOptions) error {
+					upstreamerror.Open(out)
+					for _, part := range []struct {
+						pause  time.Duration
+						events string
+					}{
+						{0, sseEvents(`{"type":"message_start","message":{"id":"msg_up","type":"message","role":"assistant","content":[],"model":"claude","stop_reason":null,"usage":{"input_tokens":20,"output_tokens":1}}}`)},
+						{11 * time.Minute, sseEvents(
+							`{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"call_weather","name":"get_weather","input":{}}}`,
+							`{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"city\":\"Oslo\"}"}}`,
+							`{"type":"content_block_stop","index":0}`)},
+						{5 * time.Second, sseEvents(`{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":9}}`, `{"type":"message_stop"}`)},
+					} {
+						time.Sleep(part.pause)
+						if err := llm.RelayAnthropicStream(strings.NewReader(part.events), out); err != nil {
+							return err
+						}
+					}
+					return nil
+				})
+				reply := slowRequest(t, provider, gateway, path, `{"model":"anthropic/claude-haiku-4.5","stream":true,`+body+`}`, leaves)
+				if billing := ledger.told(t); billing != want || reply.took != 11*time.Minute+5*time.Second || !strings.Contains(reply.body, "Oslo") {
+					t.Errorf("billing: %s after %s, want %s: %s", billing, reply.took, want, end(reply.body))
 				}
 			}))
 		}
@@ -669,6 +715,11 @@ func TestMessagesStreamIsBilledBeforeItsLastEvent(t *testing.T) {
 		{"no space", []string{"event: message_", "event:message_"}, false, true},
 		{"no space in the last one", []string{"event: message_stop", "event:message_stop"}, false, true},
 		{"no names", []string{"event: message_start\n", "", "event: message_delta\n", "", "event: message_stop\n", ""}, false, true},
+		{"no space after data either", []string{"event: ", "event:", "data: ", "data:"}, false, true},
+		{"crlf", []string{"\n", "\r\n"}, false, true},
+		{"crlf until the last one", []string{stop, strings.Replace(stop, " ", "", 1), "\n", "\r\n"}, false, true},
+		{"cr", []string{"\n", "\r"}, false, true},
+		{"data in two lines", []string{"data: {", "data: {\ndata: "}, false, true},
 		{"no reason to stop", noReason, false, true},
 		{"no last event", []string{stop, ""}, false, true},
 		{"neither", append([]string{stop, ""}, noReason...), false, false},
@@ -685,13 +736,13 @@ func TestMessagesStreamIsBilledBeforeItsLastEvent(t *testing.T) {
 					want = "refund 499 client_closed"
 				}
 				gateway, ledger := slowGateway(t)
-				provider := &slowProvider{words: 19, edits: tt.edits, hangs: tt.stops && !strings.Contains(strings.Join(tt.edits, ""), stop)}
+				provider := &slowProvider{words: 19, edits: tt.edits, hangs: tt.stops && tt.name != "no last event"}
 				reply := slowRequest(t, provider, gateway, "/v1/messages", `{"model":"anthropic/claude-haiku-4.5","stream":true,"max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`, 0)
 				if billing := ledger.told(t); billing != want || reply.took != 20*time.Minute {
 					t.Errorf("billing: %s after %s, want %s", billing, reply.took, want)
 				}
 				if stops := strings.Count(reply.body, `{"type":"message_stop"}`); !leaves && (reply.err != nil || strings.Contains(reply.body, `"type":"error"`) || (stops == 1) != tt.stops ||
-					strings.Contains(reply.body, "word ") == tt.silent) {
+					strings.Contains(reply.body, "word ") == tt.silent || tt.stops && !strings.Contains(reply.body, `"output_tokens":19`)) {
 					t.Errorf("%v, %s", reply.err, end(reply.body))
 				}
 			}))

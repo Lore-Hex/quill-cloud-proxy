@@ -332,6 +332,16 @@ func (w *streamStatsWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
+// ping writes a comment, to learn whether the client still takes the stream. It
+// is not output, so nothing counts it.
+func (w *streamStatsWriter) ping() error {
+	_, err := io.WriteString(w.w, ": keepalive\n\n")
+	if err != nil && w.writeErr == nil {
+		w.writeErr = err
+	}
+	return err
+}
+
 // ClientWriteErr reports the first failed write to the client, if any.
 func (w *streamStatsWriter) ClientWriteErr() error {
 	return w.writeErr

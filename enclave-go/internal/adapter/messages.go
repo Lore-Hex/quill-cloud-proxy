@@ -693,18 +693,20 @@ func RelayAnthropicStreamWithOptions(r io.Reader, w io.Writer, messageID, model 
 	for scanner.Scan() {
 		sawUpstreamBytes = true
 		raw := scanner.Bytes()
-		// name is the event as SSE names it, as a client reads it. Settlement,
-		// the terminal hold, the end of the stream, the mode and what a route
-		// publishes all follow it, so a client never gets an event that the
-		// relay has not understood.
-		parsed, dataJSON := parseSSEBlock(raw)
+		// name is the event as the relay has always read it, by its
+		// "event: " line alone. Settlement, the terminal hold, the end of the
+		// stream and synthetic framing follow it on every route, so how a
+		// route publishes an event never changes what is billed.
+		name, dataJSON := parseSSEBlock(raw)
 		if dataJSON == nil {
 			continue
 		}
-		name := anthropicEventName(raw, parsed, dataJSON)
-		if !modeChosen && anthropicStructuralEvent(name) {
+		// eventName is the event as SSE names it, as a client reads it: the
+		// mode, and what a hidden route publishes, follow it.
+		eventName := anthropicEventName(raw, name, dataJSON)
+		if !modeChosen && anthropicStructuralEvent(eventName) {
 			modeChosen = true
-			passthrough = name == "message_start"
+			passthrough = eventName == "message_start"
 		}
 
 		// Harvest settlement data regardless of mode.
@@ -764,7 +766,7 @@ func RelayAnthropicStreamWithOptions(r io.Reader, w io.Writer, messageID, model 
 			// settlement hook's emit the terminal one.
 			reencode := !wantOut || terminal && beforeTerminal != nil
 			var err error
-			if pub, out, err = hidden.block(raw, name, dataJSON, rewritten, wantOut, reencode); err != nil {
+			if pub, out, err = hidden.block(raw, eventName, dataJSON, rewritten, wantOut, reencode); err != nil {
 				return StreamResult{}, err
 			}
 		} else if wantOut {
@@ -845,7 +847,7 @@ func RelayAnthropicStreamWithOptions(r io.Reader, w io.Writer, messageID, model 
 			nextIndex++
 			toolIndexMap[origIndex] = outIndex
 			pub["index"] = outIndex
-			if err := writeEvent(name, pub); err != nil {
+			if err := writeEvent(eventName, pub); err != nil {
 				return StreamResult{}, err
 			}
 		case "content_block_delta":
@@ -870,14 +872,14 @@ func RelayAnthropicStreamWithOptions(r io.Reader, w io.Writer, messageID, model 
 			} else if mapped, ok := toolIndexMap[getInt(pub, "index")]; ok {
 				pub["index"] = mapped
 			}
-			if err := writeEvent(name, pub); err != nil {
+			if err := writeEvent(eventName, pub); err != nil {
 				return StreamResult{}, err
 			}
 		case "content_block_stop":
 			if mapped, ok := toolIndexMap[getInt(pub, "index")]; ok {
 				pub["index"] = mapped
 			}
-			if err := writeEvent(name, pub); err != nil {
+			if err := writeEvent(eventName, pub); err != nil {
 				return StreamResult{}, err
 			}
 		case "message_delta":
@@ -892,7 +894,7 @@ func RelayAnthropicStreamWithOptions(r io.Reader, w io.Writer, messageID, model 
 					delta["stop_reason"] = normalizeAnthropicSSEStopReason(reason)
 				}
 			}
-			if err := writeEvent(name, pub); err != nil {
+			if err := writeEvent(eventName, pub); err != nil {
 				return StreamResult{}, err
 			}
 		case "message_stop":
@@ -903,7 +905,7 @@ func RelayAnthropicStreamWithOptions(r io.Reader, w io.Writer, messageID, model 
 				return StreamResult{}, err
 			}
 			if pub != nil {
-				if err := writeEvent(name, pub); err != nil {
+				if err := writeEvent(eventName, pub); err != nil {
 					return StreamResult{}, err
 				}
 			}

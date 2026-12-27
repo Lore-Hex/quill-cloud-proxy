@@ -26,7 +26,7 @@ func TestProviderStreamsRejectMultilineErrors(t *testing.T) {
 	}{
 		{"openai", "data: " + partial + "\n\n", translateOpenAIStreamToAnthropic},
 		{"bedrock", "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\n", relayBedrockTestEvents},
-		{"anthropic", "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\n", relayAnthropicStream},
+		{"anthropic", "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\n", RelayAnthropicStream},
 		{"gemini", "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"partial\"}]}}]}\n\n", translateGeminiStreamToAnthropic},
 		{"vertex-strict", "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"partial\"}]}}]}\n\n", func(r io.Reader, w io.Writer) error { return translateGeminiStreamToAnthropicMode(r, w, true) }},
 		{"responses", "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n", translateOpenAIResponsesStream},
@@ -63,7 +63,7 @@ func TestProviderStreamsRejectOversizedNumericErrors(t *testing.T) {
 		translate    func(io.Reader, io.Writer) error
 	}{
 		{"openai", "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n", translateOpenAIStreamToAnthropic},
-		{"anthropic", "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"partial\"}}\n\n", relayAnthropicStream},
+		{"anthropic", "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"partial\"}}\n\n", RelayAnthropicStream},
 		{"gemini", "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"partial\"}]}}]}\n\n", translateGeminiStreamToAnthropic},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
