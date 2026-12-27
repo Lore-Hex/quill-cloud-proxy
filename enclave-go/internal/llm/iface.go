@@ -41,6 +41,7 @@ type Client interface {
 }
 
 type InvokeOptions struct {
+	LocalStreamMeter       bool   `json:"-"`
 	ManagedKeyGeneration   string `json:"-"`
 	Model                  string
 	UpstreamModel          string
