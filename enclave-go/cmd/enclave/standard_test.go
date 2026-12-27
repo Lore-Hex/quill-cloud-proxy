@@ -25,7 +25,6 @@ func TestStandardRouteIsAnExplicitList(t *testing.T) {
 	}{
 		{"POST", "/v1/chat/completions", "/v1/chat/completions", false, false},
 		{"POST", "/v1/standardchat", "/v1/standardchat", false, false},
-		{"POST", "/v1/alignedchat", "/v1/alignedchat", false, false},
 		{"GET", "/v1/standard/models", "/v1/models", true, true},
 		{"OPTIONS", "/v1/standard/models", "/v1/models", true, true},
 		{"POST", "/v1/standard/chat/completions", "/v1/chat/completions", true, true},
@@ -38,11 +37,8 @@ func TestStandardRouteIsAnExplicitList(t *testing.T) {
 		{"POST", "/v1/standard/standard/chat/completions", "/v1/standard/standard/chat/completions", true, false},
 		{"POST", "/v1/standard/pq/chat/completions", "/v1/standard/pq/chat/completions", true, false},
 		{"GET", "/v1/standard", "/v1/standard", true, false},
-		{"GET", "/v1/aligned/models", "/v1/models", true, true},
-		{"POST", "/v1/aligned/chat/completions", "/v1/chat/completions", true, true},
-		{"POST", "/v1/aligned/batches", "/v1/aligned/batches", true, false},
-		{"POST", "/v1/aligned/standard/messages", "/v1/aligned/standard/messages", true, false},
-		{"GET", "/v1/aligned", "/v1/aligned", true, false},
+		{"GET", "/v1/aligned/models", "/v1/aligned/models", false, false},
+		{"POST", "/v1/aligned/chat/completions", "/v1/aligned/chat/completions", false, false},
 	} {
 		route, standard, ok := standardRoute(tc.method, tc.path)
 		if standard != tc.standard || ok != tc.ok || route != tc.route {
@@ -83,9 +79,6 @@ func TestStandardModelsListsOnlyMarkedRows(t *testing.T) {
 	if list.Object != "list" || len(list.Data) != 1 || list.Data[0].ID != "lab/good" {
 		t.Fatalf("standard list = %+v", list)
 	}
-	if old := httpBody(t, getModels(gateway, "/v1/aligned/models")); old != httpBody(t, getModels(gateway, "/v1/standard/models")) {
-		t.Fatalf("the old path lists something else: %s", old)
-	}
 	if all := getModels(gateway, "/v1/models"); !strings.Contains(all, "x/uncensored") || !strings.Contains(all, "x/unmarked") {
 		t.Fatalf("the ordinary list changed: %s", all)
 	}
@@ -104,18 +97,15 @@ func TestStandardModelsNamesOnlyStandardPoolMembers(t *testing.T) {
 }
 
 func TestStandardModelsFailsWhenTheControlPlaneMarksNone(t *testing.T) {
-	gateway := standardCatalog(t, `{"data":[{"id":"x/unmarked","trustedrouter":{"aligned":true}}]}`)
-	for _, path := range []string{"/v1/standard/models", "/v1/aligned/models"} {
-		out := getModels(gateway, path)
-		if !strings.Contains(out, "503") || strings.Contains(out, "x/unmarked") {
-			t.Errorf("%s: %s", path, out)
-		}
+	gateway := standardCatalog(t, `{"data":[{"id":"x/unmarked","trustedrouter":{"tier":1}}]}`)
+	if out := getModels(gateway, "/v1/standard/models"); !strings.Contains(out, "503") || strings.Contains(out, "x/unmarked") {
+		t.Errorf("got %s", out)
 	}
 }
 
 func TestStandardPathRefusesOtherAPIs(t *testing.T) {
 	gateway := standardCatalog(t, `{"data":[]}`)
-	for _, target := range []string{"POST /v1/standard/batches", "POST /v1/standard/images", "GET /v1/standard/key", "POST /v1/aligned/batches"} {
+	for _, target := range []string{"POST /v1/standard/batches", "POST /v1/standard/images", "GET /v1/standard/key"} {
 		conn := newScriptedConn(target+" HTTP/1.1\r\nHost: api.trustedrouter.com\r\nContent-Length: 2\r\n\r\n{}", nil)
 		serveOne(context.Background(), conn, nil, nil, nil, nil, gateway, nil)
 		if out := conn.writes.String(); !strings.Contains(out, "404 Not Found") {
