@@ -216,7 +216,7 @@ func testSpeechLifecycle(t *testing.T, model string) {
 				if scenario == "replay" && len(seen) != 1 {
 					t.Fatal("replay touched existing hold")
 				}
-				if failed && (refundBody["error_type"] != failure.reason || !strings.HasPrefix(failure.status, fmt.Sprint(refundBody["error_status"])) || !strings.HasPrefix(out.String(), "HTTP/1.1 "+failure.status)) {
+				if failed && (refundBody["error_type"] != failure.reason || fmt.Sprint(refundBody["error_status"]) != failure.status || !strings.HasPrefix(out.String(), "HTTP/1.1 "+failure.status)) {
 					t.Fatalf("refund %v, answer %s", refundBody, out.String())
 				}
 			}

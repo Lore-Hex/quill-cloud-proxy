@@ -1285,7 +1285,7 @@ func TestBFLJobOutcomes(t *testing.T) {
 						body = []byte(tc.polls[min(polled, len(tc.polls)-1)])
 						polled++
 						if string(body) == "404" {
-							status, body = 404, []byte(`{"detail":"private"}`)
+							status, body = 404, []byte(`{"detail":"private","error":{"message":"private"}}`)
 						}
 					}
 					return &http.Response{StatusCode: status, Body: io.NopCloser(bytes.NewReader(body)), Header: make(http.Header)}, nil
