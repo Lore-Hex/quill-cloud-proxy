@@ -27,6 +27,7 @@ var riverAllowedIDs = []string{
 	"moonshotai/Kimi-K3.1-Pro",
 	"nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4",
 	"zai-org/GLM-5.3-Flash",
+	"zai-org/GLM-5.4",
 }
 
 func TestRiverCatalogIdentities(t *testing.T) {
@@ -50,6 +51,7 @@ func TestRiverCatalogIdentities(t *testing.T) {
 		"river://run_1/sampler_weights/ckpt_1",
 		"GLM-5.3:free",
 		"zai-org/GLM-5.3",
+		"GLM-5.4",
 		"subq-savant-1.5",
 		"other/model",
 	} {
@@ -295,8 +297,8 @@ func TestRiverReasoningControls(t *testing.T) {
 		}
 	}
 
-	// GLM-5.3 and GLM-5.3-Flash reject reasoning off with 400 before upstream.
-	for _, glm := range []string{"GLM-5.3", "zai-org/GLM-5.3-Flash"} {
+	// GLM-5.3, GLM-5.3-Flash and GLM-5.4 reject reasoning off with 400 before upstream.
+	for _, glm := range []string{"GLM-5.3", "zai-org/GLM-5.3-Flash", "zai-org/GLM-5.4"} {
 		for _, offFields := range []string{
 			`"reasoning_effort":"none"`,
 			`"reasoning_effort":"off"`,

@@ -24,7 +24,8 @@ func riverChatID(id string) bool {
 		"moonshotai/Kimi-K3",
 		"moonshotai/Kimi-K3.1-Pro",
 		"nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4",
-		"zai-org/GLM-5.3-Flash":
+		"zai-org/GLM-5.3-Flash",
+		"zai-org/GLM-5.4":
 		return true
 	}
 	return false
@@ -143,7 +144,11 @@ func subquadraticSanitizedStreamError(err error) error {
 }
 
 func riverModelRejectsReasoningOff(upstreamID string) bool {
-	return upstreamID == "GLM-5.3" || upstreamID == "zai-org/GLM-5.3-Flash"
+	switch upstreamID {
+	case "GLM-5.3", "zai-org/GLM-5.3-Flash", "zai-org/GLM-5.4":
+		return true
+	}
+	return false
 }
 
 func managedReasoningAsk(req *qtypes.OpenAIChatRequest, body *qtypes.AnthropicMessagesRequest) (off, on, budget bool, effort string) {
@@ -206,7 +211,7 @@ func riverReasoningEffort(upstreamID string, req *qtypes.OpenAIChatRequest, body
 		return ""
 	}
 	switch upstreamID {
-	case "GLM-5.3", "zai-org/GLM-5.3-Flash",
+	case "GLM-5.3", "zai-org/GLM-5.3-Flash", "zai-org/GLM-5.4",
 		"moonshotai/Kimi-K3", "moonshotai/Kimi-K3.1-Pro",
 		"deepseek-ai/DeepSeek-V4.1-Flash", "deepseek-ai/DeepSeek-V4.1-Flash-1017", "deepseek-ai/DeepSeek-V4.1-Flash-1214":
 		switch effort {
