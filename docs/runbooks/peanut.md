@@ -99,6 +99,14 @@ reap the process; never reassign it. On a lost authorize reply the provisional
 opening is not evidence of delivery. Verify the ordinary cap, continuation,
 settlement and refund checks as well as TTFT.
 
+After a successful prompt handoff, give the active worker 35 ms of exclusive
+use of the Peanut core before starting one fresh process to load public
+weights. If the job finishes sooner, refill on reap without waiting for
+the timer. Do not offer the replacement until the old process is reaped.
+Measure processing start from receipt of the complete request to entry
+into the first model decode. This excludes connection setup and is not
+time to the first generated token or to visible text.
+
 The worker flushes through the first complete character immediately, then
 flushes groups of four pieces or on the first piece after 8 ms. Token frames,
 length/stop markers and billing counts are unchanged. Compare the first call

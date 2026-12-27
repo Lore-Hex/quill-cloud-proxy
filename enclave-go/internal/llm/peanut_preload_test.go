@@ -1,0 +1,114 @@
+//go:build llm_multi
+
+package llm
+
+import (
+	"io"
+	"os"
+	"os/exec"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+// A real pipe and a fresh process per request, without the model weights.
+func TestPeanutPipeChild(t *testing.T) {
+	switch os.Getenv("PEANUT_TEST_CHILD") {
+	case "echo":
+		if _, err := io.Copy(os.Stdout, os.Stdin); err != nil {
+			os.Exit(2)
+		}
+		os.Exit(0)
+	case "fail":
+		_, _ = io.Copy(io.Discard, os.Stdin)
+		os.Exit(1)
+	case "block":
+		time.Sleep(30 * time.Second)
+		os.Exit(2)
+	}
+}
+
+func TestPeanutPreloadHandoff(t *testing.T) {
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{"echo", "fail", "block", "missing"} {
+		t.Run(mode, func(t *testing.T) {
+			var scheduler peanutScheduler
+			var count atomic.Int32
+			next := make(chan *unusedPeanut, 1)
+			scheduler.preload(func() *unusedPeanut {
+				n := count.Add(1)
+				if n > 2 {
+					return nil
+				}
+				behavior := "echo"
+				if n == 1 && mode != "missing" {
+					behavior = mode
+				}
+				var worker *unusedPeanut
+				if n != 2 || mode != "missing" {
+					cmd := exec.CommandContext(t.Context(), executable, "-test.run=^TestPeanutPipeChild$")
+					cmd.Env = []string{"PEANUT_TEST_CHILD=" + behavior}
+					worker = launchPeanut(cmd)
+				}
+				if n == 2 {
+					next <- worker
+				}
+				return worker
+			})
+			if !scheduler.idle() {
+				t.Fatal("initial worker unavailable")
+			}
+			job, err := scheduler.start(t.Context(), []byte("first"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer job.cancel()
+			var spare *unusedPeanut
+			select {
+			case spare = <-next:
+			case <-time.After(5 * time.Second):
+				t.Fatal("did not preload before the first result was read")
+			}
+			if scheduler.idle() || (spare == nil) != (mode == "missing") {
+				t.Fatal("wrong spare or spare advertised before prior worker was reaped")
+			}
+			if mode == "block" {
+				job.cancel()
+			} else if data, err := io.ReadAll(job.stdout); err != nil ||
+				(mode == "echo" || mode == "missing") && string(data) != "first" {
+				t.Fatal("first worker lost its unread output")
+			}
+			err = job.wait()
+			if mode == "fail" {
+				if err == nil || scheduler.idle() || spare.cmd.ProcessState == nil {
+					t.Fatal("failed worker left a spare running")
+				}
+				return
+			}
+			if (err != nil) != (mode == "block") {
+				t.Fatalf("unexpected wait result: %v", err)
+			}
+			if mode == "missing" {
+				if scheduler.idle() {
+					t.Fatal("advertised a failed preload")
+				}
+				return
+			}
+			if !scheduler.idle() || count.Load() != 2 {
+				t.Fatal("expected exactly one clean replacement")
+			}
+			second, err := scheduler.start(t.Context(), []byte("second"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer second.cancel()
+			data, err := io.ReadAll(second.stdout)
+			if second.wait() != nil || err != nil || string(data) != "second" || spare.cmd.ProcessState == nil || scheduler.idle() {
+				t.Fatal("replacement process was not isolated and reaped")
+			}
+		})
+	}
+}
