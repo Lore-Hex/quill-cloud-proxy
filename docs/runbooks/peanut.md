@@ -1,6 +1,6 @@
-# Peanut and Walnut: first-party GCP smoke models
+# Peanut: first-party GCP smoke model
 
-`hixtube/peanut@trustedrouter/prepaid` (native
+Only `hixtube/peanut@trustedrouter/prepaid` (native
 `vertex-0.6-15m-instruct-q4-0`) runs in the gateway. This is not the remote
 Hixtube pilot, a new external provider or a Google Vertex API. The checkpoint
 is VertexResearch 15M Instruct, not a reliable factual or instruction model.
@@ -36,41 +36,6 @@ be part of the signed, independently rebuilt GCP image. No runtime download.
   approval of Hixtube or all TrustedRouter aliases. Require new review for a
   different model, operator, cloud, retention path or execution boundary.
 
-## Walnut review and isolated comparison, 2026-12-27
-
-The second exact identity is `hixtube/walnut@trustedrouter/prepaid`
-(`plasmova/superintelligence-1-q8-0`). [Superintelligence 1](https://github.com/CyberTofue/Superintelligence-1)
-uses a different architecture and prompt template. Its [published Q8_0
-weights and static runner source](../../enclave-go/peanut/NOTICE.walnut)
-are pinned separately; never load the new fork into Peanut or the parent.
-Text only, direct answer, 2,048 tokens total, 1,024 output maximum.
-It is a client testing model, not a reliable source of factual answers.
-
-The same operator, GCP regions, infrastructure, custody and retention
-assessment above apply to this identity: no new service, provider account,
-inference network hop or secret. Each request uses its own process under
-the existing restricted UID and CPU mask. Both workers share the single
-slot and 15-second deadline; only Peanut can preload or overlap authorization.
-The public Hixtube pin is scoped to the requested endpoint. Changing even
-one field to the other model must fail, not retry. Only the GCP multi build
-registers these tuples for Trusted. Withdraw a failing route independently.
-
-Isolated c3-standard-4 TDX, no internet route or service account, synthetic
-billing. Both passed JSON and SSE over TLS with one attempt and no fallback.
-The separate worker-only benchmark alternated model order on 30 identical
-short prompts (10 factual, 10 science, 10 arithmetic), fresh process,
-96-token cap. A hit is a word-boundary match for an expected answer in the
-first 128 characters, not a truth or reasoning score. Sampling is stochastic.
-
-| Worker | Completed | Hits | Median first text | Median decode tokens/s | At cap |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Peanut | 30 | 4 | 43.3 ms | 866.6 | 2 |
-| Walnut | 30 | 5 | 128.0 ms | 115.1 | 5 |
-
-No template markers in either run. Local socket-pair echo p99 on the other
-siblings was 0.148 ms idle and 0.144 ms with sequential Walnut load (1,000
-samples each). This is not a production latency or capacity measurement.
-
 ## Release checks
 
 1. Use the normal measured GCP workflow. Hold the catalog until all four
@@ -89,7 +54,7 @@ samples each). This is not a production latency or capacity measurement.
    p99 by 3.77 ms at 50 requests/s and 3.25 ms at 150 requests/s. The
    operator accepted the slowdown. The production worker instead starts per
    request. Do not infer identical latency or relax any rollout gate.
-4. Publish each exact catalog route only after gateway qualification. Check
+4. Publish the exact catalog route only after gateway qualification. Check
    live JSON and SSE through the GCP gateway with explicit model,
    min_privacy=trusted, data_collection=deny and no fallback. Require one
    managed attempt, the exact receipt, token usage and normal settlement.
@@ -106,11 +71,20 @@ distinguishes accepted openings from `separate` and `leased`.
 
 The spare process loads public weights with an empty context. It can receive
 only one prompt. A recent successful stream can allow one brief head start
-on the same credential and routing policy, never a second slot. There is no
-output before authorization. On cancellation or a changed route discard and
+on the same credential and routing policy, never a second slot. An eligible
+first request (at most 1024 framed bytes) can also use an idle preload once
+per gateway per 10 seconds, shared across all keys. A denial still consumes
+that opportunity. Both kinds of preview expire after 250 ms; admitted work
+can displace a preview. There is no output before authorization or billing
+approval. On cancellation or a changed route discard and
 reap the process; never reassign it. On a lost authorize reply the provisional
 opening is not evidence of delivery. Verify the ordinary cap, continuation,
 settlement and refund checks as well as TTFT.
+
+The worker flushes through the first complete character immediately, then
+flushes groups of four pieces or on the first piece after 8 ms. Token frames,
+length/stop markers and billing counts are unchanged. Compare the first call
+separately from repeat calls, which already overlapped authorization.
 
 The December 25 isolated GCP run saw a 2.33 ms increase in unrelated streaming
 p99 at 50 requests/s versus idle. The operator accepted that measured tradeoff.

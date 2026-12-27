@@ -69,8 +69,8 @@ func (c *Client) PrepareSpendLeaseAdmission(
 	if c != nil && c.shadow != nil {
 		return nil, nil
 	}
-	// Only the control plane knows which models are aligned.
-	if AlignedOnly(ctx) {
+	// Only the control plane knows which models are on the standard list.
+	if StandardOnly(ctx) {
 		return nil, nil
 	}
 	// Confidential requests require the synchronous endpoint privacy filter,
