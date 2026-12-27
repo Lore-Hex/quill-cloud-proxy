@@ -116,9 +116,14 @@ type responsesWebSearchModelRunner interface {
 
 type webSearchEmitter interface {
 	SearchStarted(index int, callID, query string) error
+	// SearchCompleted writes the results. It comes after the settlement.
 	SearchCompleted(index int, call types.ResponseWebSearchCall) error
 	Observe(delta adapter.StreamDelta)
-	Replay(result adapter.StreamResult)
+	// Replay writes an answer that was not observed.
+	Replay(result adapter.StreamResult) error
+	// Deliver writes what an observed answer has besides: the end of its text
+	// and the calls of the caller's functions. It comes before the settlement.
+	Deliver(result adapter.StreamResult, calls []types.ResponseWebSearchCall) error
 }
 
 type liveResponsesWebSearchModelRunner struct {
@@ -138,6 +143,9 @@ func (runner liveResponsesWebSearchModelRunner) Run(
 	validate func(adapter.StreamResult) error,
 	streamed bool,
 ) (fusionCallResult, error) {
+	if err := answerOver(ctx); err != nil {
+		return fusionCallResult{}, err
+	}
 	// Web search never reaches the plain chat handler's pre-authorize check,
 	// so it does its own: refuse before any hold when every provider this
 	// credential and stage were last authorized for has an open circuit.
@@ -238,6 +246,9 @@ func maybeServeResponsesWebSearch(
 	}
 	requestedModel := req.Model
 	started := time.Now()
+	// Each model call has a hold of its own, but all of them make one answer.
+	ctx, endWatch := limitAnswer(ctx, conn, req.Stream)
+	defer endWatch()
 	fmt.Fprintf(os.Stderr,
 		"enclave.responses_web_search_start request_log_id=%q stream=%t max_tool_calls=%d context_size=%q\n",
 		requestLogID, req.Stream, req.Response.WebSearch.MaxCalls, req.Response.WebSearch.SearchContextSize,
@@ -259,14 +270,19 @@ func maybeServeResponsesWebSearch(
 	}
 	chunked := newChunkedWriter(conn)
 	defer chunked.Close()
-	emitter := newResponsesWebSearchEmitter(chunked, responseID, requestedModel, req)
+	stream, endStream := streamWebSearch(ctx, chunked)
+	defer endStream()
+	emitter := newResponsesWebSearchEmitter(stream, responseID, requestedModel, req)
 	if err := emitter.Start(); err != nil {
 		return true
 	}
 	outcome, err := executeResponsesWebSearch(ctx, req, runner, searcher, rootID, emitter)
+	endStream() // no comment may follow the last event
 	if err != nil {
 		logResponsesWebSearchEnd(requestLogID, started, outcome, err)
-		_ = emitter.Fail(err)
+		if emitter.Fail(err) == nil {
+			_ = chunked.Complete()
+		}
 		return true
 	}
 	logResponsesWebSearchEnd(requestLogID, started, outcome, nil)
@@ -332,8 +348,15 @@ func executeResponsesWebSearch(
 		func(result adapter.StreamResult) error {
 			var parseErr error
 			queries, parseErr = plannerWebSearchQueries(result, config.MaxCalls)
-			if parseErr != nil || len(queries) == 0 {
+			if parseErr != nil {
 				return parseErr
+			}
+			if len(queries) == 0 {
+				// This is the whole answer, so it goes out before it is billed.
+				if emitter == nil {
+					return nil
+				}
+				return emitter.Replay(result)
 			}
 			for index := range queries {
 				queries[index].PublicID = newWebSearchID()
@@ -386,17 +409,24 @@ func executeResponsesWebSearch(
 	}
 	if len(queries) == 0 {
 		populateResponsesWebSearchUsage(&outcome)
-		if emitter != nil {
-			emitter.Replay(planner.Result)
-		}
 		return outcome, nil
+	}
+	if emitter != nil {
+		// The results can be all that the client wants, so they are billed first.
+		for index, call := range webCalls {
+			if err := emitter.SearchCompleted(index, call); err != nil {
+				return outcome, err
+			}
+		}
 	}
 	finalReq := webSearchFinalRequest(req, planner.Result, queries, searchResults)
 	pinWebSearchContinuation(finalReq, planner)
 	finalReq.Metadata = webSearchStageMetadata(finalReq.Metadata, "final")
 	observer := adapter.StreamObserver(nil)
+	var deliver func(adapter.StreamResult) error
 	if emitter != nil {
 		observer = emitter.Observe
+		deliver = func(result adapter.StreamResult) error { return emitter.Deliver(result, webCalls) }
 	}
 	final, err := runner.Run(
 		ctx,
@@ -404,7 +434,7 @@ func executeResponsesWebSearch(
 		routeType+".final",
 		rootID+":web-search:final",
 		observer,
-		nil,
+		deliver,
 		emitter != nil,
 	)
 	// The continuation is authorized for the model that served the planner,
@@ -466,8 +496,12 @@ func runPlannedWebSearch(
 			}
 		}
 	}
+	// Writing that can take its time, and a search costs something.
+	if err := answerOver(ctx); err != nil {
+		return nil, webSearchCharge{}, 0, nil, nil, err
+	}
 	searchOptions := exaSearchOptions(config)
-	searchCtx, cancelSearch := context.WithCancel(ctx)
+	searchCtx, cancelSearch := answerContext(ctx)
 	defer cancelSearch()
 	var firstErr error
 	var errMu sync.Mutex
@@ -525,11 +559,6 @@ func runPlannedWebSearch(
 		}
 		publicCall := publicWebSearchCall(query.PublicID, query.Query, searchResults[index])
 		webCalls = append(webCalls, publicCall)
-		if emitter != nil {
-			if err := emitter.SearchCompleted(index, publicCall); err != nil {
-				return nil, webSearchCharge{}, elapsedMS, nil, nil, err
-			}
-		}
 	}
 	return searchResults, charge, elapsedMS, requestIDs, webCalls, nil
 }
@@ -893,6 +922,10 @@ func writeResponsesWebSearchFailure(conn io.Writer, outcome responsesWebSearchOu
 }
 
 func writeResponsesWebSearchError(conn io.Writer, err error) {
+	if gone, code := answerGone(err); gone != nil {
+		writeOpenAIError(conn, gone.Status, gone.Message, "server_error", code, "")
+		return
+	}
 	var adapterErr *adapter.AdapterError
 	if errors.As(err, &adapterErr) {
 		writeAdapterOpenAIError(conn, adapterErr)

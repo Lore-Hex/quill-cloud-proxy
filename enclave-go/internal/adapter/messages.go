@@ -533,8 +533,9 @@ func RelayAnthropicStreamWithTerminalHook(r io.Reader, w io.Writer, messageID, m
 
 // AnthropicRelayOptions configures RelayAnthropicStreamWithOptions.
 type AnthropicRelayOptions struct {
-	// BeforeTerminal annotates the terminal message_delta usage before it is
-	// encoded, and must call Emit.
+	// BeforeTerminal runs once in a stream that does not fail: before the
+	// event that ends it, or at its end. It annotates the usage of the terminal
+	// message_delta, if there is one, and must call Emit, which writes that.
 	BeforeTerminal func(StreamTerminal) error
 	// HideUpstreamIdentity is for routes that hide what serves them. Each
 	// relayed event is written as one event line and one data line: SSE id,
@@ -584,6 +585,7 @@ func RelayAnthropicStreamWithOptions(r io.Reader, w io.Writer, messageID, model 
 	toolCallsByIndex := map[int]*types.ToolCall{}
 	var toolOrder []int
 	sawUpstreamBytes := false
+	ended := false // for a client, see StreamTerminal.Ended
 
 	writeEvent := func(name string, payload map[string]any) error {
 		if options.HideUpstreamIdentity {
@@ -628,7 +630,7 @@ func RelayAnthropicStreamWithOptions(r io.Reader, w io.Writer, messageID, model 
 		}
 		return beforeTerminal(StreamTerminal{
 			Result:      relayResult(captured.String(), finishReason, usage, toolCallsByIndex, toolOrder),
-			UsageFields: usageFields, FinishReason: finishReason, Emit: emit,
+			UsageFields: usageFields, FinishReason: finishReason, Ended: ended, Emit: emit,
 		})
 	}
 	ensureStarted := func() error {
@@ -664,11 +666,18 @@ func RelayAnthropicStreamWithOptions(r io.Reader, w io.Writer, messageID, model 
 	var terminalDelta map[string]any
 	var terminalRaw string
 	hidden := hiddenRelay{messageID: messageID, model: model}
-	// flushTerminal writes the held terminal event, and runs the settlement
-	// hook, at most once: it consumes the hold before writing.
+	// flushTerminal writes the held terminal event and runs the settlement hook.
+	// It is called once, when the upstream's answer is over. The hook runs even if
+	// no terminal event is held, so that nothing is settled after the last event.
 	flushTerminal := func() error {
 		if !terminalHeld {
-			return nil
+			if beforeTerminal == nil {
+				return nil
+			}
+			return beforeTerminal(StreamTerminal{
+				Result:      relayResult(captured.String(), finishReason, usage, toolCallsByIndex, toolOrder),
+				UsageFields: map[string]any{}, FinishReason: finishReason, Ended: ended, Emit: func() error { return nil },
+			})
 		}
 		delta, raw := terminalDelta, terminalRaw
 		terminalHeld, terminalDelta, terminalRaw = false, nil, ""
@@ -767,6 +776,7 @@ func RelayAnthropicStreamWithOptions(r io.Reader, w io.Writer, messageID, model 
 				return StreamResult{}, err
 			}
 		}
+		ended = ended || wantOut && !terminal && name != "message_stop" && endsAnthropicStream(out)
 		if !modeChosen {
 			// A preamble event (a ping, say) precedes the first frame. Relay it
 			// and pick the mode at the first frame, so a native stream is never
@@ -910,10 +920,11 @@ func RelayAnthropicStreamWithOptions(r io.Reader, w io.Writer, messageID, model 
 	if !sawUpstreamBytes {
 		return StreamResult{}, errEmptyUpstreamResponse
 	}
-	if terminalHeld {
-		if err := flushTerminal(); err != nil {
-			return StreamResult{}, err
-		}
+	unfinished := terminalHeld
+	if err := flushTerminal(); err != nil {
+		return StreamResult{}, err
+	}
+	if unfinished {
 		if err := writeEvent("message_stop", map[string]any{"type": "message_stop"}); err != nil {
 			return StreamResult{}, err
 		}
@@ -926,6 +937,21 @@ func anthropicStructuralEvent(name string) bool {
 	switch name {
 	case "message_start", "content_block_start", "content_block_delta", "content_block_stop", "message_delta", "message_stop":
 		return true
+	}
+	return false
+}
+
+// endsAnthropicStream tells whether a client reads a message_stop in block, which
+// may hold several events if its line ends are not LF.
+func endsAnthropicStream(block []byte) bool {
+	const stop = "message_stop"
+	if !bytes.Contains(block, []byte(stop)) && !bytes.Contains(block, []byte(`\u`)) {
+		return false // nor is it there in escaped letters
+	}
+	for _, event := range sseEvents(block) {
+		if event.name == stop || event.name == "" && getString(event.payload(), "type") == stop {
+			return true
+		}
 	}
 	return false
 }

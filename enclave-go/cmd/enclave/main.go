@@ -831,6 +831,7 @@ func serveOneRequest(
 	ctx = trustedrouter.WithRequestLogID(ctx, requestLogID)
 	ctx = trustedrouter.WithAuthorizationInvocation(ctx)
 	ctx = withRequestCharges(ctx)
+	statsConn.SetCharged(func() bool { return requestCharged(ctx) })
 	_, _, sealedItem := trustedrouter.SealedItem(ctx)
 
 	requestStartedAt := time.Now()
@@ -901,8 +902,9 @@ func serveOneRequest(
 		phases,
 	)
 	processingStartedAt := time.Now()
-	// The usage.cache expiry estimate counts from here, before preprocessing.
-	ctx = withCacheIngress(ctx, processingStartedAt)
+	// The usage.cache expiry estimate and the end of the answer count from here,
+	// before preprocessing.
+	ctx = withRequestReceived(ctx, processingStartedAt)
 	// A load balancer's PROXY line precedes the first byte of TLS, so the read
 	// above has consumed it. From here on, and before any credential check,
 	// failed sign-ins count against the caller it named. No request header
@@ -1718,6 +1720,8 @@ func serveOneRequest(
 	var authorization *trustedrouter.Authorization
 	var invokeOptions []llm.InvokeOptions
 	requestStarted := time.Now()
+	ctx, endWatch := limitAnswer(ctx, conn, req.Stream)
+	defer endWatch()
 	var spendLeasePlan *trustedrouter.SpendLeaseAdmissionPlan
 	var spendLeaseReserveRequest *types.OpenAIChatRequest
 	var routeMemoryKey string
@@ -2178,6 +2182,10 @@ func serveResponsesNonStreaming(
 	pr, selectedRoute := invocation.reader, invocation.selectedRoute
 	result, err := adapter.CollectAnthropicText(pr)
 	_ = pr.Close()
+	if gone := refundIfGone(ctx, trGateway, authorization, requestStarted, req.Metadata); gone != nil {
+		writeUpstreamError(conn, "responses", gone, authorization)
+		return
+	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "enclave.responses_collect_failed model=%q err=%v\n", req.Model, errorClass(err))
 		// Surface the real upstream status+message instead of an opaque 502.
@@ -2322,6 +2330,10 @@ func serveChatNonStreaming(
 	pr, selectedRoute := invocation.reader, invocation.selectedRoute
 	result, err := adapter.CollectAnthropicText(pr)
 	_ = pr.Close()
+	if gone := refundIfGone(ctx, trGateway, authorization, requestStarted, req.Metadata); gone != nil {
+		writeUpstreamError(conn, "chat.completions", gone, authorization)
+		return
+	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "enclave.chat_collect_failed model=%q err=%v\n", req.Model, errorClass(err))
 		// Surface the real upstream status+message (e.g. a 400 "max_tokens is too
@@ -2550,7 +2562,7 @@ func serveStreaming(
 
 	chunkW := newChunkedWriter(conn)
 	defer chunkW.Close()
-	keepaliveW, stopKeepalive := startSSEKeepalive(ctx, chunkW, 15*time.Second, func(err error) {
+	keepaliveW, stopKeepalive := startSSEKeepalive(ctx, chunkW, sseKeepaliveEvery, func(err error) {
 		chunkW.Abort()
 		cancelProvider()
 		_ = pr.CloseWithError(err)
@@ -2866,6 +2878,16 @@ func serveStreaming(
 	beforeTerminal := stageDControl.BeforeTerminal
 	stageDControl.BeforeTerminal = func(terminal adapter.StreamTerminal) error {
 		stopKeepalive()
+		// The answer is billed soon, and a client that left while the model
+		// thought in silence has got nothing of it.
+		if gone := answerWatchFrom(ctx).err(); gone != nil {
+			return gone
+		}
+		if tookLong(ctx) {
+			if err := keepaliveW.ping(); err != nil {
+				return err
+			}
+		}
 		if routeType != "chat.completions" || chatIncludeUsage(req) {
 			annotateTerminalCache(terminal, authorization, cacheRequestFor(ctx, anthropicReq), routeType)
 		}
@@ -3061,6 +3083,8 @@ func serveMessages(
 	}
 
 	requestStarted := time.Now()
+	ctx, endWatch := limitAnswer(ctx, conn, native.Stream)
+	defer endWatch()
 	trEnabled := trGateway != nil && trGateway.Enabled()
 	var authorization *trustedrouter.Authorization
 	var invokeOptions []llm.InvokeOptions
@@ -3105,6 +3129,10 @@ func serveMessages(
 		}
 		result, err := collect(pr)
 		_ = pr.Close()
+		if gone := refundIfGone(ctx, trGateway, authorization, requestStarted, req.Metadata); gone != nil {
+			writeUpstreamError(conn, "messages", gone, authorization)
+			return
+		}
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "enclave.messages_collect_failed model=%q err=%v\n", req.Model, errorClass(err))
 			status, _ := upstreamErrorResponse(err)
@@ -3252,6 +3280,18 @@ func serveMessages(
 	var beforeTerminal func(adapter.StreamTerminal) error
 	if trEnabled {
 		beforeTerminal = func(terminal adapter.StreamTerminal) error {
+			// Claude's own web search is charged even if the client has left.
+			// So is an answer whose end the client has read.
+			if req.AdditionalCostReservationMicrodollars == 0 && !terminal.Ended {
+				if gone := answerWatchFrom(ctx).err(); gone != nil {
+					return gone
+				}
+				if tookLong(ctx) {
+					if err := statsW.ping(); err != nil {
+						return err
+					}
+				}
+			}
 			annotateTerminalCache(terminal, authorization, cacheRequestFor(ctx, anthropicReq), "messages")
 			settledBeforeTerminal = true
 			settleCtx, cancel := context.WithTimeout(ctx, stageDConfigFromEnv().settleBeforeTerminal)

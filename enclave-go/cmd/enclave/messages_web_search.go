@@ -73,7 +73,7 @@ func claudeSearchPrice() int {
 // client is gone. The provider sends the search results first and the number of
 // searches last, so a client that left in between would have had them for
 // nothing. The request is settled as if it had not been streamed: that one, too,
-// runs to its end whether or not the client waits.
+// goes on for its first ten minutes whether or not the client waits.
 //
 // A client is gone when a write to it fails, or when the writes have waited for
 // it for responseWriteTimeout in all. One that reads just fast enough for every

@@ -27,13 +27,57 @@ func WithFusionTimeout(ctx context.Context) context.Context {
 	return context.WithValue(ctx, fusionTimeoutKey{}, timeouts{5 * time.Minute, 30 * time.Minute})
 }
 
+// LongAnswer is how long after its request began an answer may still arrive.
+// The hold on the caller's credit lasts two hours, and the load balancer lets a
+// connection carry nothing for one.
+const LongAnswer = time.Hour
+
+type answerLimitKey struct{}
+type answerLimit struct {
+	end  time.Time
+	long bool
+}
+
+// WithAnswerLimit ends the inference calls of a request that began at began
+// LongAnswer after that. If long is set they have all of that time, even where
+// their client allows less in all. They keep the idle deadline. The end is
+// counted from the request and not from the call, so several slow calls in a row
+// cannot outlast the hold. Fusion calls keep their own total.
+func WithAnswerLimit(ctx context.Context, began time.Time, long bool) context.Context {
+	return context.WithValue(ctx, answerLimitKey{}, answerLimit{began.Add(LongAnswer), long})
+}
+
+// BoundAnswer gives ctx the end of its answer as its deadline. It is for the
+// provider's side only: a request is billed after its answer is over.
+func BoundAnswer(ctx context.Context) (context.Context, context.CancelFunc) {
+	if limit, ok := ctx.Value(answerLimitKey{}).(answerLimit); ok {
+		return context.WithDeadline(ctx, limit.end)
+	}
+	return ctx, func() {}
+}
+
+// Total is how long one inference call of ctx may take in all. usual is what its
+// client allows, and zero is no limit.
+func Total(ctx context.Context, usual time.Duration) time.Duration {
+	limit, ok := ctx.Value(answerLimitKey{}).(answerLimit)
+	if !ok {
+		return usual
+	}
+	left := max(time.Until(limit.end), 1) // zero would be no limit
+	if limit.long || usual <= 0 {
+		return left
+	}
+	return min(usual, left)
+}
+
 // Client adapts Do for SDKs that accept an HTTP client interface.
 type Client struct{ Base *http.Client }
 
 func (c Client) Do(req *http.Request) (*http.Response, error) { return Do(c.Base, req) }
 
 // Do preserves the client's transport (including attestation/vsock), redirects
-// and cookie policy. Only opted-in requests replace its total timeout.
+// and cookie policy. Only opted-in requests replace its total timeout
+// (WithFusionTimeout, WithAnswerLimit).
 func Do(client *http.Client, req *http.Request) (*http.Response, error) {
 	for name, values := range req.Header {
 		if upstreamerror.IsCredentialName(name) {
@@ -44,7 +88,7 @@ func Do(client *http.Client, req *http.Request) (*http.Response, error) {
 	}
 	limits, ok := req.Context().Value(fusionTimeoutKey{}).(timeouts)
 	if !ok {
-		limits = timeouts{5 * time.Minute, client.Timeout}
+		limits = timeouts{5 * time.Minute, Total(req.Context(), client.Timeout)}
 		if ms, err := strconv.Atoi(os.Getenv("QUILL_STREAM_IDLE_TIMEOUT_MS")); err == nil && ms > 0 {
 			limits.idle = time.Duration(ms) * time.Millisecond
 		}

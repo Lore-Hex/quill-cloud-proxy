@@ -508,7 +508,8 @@ func TestRelayAnthropicStreamHiddenInvalidJoinedData(t *testing.T) {
 
 // A message_stop whose data lines do not join into one JSON object, though
 // its last one parses, still ends the stream by the relay's reading, in a
-// synthetic stream as in a relayed one. The settlement hook runs once, a
+// synthetic stream as in a relayed one. The settlement hook runs once, even if
+// there was no terminal event, a
 // hidden route publishes the held terminal event once and nothing of the
 // stop, and nothing after the stop is published or settled. A public route,
 // which relays the stop as the relay read it, is the control.
@@ -526,9 +527,9 @@ func TestRelayAnthropicStreamHiddenUnreadableMessageStop(t *testing.T) {
 	synthetic := []string{"message_start", "content_block_start", "content_block_delta", "content_block_stop", "message_delta"}
 	relayed := []string{"message_start", "message_delta"}
 	for name, tc := range map[string]struct {
-		stream  string
-		want    []string // the hidden stream's events
-		settles int      // terminal events, and hook runs, on each route
+		stream string
+		want   []string // the hidden stream's events
+		ends   int      // terminal events on each route
 	}{
 		"synthetic at EOF":                      {text + terminal + badStop, synthetic, 1},
 		"synthetic, trailing blocks":            {text + terminal + badStop + trailing, synthetic, 1},
@@ -549,12 +550,12 @@ func TestRelayAnthropicStreamHiddenUnreadableMessageStop(t *testing.T) {
 				}
 			}
 			for _, out := range []string{public, publicHooked} {
-				if strings.Contains(out, "late") || strings.Count(out, "event: message_delta\n") != tc.settles {
+				if strings.Contains(out, "late") || strings.Count(out, "event: message_delta\n") != tc.ends {
 					t.Fatalf("public stream does not end at the stop:\n%s", out)
 				}
 			}
-			if len(terminals) != tc.settles || len(publicTerminals) != tc.settles {
-				t.Fatalf("hook ran %d times hidden, %d public, want %d", len(terminals), len(publicTerminals), tc.settles)
+			if len(terminals) != 1 || len(publicTerminals) != 1 {
+				t.Fatalf("hook ran %d times hidden, %d public, want once", len(terminals), len(publicTerminals))
 			}
 			for i := range terminals {
 				if terminals[i].FinishReason != publicTerminals[i].FinishReason || !reflect.DeepEqual(terminals[i].Result, publicTerminals[i].Result) {

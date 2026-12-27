@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/streamhttp"
 )
 
 const sharedStream = "{\"status\":200}\ndata: {}\n\ndata: [DONE]\n\n"
@@ -364,6 +365,54 @@ func TestSharedHelperThatTakesNoRequestIsReplaced(t *testing.T) {
 			t.Fatal(err)
 		}
 		h.end()
+	})
+}
+
+// TestSharedRequestTime: each request has its own time with the helper that it
+// shares, and one that ends does not end the others.
+func TestSharedRequestTime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := &helpers{answer: func(_ []byte, conn net.Conn) {
+			_, err := io.WriteString(conn, "{\"status\":200}\n")
+			for minute := 0; err == nil && minute < 45; minute++ {
+				time.Sleep(time.Minute)
+				_, err = io.WriteString(conn, "data: {}\n\n")
+			}
+			_, _ = io.WriteString(conn, "data: [DONE]\n\n\x04")
+		}}
+		a := &sharedAdapter{launch: h.launch}
+		began := time.Now()
+		var all sync.WaitGroup
+		for _, tc := range []struct {
+			name  string
+			long  bool
+			spent time.Duration // before Maple was asked
+			took  time.Duration
+			whole bool
+		}{
+			{"usual", false, 0, 10 * time.Minute, false},
+			{"long answer", true, 0, 45 * time.Minute, true},
+			{"long answer that began late", true, 26 * time.Minute, 34 * time.Minute, false},
+		} {
+			all.Go(func() {
+				ctx := streamhttp.WithAnswerLimit(t.Context(), began.Add(-tc.spent), tc.long)
+				_, body, err := a.start(ctx, "synthetic-key", "scope", testBody(), noOther(t))
+				if err != nil {
+					t.Errorf("%s: %v", tc.name, err)
+					return
+				}
+				answer, err := io.ReadAll(body)
+				_ = body.Close()
+				if took := time.Since(began); took != tc.took || (err == nil) != tc.whole || strings.Contains(string(answer), "[DONE]") != tc.whole {
+					t.Errorf("%s took %s, want %s: %v", tc.name, took, tc.took, err)
+				}
+			})
+		}
+		all.Wait()
+		if started, stopped := h.counts(); started != 1 || stopped != 0 {
+			t.Errorf("%d helpers started, %d stopped", started, stopped)
+		}
+		slotsFree(t)
 	})
 }
 

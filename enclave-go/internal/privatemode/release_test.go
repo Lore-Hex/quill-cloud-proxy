@@ -2234,7 +2234,7 @@ func TestReleaseSupervisorDrainTracksInFlightIdleAndMaxCap(t *testing.T) {
 		<-done
 	})
 
-	t.Run("hard 35-minute cap stops draining proxy even with stuck request", func(t *testing.T) {
+	t.Run("hard 65-minute cap stops draining proxy even with stuck request", func(t *testing.T) {
 		h := newSwitchTestHarness(t)
 		r1 := makeTestAcceptedRelease("v1.69.0", "m1")
 		r1.source = ReleaseSourceCompiled
@@ -2293,12 +2293,12 @@ func TestReleaseSupervisorDrainTracksInFlightIdleAndMaxCap(t *testing.T) {
 		<-startedCh
 		h.awaitReleaseCount(3)
 
-		// Fire 35-minute hard cap -> p1 MUST stop despite stuck request!
-		h.awaitAndFireTimer(35 * time.Minute)
+		// Fire 65-minute hard cap -> p1 MUST stop despite stuck request!
+		h.awaitAndFireTimer(65 * time.Minute)
 		select {
 		case <-p1.done:
 		case <-time.After(2 * time.Minute):
-			t.Fatal("p1 did not stop at 35-minute hard drain cap")
+			t.Fatal("p1 did not stop at 65-minute hard drain cap")
 		}
 
 		cancel()

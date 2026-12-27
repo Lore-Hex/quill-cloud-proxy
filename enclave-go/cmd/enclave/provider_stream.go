@@ -49,7 +49,7 @@ func startProviderInvocation(
 	authorization *trustedrouter.Authorization,
 	requestLogID string,
 ) *providerInvocation {
-	providerCtx, cancel := context.WithCancel(ctx)
+	providerCtx, cancel := answerContext(ctx)
 	pr, pw := io.Pipe()
 	selectedRoute := newSelectedRouteTracker()
 	done := make(chan struct{})

@@ -208,7 +208,7 @@ func TestShadowProviderStreamPaths(t *testing.T) {
 							t.Fatal("shadow bound async")
 						}
 						var out bytes.Buffer
-						serveStreaming(withCacheIngress(t.Context(), time.Now()), &out, shadowStreamProvider{tier: reported, missing: tier == "missing", fail: tier == "failure"}, req, &types.AnthropicMessagesRequest{}, []llm.InvokeOptions{{Model: auth.Model, Provider: auth.Provider, EndpointID: auth.EndpointID}}, gateway, auth, nil, time.Now(), nil, route, "shadow-stream", auth.Model)
+						serveStreaming(withRequestReceived(t.Context(), time.Now()), &out, shadowStreamProvider{tier: reported, missing: tier == "missing", fail: tier == "failure"}, req, &types.AnthropicMessagesRequest{}, []llm.InvokeOptions{{Model: auth.Model, Provider: auth.Provider, EndpointID: auth.EndpointID}}, gateway, auth, nil, time.Now(), nil, route, "shadow-stream", auth.Model)
 						server.Close()
 						if settles != 1 {
 							t.Fatalf("settles=%d", settles)

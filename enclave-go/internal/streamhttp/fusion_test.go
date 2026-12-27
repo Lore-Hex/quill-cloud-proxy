@@ -244,3 +244,85 @@ func TestDirectStreamIdleDeadline(t *testing.T) {
 		}))
 	}
 }
+
+// The end of a long answer is counted from the request, not from the call.
+func TestAnswerLimit(t *testing.T) {
+	const usual = 10 * time.Minute
+	limited := func(began time.Duration, long bool) func(context.Context) context.Context {
+		return func(ctx context.Context) context.Context {
+			return WithAnswerLimit(ctx, time.Now().Add(-began), long)
+		}
+	}
+	bound := func(began time.Duration) func(context.Context) context.Context {
+		return func(ctx context.Context) context.Context {
+			ctx, cancel := BoundAnswer(limited(began, true)(ctx))
+			t.Cleanup(cancel)
+			return ctx
+		}
+	}
+	for _, tt := range []struct {
+		name  string
+		with  func(context.Context) context.Context
+		usual time.Duration
+		ends  time.Duration // zero: it goes on
+	}{
+		{"not asked for", func(ctx context.Context) context.Context { return ctx }, usual, usual},
+		{"client has no limit", func(ctx context.Context) context.Context { return ctx }, 0, 0},
+		{"long, at the start", limited(0, true), usual, time.Hour},
+		{"long, twenty minutes in", limited(20*time.Minute, true), usual, 40 * time.Minute},
+		{"long, near the end", limited(55*time.Minute, true), usual, 5 * time.Minute},
+		{"long, client allows more", limited(0, true), 2 * time.Hour, time.Hour},
+		{"long, client has no limit", limited(0, true), 0, time.Hour},
+		{"not long, at the start", limited(0, false), usual, usual},
+		{"not long, near the end", limited(55*time.Minute, false), usual, 5 * time.Minute},
+		{"not long, client allows more", limited(0, false), 2 * time.Hour, time.Hour},
+		{"not long, client has no limit", limited(0, false), 0, time.Hour},
+		{"as a deadline", bound(20 * time.Minute), usual, 40 * time.Minute},
+		{"fusion has its own", func(ctx context.Context) context.Context { return limited(0, true)(WithFusionTimeout(ctx)) }, usual, 30 * time.Minute},
+	} {
+		t.Run(tt.name, inBubble(func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(tt.with(context.Background()), 24*time.Hour)
+			defer cancel()
+			client := &http.Client{Timeout: tt.usual, Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: 200, Header: make(http.Header), Body: &tickingBody{r.Context(), time.NewTicker(time.Second), 3 * 60 * 60}}, nil
+			})}
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://provider.test/chat", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			start := time.Now()
+			resp, err := Do(client, req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			_, err = io.Copy(io.Discard, resp.Body)
+			if tt.ends == 0 {
+				if err != nil || time.Since(start) != 3*time.Hour {
+					t.Fatalf("ended after %s: %v", time.Since(start), err)
+				}
+				return
+			}
+			if took := time.Since(start); took != tt.ends || !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("ended after %s, want %s: %v", took, tt.ends, err)
+			}
+		}))
+	}
+}
+
+// A call that starts after the end gets no time, and not all the time there is.
+func TestAnswerLimitIsOver(t *testing.T) {
+	inBubble(func(t *testing.T) {
+		for _, long := range []bool{true, false} {
+			ctx := WithAnswerLimit(context.Background(), time.Now().Add(-LongAnswer), long)
+			if left := Total(ctx, 0); left != 1 {
+				t.Errorf("long=%t: %s left, want almost none", long, left)
+			}
+			bound, cancel := BoundAnswer(ctx)
+			defer cancel()
+			if bound.Err() == nil {
+				t.Errorf("long=%t: the provider may still be asked", long)
+			}
+		}
+	})(t)
+}

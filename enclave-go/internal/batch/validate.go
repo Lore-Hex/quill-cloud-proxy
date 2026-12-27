@@ -187,7 +187,11 @@ func normalizedBody(endpoint, model string, raw json.RawMessage, sealed bool) (j
 	} else {
 		body["model"], _ = json.Marshal(model)
 	}
-	if value, ok := body["stream"]; ok {
+	for name, value := range body {
+		// The routes read names in any case.
+		if !strings.EqualFold(name, "stream") {
+			continue
+		}
 		var stream bool
 		if json.Unmarshal(value, &stream) != nil || stream {
 			return nil, badRequest("streaming is not supported in batches", ".stream", "unsupported_parameter")

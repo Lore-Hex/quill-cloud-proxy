@@ -10,6 +10,8 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/upstreamcert"
 )
 
+// defaultStreamingHTTPTimeout is how long a provider call may take in all. A
+// model's answer may have longer: see streamhttp.WithAnswerLimit.
 const defaultStreamingHTTPTimeout = 10 * time.Minute
 
 func pooledHTTPClient(timeout time.Duration) *http.Client {

@@ -2217,12 +2217,15 @@ func runAuthorizedFusionCallAttempt(
 	if len(options) > 0 && options[0].Model != "" {
 		req.Model = options[0].Model
 	}
+	if gone := refundIfGone(ctx, trGateway, authz, requestStarted, req.Metadata); gone != nil {
+		return fusionCallResult{}, gone
+	}
 	anthropicReq, err := adapter.ToAnthropic(req, req.Model)
 	if err != nil {
 		refundFusionCall(ctx, trGateway, authz, 400, "fusion_adapter_error", requestStarted, req.Metadata)
 		return fusionCallResult{}, err
 	}
-	invokeCtx, cancelInvoke := context.WithCancel(ctx)
+	invokeCtx, cancelInvoke := answerContext(ctx)
 	defer cancelInvoke()
 	if strings.HasPrefix(routeType, "fusion.") {
 		invokeCtx = streamhttp.WithFusionTimeout(invokeCtx)
@@ -2292,6 +2295,9 @@ func runAuthorizedFusionCallAttempt(
 		}
 		return fusionCallResult{}, &fusionModelFallbackError{err: &adapter.AdapterError{Status: 502, Message: "trustedrouter/synth model exceeded unproductive thinking budget", Context: routeType}}
 	}
+	if gone := refundIfGone(ctx, trGateway, authz, requestStarted, req.Metadata); gone != nil {
+		return fusionCallResult{}, gone
+	}
 	providerErr := err
 	// Only orchestration inner calls bill an interrupted generation's metered usage
 	// (their deadlines cancel mid-stream). Other routes on this path, e.g. native
@@ -2314,7 +2320,11 @@ func runAuthorizedFusionCallAttempt(
 		}
 	}
 	if providerErr == nil && validateBeforeSettle != nil {
-		if err := validateBeforeSettle(result); err != nil {
+		err := validateBeforeSettle(result)
+		if gone := refundIfGone(ctx, trGateway, authz, requestStarted, req.Metadata); gone != nil {
+			return fusionCallResult{}, gone
+		}
+		if err != nil {
 			refundFusionCall(ctx, trGateway, authz, statusFromControlPlaneError(err), "fusion_validation_error", requestStarted, req.Metadata)
 			return fusionCallResult{}, err
 		}

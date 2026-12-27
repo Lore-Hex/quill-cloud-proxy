@@ -29,6 +29,10 @@ import (
 
 var cacheTestReceived = time.Date(2026, 12, 5, 15, 0, 0, 0, time.UTC)
 
+// cacheTestIngress is when served requests came in. The end of an answer counts
+// from there too, so it is not in the past.
+var cacheTestIngress = time.Now().UTC().Add(time.Hour)
+
 const (
 	fiveMinuteMarker = `{"type":"ephemeral"}`
 	oneHourMarker    = `{"type":"ephemeral","ttl":"1h"}`
@@ -189,7 +193,7 @@ func TestCacheMarkersAreThoseSent(t *testing.T) {
 func TestAnnotateCacheFailsClosed(t *testing.T) {
 	public := &trustedrouter.Authorization{Model: "m"}
 	reported := &adapter.StreamUsage{InputTokens: 5, CacheReadInputTokens: 3, CacheCreationInputTokens: 4}
-	request := cacheRequestFor(withCacheIngress(context.Background(), cacheTestReceived), nil)
+	request := cacheRequestFor(withRequestReceived(context.Background(), cacheTestReceived), nil)
 	for _, tc := range []struct {
 		name          string
 		reported      *adapter.StreamUsage
@@ -376,7 +380,7 @@ func (c cacheCall) run(t *testing.T, ingress bool) (body, settled string) {
 
 	ctx := t.Context()
 	if ingress {
-		ctx = withCacheIngress(ctx, cacheTestReceived)
+		ctx = withRequestReceived(ctx, cacheTestIngress)
 	}
 	const marked = `[{"type":"text","text":"hi","cache_control":` + fiveMinuteMarker + `}]`
 	req := chatRequest(t, fmt.Sprintf(`{"model":%q,"stream":%t,"stream_options":{"include_usage":%t},"messages":[{"role":"user","content":%s}]}`, model, stream, !c.optOut, marked))
@@ -527,7 +531,7 @@ func withoutCache(t *testing.T, body string, chat bool) (rest string, cache, det
 // A public reply gains usage.cache, a chat reply cache_write_tokens too, and
 // is otherwise main's; what is settled is main's.
 func TestUsageCacheIsAllAPublicReplyGains(t *testing.T) {
-	expires := cacheTestReceived.Add(5 * time.Minute).Format(time.RFC3339)
+	expires := cacheTestIngress.Add(5 * time.Minute).Format(time.RFC3339)
 	n := func(value int) json.Number { return json.Number(fmt.Sprint(value)) }
 	explicit := map[string]any{"status": "hit_and_write", "cached_tokens": n(6081), "cache_write_tokens": n(2000), "mode": "explicit", "ttl_seconds": n(300), "ttl_source": "provider", "estimated_expires_at": expires}
 	implicit := map[string]any{"status": "hit", "cached_tokens": n(1024), "cache_write_tokens": n(0), "mode": "implicit", "ttl_seconds": nil, "ttl_source": nil, "estimated_expires_at": nil}

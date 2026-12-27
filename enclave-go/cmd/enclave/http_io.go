@@ -70,18 +70,34 @@ type responseStatsConn struct {
 	browserCORS   bool
 	keepAlive     bool
 	reusable      bool
+	// lastWrite is when this request may not write any more, if it is set.
+	lastWrite time.Time
 	// Set and consumed synchronously by the connection's serving goroutine.
 	drainCatalogOnClose bool
 	// ignoredParameters is the header-safe list a lenient request dropped. It
 	// is injected into the first response head, like the request ID.
 	ignoredParameters string
+	// charged tells whether the request has been charged for something by now.
+	charged func() bool
+}
+
+func (c *responseStatsConn) deliverBy(end time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.lastWrite = end
 }
 
 func (c *responseStatsConn) Write(p []byte) (int, error) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 	if responseWriteTimeout > 0 {
-		if err := c.Conn.SetWriteDeadline(time.Now().Add(responseWriteTimeout)); err != nil {
+		deadline := time.Now().Add(responseWriteTimeout)
+		c.mu.Lock()
+		if !c.lastWrite.IsZero() && c.lastWrite.Before(deadline) {
+			deadline = c.lastWrite
+		}
+		c.mu.Unlock()
+		if err := c.Conn.SetWriteDeadline(deadline); err != nil {
 			c.DisableResponseReuse()
 			return 0, err
 		}
@@ -181,8 +197,10 @@ func (c *responseStatsConn) BeginRequest(requestID string) {
 	c.requestID = requestID
 	c.browserCORS = false
 	c.ignoredParameters = ""
+	c.charged = nil
 	c.keepAlive = false
 	c.reusable = false
+	c.lastWrite = time.Time{}
 }
 
 // SetIgnoredParameters records the parameters a lenient request dropped so the
@@ -198,6 +216,14 @@ func (c *responseStatsConn) SetIgnoredParameters(dropped []string) {
 	// A cached insufficient-credit reply is replayed before parsing, so it
 	// could not name the dropped parameters. Such a request is not cached.
 	c.billingDenial = nil
+}
+
+// SetCharged tells the errors of this request how to know whether another try
+// would cost something again.
+func (c *responseStatsConn) SetCharged(charged func() bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.charged = charged
 }
 
 func (c *responseStatsConn) SetBrowserCORS(enabled bool) {
@@ -315,6 +341,16 @@ func (w *streamStatsWriter) Write(p []byte) (int, error) {
 		w.writeErr = err
 	}
 	return n, err
+}
+
+// ping writes a comment, to learn whether the client still takes the stream. It
+// is not output, so nothing counts it.
+func (w *streamStatsWriter) ping() error {
+	_, err := io.WriteString(w.w, ": keepalive\n\n")
+	if err != nil && w.writeErr == nil {
+		w.writeErr = err
+	}
+	return err
 }
 
 // ClientWriteErr reports the first failed write to the client, if any.
@@ -918,6 +954,30 @@ func writeProviderError(w io.Writer, status int, message string) {
 // opposite behaviour.
 const shouldRetryHeader = "x-should-retry"
 
+// errorHeaders returns the headers of an answer to w. Those of an error say
+// x-should-retry: false if the request has been charged for something by now, such
+// as the plan of a web search or the choice of a model: another try would cost that
+// again. It counts, too, if the settlement failed and will be repeated.
+func errorHeaders(w io.Writer, status int, headers map[string]string) map[string]string {
+	conn, ok := w.(*responseStatsConn)
+	if !ok || status < 400 {
+		return headers
+	}
+	conn.mu.Lock()
+	charged := conn.charged
+	conn.mu.Unlock()
+	if charged == nil || !charged() {
+		return headers
+	}
+	told := map[string]string{shouldRetryHeader: "false"}
+	for name, value := range headers {
+		if !strings.EqualFold(name, shouldRetryHeader) {
+			told[name] = value
+		}
+	}
+	return told
+}
+
 // writeSpentError reports a failure that happened AFTER a provider produced —
 // and we paid for — a result. Re-sending regenerates it.
 //
@@ -976,7 +1036,7 @@ func writeErrorWithSourceHeaders(w io.Writer, status int, message, source string
 	})
 	fmt.Fprintf(w, "HTTP/1.1 %d %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: %s\r\n",
 		status, statusText(status), len(body), responseConnection(w))
-	for name, value := range extra {
+	for name, value := range errorHeaders(w, status, extra) {
 		if value != "" {
 			fmt.Fprintf(w, "%s: %s\r\n", name, value)
 		}
@@ -1063,7 +1123,7 @@ func writeOpenAIErrorFull(w io.Writer, status int, message, errType, code, param
 	})
 	fmt.Fprintf(w, "HTTP/1.1 %d %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: %s\r\n",
 		status, statusText(status), len(body), responseConnection(w))
-	for name, value := range extra {
+	for name, value := range errorHeaders(w, status, extra) {
 		if name != "" && value != "" && !strings.ContainsAny(name+value, "\r\n") {
 			fmt.Fprintf(w, "%s: %s\r\n", name, value)
 		}
@@ -1162,6 +1222,7 @@ func jsonHead(w io.Writer, status, length int) []byte {
 func writeJSONResponseWithHeaders(w io.Writer, status int, body []byte, headers map[string]string) {
 	fmt.Fprintf(w, "HTTP/1.1 %d %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\n",
 		status, statusText(status), len(body))
+	headers = errorHeaders(w, status, headers)
 	names := make([]string, 0, len(headers))
 	for name := range headers {
 		names = append(names, name)
@@ -1250,6 +1311,7 @@ type chunkedWriter struct {
 	requireCleanComplete bool
 	complete             bool
 	closed               bool
+	broken               error // the connection failed before the end of a chunk
 }
 
 func newChunkedWriter(w io.Writer) *chunkedWriter {
@@ -1262,23 +1324,30 @@ func (c *chunkedWriter) Write(p []byte) (int, error) {
 	if c.closed {
 		return 0, io.ErrClosedPipe
 	}
+	if c.broken != nil {
+		return 0, c.broken
+	}
 	if len(p) == 0 {
 		return 0, nil
 	}
-	if _, err := fmt.Fprintf(c.w, "%x\r\n", len(p)); err != nil {
-		return 0, err
+	if _, c.broken = fmt.Fprintf(c.w, "%x\r\n", len(p)); c.broken != nil {
+		return 0, c.broken
 	}
 	n, err := c.w.Write(p)
 	if err == nil && n != len(p) {
 		err = io.ErrShortWrite
 	}
 	if err != nil {
+		c.broken = err
 		return n, err
 	}
-	if _, err := c.w.Write([]byte("\r\n")); err != nil {
-		return n, err
+	// The client has all of p. It may hang up as soon as p was the last event of
+	// its answer, and then nothing is missing. After any other, it is gone.
+	_, c.broken = c.w.Write([]byte("\r\n"))
+	if bytes.HasSuffix(p, []byte("data: [DONE]\n\n")) {
+		return n, nil
 	}
-	return n, nil
+	return n, c.broken
 }
 
 func (c *chunkedWriter) Close() error {
@@ -1300,6 +1369,10 @@ func (c *chunkedWriter) closeLocked() error {
 			controller.DisableResponseReuse()
 		}
 		return nil
+	}
+	if c.broken != nil {
+		disableResponseReuse(c.w)
+		return c.broken
 	}
 	_, err := c.w.Write([]byte("0\r\n\r\n"))
 	return err
@@ -1463,12 +1536,20 @@ func writeUpstreamError(w io.Writer, route string, err error, authorization *tru
 			detail["type"] = anthropicErrorType(status)
 		}
 	}
+	if gone, code := answerGone(err); gone != nil {
+		// Neither the provider nor the request is at fault.
+		status, detail = gone.Status, map[string]any{"message": gone.Message, "type": "server_error", "code": code, "param": nil, "source": "router", "status": gone.Status}
+		if route == "messages" {
+			detail["type"] = anthropicErrorType(status)
+		}
+		body["error"] = detail
+	}
 	encoded, _ := json.Marshal(body)
 	if circuitErr, ok := providerCircuitOpenFrom(err); ok {
 		writeJSONResponseWithHeaders(w, status, encoded, providerCircuitRetryHeaders(circuitErr))
 		return
 	}
-	writeJSONResponse(w, status, encoded)
+	writeJSONResponseWithHeaders(w, status, encoded, nil)
 }
 
 func publicProviderErrorMessage(
@@ -1550,7 +1631,7 @@ func writeAnthropicErrorWithSourceHeaders(
 	})
 	fmt.Fprintf(w, "HTTP/1.1 %d %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: %s\r\n",
 		status, statusText(status), len(body), responseConnection(w))
-	for name, value := range extra {
+	for name, value := range errorHeaders(w, status, extra) {
 		if value != "" {
 			fmt.Fprintf(w, "%s: %s\r\n", name, value)
 		}

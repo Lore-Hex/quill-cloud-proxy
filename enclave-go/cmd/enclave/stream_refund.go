@@ -38,6 +38,9 @@ func streamRefundCause(err, clientErr error) (int, string) {
 	if clientErr != nil {
 		return 499, "client_write_failed"
 	}
+	if gone, reason := answerGone(err); gone != nil {
+		return gone.Status, reason
+	}
 	status, _ := upstreamErrorResponse(err)
 	return status, failureReason(err)
 }

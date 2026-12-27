@@ -33,6 +33,9 @@ use trustedrouter_maple_pilot::{relay::Relay, serving_policy, ManagedModel, BACK
 use zeroize::Zeroizing;
 
 const REQUEST_LIMIT: usize = 16 * 1024 * 1024;
+/// How long a request may take in all. The gateway ends one itself before this:
+/// after ten minutes, or an hour from its start if its answer may take that long.
+const REQUEST_TIME: Duration = Duration::from_secs(3660);
 type Result<T> = std::result::Result<T, &'static str>;
 
 /// Ends a complete answer on a connection, where there is no exit status. JSON
@@ -288,7 +291,7 @@ impl Upstream for Maple {
     ) -> Result<()> {
         let input = decode(&request)?;
         drop(request);
-        timeout(Duration::from_secs(600), self.relay(input, to))
+        timeout(REQUEST_TIME, self.relay(input, to))
             .await
             .map_err(|_| "request_timeout")
             .and_then(|result| result)

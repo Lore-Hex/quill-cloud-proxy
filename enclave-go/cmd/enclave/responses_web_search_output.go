@@ -316,11 +316,13 @@ func (emitter *responsesWebSearchEmitter) Observe(delta adapter.StreamDelta) {
 	}
 }
 
-func (emitter *responsesWebSearchEmitter) Replay(result adapter.StreamResult) {
+func (emitter *responsesWebSearchEmitter) Replay(result adapter.StreamResult) error {
 	for _, thinking := range result.Thinking {
-		_ = emitter.emitReasoning(thinking.Text)
+		if err := emitter.emitReasoning(thinking.Text); err != nil {
+			return err
+		}
 	}
-	_ = emitter.emitText(result.Text)
+	return emitter.Deliver(result, nil)
 }
 
 func (emitter *responsesWebSearchEmitter) startMessage() error {
@@ -391,8 +393,8 @@ func (emitter *responsesWebSearchEmitter) emitReasoning(text string) error {
 	})
 }
 
-func (emitter *responsesWebSearchEmitter) Finish(outcome responsesWebSearchOutcome) error {
-	text, annotations := ensureWebSearchCitations(outcome.Final.Result.Text, outcome.WebCalls, responseTextConfig(emitter.req))
+func (emitter *responsesWebSearchEmitter) Deliver(result adapter.StreamResult, calls []types.ResponseWebSearchCall) error {
+	text, annotations := ensureWebSearchCitations(result.Text, calls, responseTextConfig(emitter.req))
 	if emitted := emitter.text.String(); strings.HasPrefix(text, emitted) {
 		if err := emitter.emitText(strings.TrimPrefix(text, emitted)); err != nil {
 			return err
@@ -412,10 +414,7 @@ func (emitter *responsesWebSearchEmitter) Finish(outcome responsesWebSearchOutco
 			return err
 		}
 	}
-	for _, call := range outcome.Final.Result.ToolCalls {
-		if call.Name == adapter.TrustedRouterWebSearchFunction {
-			continue
-		}
+	for _, call := range visibleWebSearchToolCalls(result.ToolCalls) {
 		outputIndex := emitter.nextIndex
 		emitter.nextIndex++
 		item := responseFunctionCallStreamingItem(emitter.responseID, outputIndex, call, emitter.req.Response)
@@ -430,6 +429,11 @@ func (emitter *responsesWebSearchEmitter) Finish(outcome responsesWebSearchOutco
 			return err
 		}
 	}
+	return nil
+}
+
+func (emitter *responsesWebSearchEmitter) Finish(outcome responsesWebSearchOutcome) error {
+	text, annotations := ensureWebSearchCitations(outcome.Final.Result.Text, outcome.WebCalls, responseTextConfig(emitter.req))
 	emitter.req.Response.WebSearchCalls = outcome.WebCalls
 	emitter.req.Response.OutputAnnotations = annotations
 	completed := adapter.BuildResponsesObject(

@@ -21,13 +21,22 @@ import (
 // settlement, price or route. A reply only ever gains it, and only beside
 // token counts the reply already carries.
 
-type cacheIngressKey struct{}
+type requestReceivedKey struct{}
 
-// withCacheIngress records when the enclave finished reading the request,
+// withRequestReceived records when the enclave finished reading the request,
 // before authentication, de-identification and other preprocessing. It is
-// used only for usage.cache, never for billing timing.
-func withCacheIngress(ctx context.Context, received time.Time) context.Context {
-	return context.WithValue(ctx, cacheIngressKey{}, received)
+// used for usage.cache and for the end of the answer (limitAnswer), never for
+// billing timing.
+func withRequestReceived(ctx context.Context, received time.Time) context.Context {
+	return context.WithValue(ctx, requestReceivedKey{}, received)
+}
+
+// requestReceived is that time, or now if nobody recorded it.
+func requestReceived(ctx context.Context) time.Time {
+	if received, ok := ctx.Value(requestReceivedKey{}).(time.Time); ok {
+		return received
+	}
+	return time.Now()
 }
 
 // cacheRequest is what usage.cache needs to know of the request. The zero
@@ -40,7 +49,7 @@ type cacheRequest struct {
 }
 
 func cacheRequestFor(ctx context.Context, sent *types.AnthropicMessagesRequest) cacheRequest {
-	received, _ := ctx.Value(cacheIngressKey{}).(time.Time)
+	received, _ := ctx.Value(requestReceivedKey{}).(time.Time)
 	return cacheRequest{received: received, sent: sent}
 }
 
