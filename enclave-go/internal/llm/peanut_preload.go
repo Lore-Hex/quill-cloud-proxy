@@ -40,6 +40,7 @@ func newUnusedPeanut() *unusedPeanut {
 
 func preloadPeanut() {
 	idle := newUnusedPeanut()
+	peanutCPU.idle = func() bool { return idle != nil }
 	peanutCPU.start = func(parent context.Context, input []byte) (*peanutProcess, error) {
 		child := idle
 		idle = nil
