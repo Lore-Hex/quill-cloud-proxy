@@ -9,26 +9,38 @@ import (
 	"mime"
 )
 
-// Fish's streaming writer starts both size fields at placeholders. Only
-// rewrite that exact pair, on a fully buffered 44.1 kHz mono PCM response.
+// finishFishWAV checks a fully buffered 44.1 kHz mono PCM response and gives
+// it its real sizes. Fish's streaming writer leaves placeholders in both size
+// fields, and may put chunks of its own between the format and the audio:
+// since December 2026 there is one, "fshw". Those are kept as Fish sent them.
+// The audio must be the last chunk.
 func finishFishWAV(b []byte) bool {
 	n := len(b)
-	if n <= 44 || n > MaxAudioBytes {
-		return false
-	}
-	length := uint32(n)
-	if n%2 != 0 || string(b[:4]) != "RIFF" ||
-		!bytes.Equal(b[8:40], []byte("WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x44\xac\x00\x00\x88\x58\x01\x00\x02\x00\x10\x00data")) {
+	if n <= 44 || n > MaxAudioBytes || n%2 != 0 || string(b[:4]) != "RIFF" ||
+		!bytes.Equal(b[8:36], []byte("WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x44\xac\x00\x00\x88\x58\x01\x00\x02\x00\x10\x00")) {
 		return false
 	}
 	le := binary.LittleEndian
-	size, data := le.Uint32(b[4:8]), le.Uint32(b[40:44])
-	if size == 0xffffff24 && data == 0xffffff00 {
-		le.PutUint32(b[4:8], length-8)
-		le.PutUint32(b[40:44], length-44)
+	at := 36
+	for at+8 < n && string(b[at:at+4]) != "data" {
+		size := int64(le.Uint32(b[at+4 : at+8]))
+		next := int64(at) + 8 + size + size%2
+		if string(b[at:at+4]) == "fmt " || next >= int64(n) {
+			return false
+		}
+		at = int(next)
+	}
+	audio := at + 8
+	if audio >= n {
+		return false
+	}
+	riffSize, dataSize := b[4:8], b[at+4:audio]
+	if le.Uint32(dataSize) == 0xffffff00 && le.Uint32(riffSize) == 0xffffff00+uint32(audio-8) {
+		le.PutUint32(riffSize, uint32(n-8))
+		le.PutUint32(dataSize, uint32(n-audio))
 		return true
 	}
-	return size == length-8 && data == length-44
+	return le.Uint32(riffSize) == uint32(n-8) && le.Uint32(dataSize) == uint32(n-audio)
 }
 
 // generateContent reports modality breakdowns rather than Interactions steps.
