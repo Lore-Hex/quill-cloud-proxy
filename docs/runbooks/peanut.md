@@ -81,6 +81,11 @@ reap the process; never reassign it. On a lost authorize reply the provisional
 opening is not evidence of delivery. Verify the ordinary cap, continuation,
 settlement and refund checks as well as TTFT.
 
+The worker flushes through the first complete character immediately, then
+flushes groups of four pieces or on the first piece after 8 ms. Token frames,
+length/stop markers and billing counts are unchanged. Compare the first call
+separately from repeat calls, which already overlapped authorization.
+
 The December 25 isolated GCP run saw a 2.33 ms increase in unrelated streaming
 p99 at 50 requests/s versus idle. The operator accepted that measured tradeoff.
 Do not change watchdogs, extrapolate to other loads, or report a production
