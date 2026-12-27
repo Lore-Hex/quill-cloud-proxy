@@ -902,7 +902,8 @@ func classifiedWebSearchError(err error) error {
 // writeResponsesWebSearchFailure renders a failed non-streaming web-search
 // run. A provider circuit refusal keeps the plain chat path's contract (503,
 // Retry-After, x-should-retry). A retry is free only when no model call of
-// this run settled; if one did, x-should-retry: false says so.
+// this run settled; if one did, x-should-retry: false says so. One whose
+// settlement failed may have been charged as well.
 func writeResponsesWebSearchFailure(conn io.Writer, outcome responsesWebSearchOutcome, err error) {
 	if circuitErr, ok := providerCircuitOpenFrom(err); ok {
 		refusal := *circuitErr
@@ -911,7 +912,8 @@ func writeResponsesWebSearchFailure(conn io.Writer, outcome responsesWebSearchOu
 		return
 	}
 	var headers map[string]string
-	if len(outcome.ModelCalls) > 0 {
+	var unsettled *settlementAttemptedError
+	if len(outcome.ModelCalls) > 0 || errors.As(err, &unsettled) {
 		headers = map[string]string{shouldRetryHeader: "false"}
 	}
 	writeResponsesWebSearchError(conn, err, headers)

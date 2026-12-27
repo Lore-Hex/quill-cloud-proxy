@@ -21,13 +21,15 @@ refunded: a streamed one ends with an error event, any other one gets an error
 status.
 
 The provider has 5 minutes to accept the request, or 20 seconds if another one can
-take over. If the answer is not streamed, and for the plan of a web search, the
-first words or readable thoughts have to come within that time too: a sign that
-the provider is still working is not enough.
+take over. If the answer is not streamed, and for both model calls of a web search
+even if it is, the provider also has to say something within that time that the
+gateway passes on. That is mostly the first word or readable thought. A comment in
+the provider's stream is not enough, but a ping of Anthropic's is.
 
 A refund is sent once, as before. If it does not get through, the hold ends by
-itself. Only the streams of `/v1/chat/completions` and `/v1/responses` that are
-one model call keep such a refund in the retry queue.
+itself. Three kinds of refund are repeated, as before: those of `/v1/chat/completions`
+and `/v1/responses` streams that are one model call, those of the model selection
+of Polyphemus, and those of later attempts at an item of a sealed batch.
 
 A client that is not streaming gets that time only while it is connected. From
 minute 10 on, the gateway looks at the connection four times a second and once

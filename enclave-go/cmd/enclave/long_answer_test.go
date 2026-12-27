@@ -146,6 +146,7 @@ type slowLedger struct {
 	check       time.Duration // how long checking a key takes
 	ack         time.Duration // and answering an authorization
 	bill        time.Duration // and settling
+	billLost    bool          // the answer to a settlement does not arrive
 	refundsFail bool          // and leave the hold open
 }
 
@@ -197,6 +198,9 @@ func slowGateway(*testing.T) (*trustedrouter.Client, *slowLedger) {
 		case "/internal/gateway/settle":
 			ledger.close(body["authorization_id"], "settle")
 			time.Sleep(ledger.bill)
+			if ledger.billLost {
+				return nil, errors.New("the connection is lost")
+			}
 			data = map[string]any{"settled": true, "generation_id": "gen", "cost_microdollars": 12345, "model": "anthropic/claude-haiku-4.5", "provider": "anthropic"}
 		case "/internal/gateway/refund":
 			ledger.close(body["authorization_id"], fmt.Sprintf("refund %v %v", body["error_status"], body["error_type"]))
@@ -495,6 +499,8 @@ func TestClientThatHangsUpRightAfterAnEvent(t *testing.T) {
 		{"last, no reason to stop", "/v1/messages", messages, slowProvider{words: 3, edits: []string{`"stop_reason":"end_turn"`, `"stop_reason":null`}}, "message_stop", 2, 4 * time.Minute, "settle"},
 		{"last, no space in the event before", "/v1/messages", messages, slowProvider{words: 3, edits: []string{"event: message_delta", "event:message_delta"}}, "message_stop", 2, 4 * time.Minute, "settle"},
 		{"last, no frame", "/v1/messages", messages, slowProvider{words: 3, edits: []string{"event: message_start", "event: ping", `"type":"message_start"`, `"type":"ping"`, `"stop_reason":"end_turn"`, `"stop_reason":null`}}, "message_stop", 2, 4 * time.Minute, "settle"},
+		{"text before the bill", "/v1/chat/completions", chat + search, slowProvider{words: 3}, "word ", 3, 4 * time.Minute, "refund 499 client_closed"},
+		{"text before the bill", "/v1/responses", `"input":"hi"` + search, slowProvider{words: 3}, "word ", 3, 4 * time.Minute, "refund 499 client_closed"},
 		{"function before the bill", "/v1/chat/completions", chat + `,"tools":[{"type":"web_search"},{"type":"function","function":{"name":"get_weather"}}]`, slowProvider{asks: true}, "Oslo", 1, time.Minute, "refund 499 client_closed"},
 		{"function before the bill", "/v1/responses", `"input":"hi","tools":[{"type":"web_search"},{"type":"function","name":"get_weather"}]`, slowProvider{asks: true}, "Oslo", 1, time.Minute, "refund 499 client_closed"},
 		{"function after a search, before the bill", "/v1/chat/completions", chat + `,"tools":[{"type":"web_search"},{"type":"function","function":{"name":"get_weather"}}]`, slowProvider{asks: true, after: []*slowProvider{{plans: true}}}, "Oslo", 1, time.Minute, "settle, refund 499 client_closed"},
@@ -957,6 +963,7 @@ func TestWebSearchAnswersThatTakeLongerThanTenMinutes(t *testing.T) {
 			plan, answer *slowProvider
 			search       websearch.Client
 			ack, bill    time.Duration // of each authorization and settlement
+			billLost     bool
 			leaves       time.Duration
 			unwatched    bool
 			looked       bool          // the gateway sees at once that the client of a stream has left
@@ -1014,6 +1021,7 @@ func TestWebSearchAnswersThatTakeLongerThanTenMinutes(t *testing.T) {
 			{name: "whole, client leaves just before the end", plan: &slowProvider{words: 7}, answer: &slowProvider{words: 9, pause: 60010 * time.Millisecond}, leaves: 18*time.Minute + 50*time.Millisecond, planned: 8 * time.Minute, ends: 10 * 60010 * time.Millisecond, took: 18*time.Minute + 100*time.Millisecond, billing: "settle, refund 499 client_closed"},
 			{name: "whole, client cannot be watched", answer: &slowProvider{words: 45, limit: time.Hour}, unwatched: true, ends: 10 * time.Minute, took: 10 * time.Minute, billing: "refund 504 client_unwatched"},
 			{name: "whole, client cannot be watched after a search", plan: &slowProvider{words: 4}, answer: &slowProvider{words: 45, limit: time.Hour}, unwatched: true, planned: 5 * time.Minute, ends: 5 * time.Minute, took: 10 * time.Minute, billing: "settle, refund 504 client_unwatched"},
+			{name: "whole, bill of the plan is lost", plan: &slowProvider{words: 10}, answer: &slowProvider{}, billLost: true, planned: 11 * time.Minute, took: 11 * time.Minute, billing: "settle"},
 			{name: "whole, one hour in all", plan: &slowProvider{words: 19}, answer: &slowProvider{words: 45}, planned: 20 * time.Minute, ends: 40 * time.Minute, took: time.Hour, billing: "settle, refund 502 provider_error"},
 			{name: "whole within ten minutes, client cannot be watched", plan: &slowProvider{words: 2}, answer: &slowProvider{words: 5}, unwatched: true, planned: 3 * time.Minute, ends: 6 * time.Minute, took: 9 * time.Minute, billing: "settle, settle"},
 		} {
@@ -1037,7 +1045,7 @@ func TestWebSearchAnswersThatTakeLongerThanTenMinutes(t *testing.T) {
 					provider = &searchingProvider{&plan, &answer}
 				}
 				gateway, ledger := slowGateway(t)
-				ledger.ack, ledger.bill = tt.ack, tt.bill
+				ledger.ack, ledger.bill, ledger.billLost = tt.ack, tt.bill, tt.billLost
 				body := api.body
 				if tt.unthought {
 					body += api.unthought
