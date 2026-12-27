@@ -15,7 +15,7 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/llm"
 )
 
-const tokenHub = "https://tokenhub-intl.tencentcloudmaas.com/v1/wand/"
+const wandBaseURL = "https://tokenhub-intl.tencentcloudmaas.com/v1/wand/"
 const tencentVideoOrigin = "aigc-output-video-hk-1326893053.cos.ap-hongkong.myqcloud.com"
 const vegaVideoOrigin = "wandagentworker-singapore-1326893053.cos.ap-singapore.myqcloud.com"
 
@@ -143,7 +143,7 @@ func (c *tencentClient) request(ctx context.Context, path string, body map[strin
 		method = http.MethodPost
 		reader = bytes.NewReader(raw)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, tokenHub+path, reader)
+	req, err := http.NewRequestWithContext(ctx, method, wandBaseURL+path, reader)
 	if err != nil {
 		return err
 	}

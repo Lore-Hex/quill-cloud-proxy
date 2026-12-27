@@ -344,7 +344,7 @@ func TestModelsJSONIsTruthfulAboutProviderPrivacy(t *testing.T) {
 	if err := json.Unmarshal(body, &payload); err != nil {
 		t.Fatal(err)
 	}
-	wantCount := 21
+	wantCount := 38
 	if falMediaAvailable {
 		wantCount++
 	}

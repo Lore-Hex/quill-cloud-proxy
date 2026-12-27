@@ -39,7 +39,7 @@ func TestTencentVideoBoundAndMeter(t *testing.T) {
 			servedID := "sample"
 			c := newTencentClient("fixture", &http.Client{Transport: bytePlusTestTransport(func(request *http.Request) (*http.Response, error) {
 				_, path := p.path(n)
-				if request.Method != "GET" || request.Header.Get("Authorization") != "Bearer fixture" || request.URL.String() != tokenHub+path+"sample" {
+				if request.Method != "GET" || request.Header.Get("Authorization") != "Bearer fixture" || request.URL.String() != wandBaseURL+path+"sample" {
 					t.Fatal("unexpected request")
 				}
 				link := "https://" + host + "/out.mp4"
