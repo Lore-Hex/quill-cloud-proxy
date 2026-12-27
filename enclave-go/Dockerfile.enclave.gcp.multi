@@ -40,6 +40,21 @@ ADD --checksum=sha256:21033e7b9a99a49227f02363c850c1f4ef27668110a044a3f59472c9b1
 RUN tar xzf llama.tar.gz && LD_LIBRARY_PATH=/src/llama-b13636 ./llama-b13636/llama-quantize source.gguf peanut.gguf Q4_0 1 \
     && echo '8e95e38ca520c80737c5a3237abb1d5cce378c335c867875de7f7b0ca1420d02  peanut.gguf' | sha256sum -c -
 
+# Superintelligence needs BlockAttnRes. Keep its fork out of Peanut.
+FROM mirror.gcr.io/library/golang:1.26.12-bookworm@sha256:3b99e9aac875be108f84977411858dff8155b1ee26f154a4c025139f7b3353ff AS walnut-build
+WORKDIR /src
+RUN apt-get update && apt-get install -y --no-install-recommends cmake
+ADD --checksum=sha256:1dd15c76981857b429ceadc948d6921386fd8709eaade2432ab125654d75ed8a https://codeload.github.com/CyberTofue/llama.cpp/tar.gz/05b0251a47c0bfb660ed71246c789eb80cdaadfa llama.tar.gz
+RUN tar xzf llama.tar.gz --strip-components=1 && cmake -B build -DCMAKE_BUILD_TYPE=Release \
+    -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF -DBUILD_SHARED_LIBS=OFF -DLLAMA_BUILD_COMMON=OFF \
+    -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=OFF \
+    && cmake --build build -j4 --target llama
+COPY peanut/worker.cpp peanut/utf8.h ./
+RUN g++ -DWALNUT -std=c++17 -O2 -Iinclude -Iggml/include -static -s -Wl,--build-id=none -o /walnut worker.cpp \
+    -Wl,--start-group $(find build -name '*.a' | sort) -Wl,--end-group -lpthread -ldl \
+    && ! readelf -l /walnut | grep -q INTERP
+ADD --chmod=0444 --checksum=sha256:9d826d3e620ebff1f0a158f1ba787153ff40a552f8b5ff2a5f4c1ea3acd310b8 https://huggingface.co/plasmova/Superintelligence-1-GGUF/resolve/4d083ae48965e014b7b140615ef62cb32f1201ad/Superintelligence-1-Q8_0.gguf /walnut.gguf
+
 FROM mirror.gcr.io/library/golang:1.26.12-bookworm@sha256:3b99e9aac875be108f84977411858dff8155b1ee26f154a4c025139f7b3353ff AS peanut-build
 WORKDIR /src
 RUN apt-get update && apt-get install -y --no-install-recommends cmake
@@ -150,6 +165,10 @@ RUN node model.mjs && npm test && sh rootfs.sh
 
 FROM scratch
 COPY --from=peanut-build /peanut /peanut
+COPY --from=walnut-build /walnut /walnut
+COPY --from=walnut-build /walnut.gguf /walnut.gguf
+COPY --from=walnut-build /src/LICENSE /licenses/llama.cpp-walnut-MIT.txt
+COPY peanut/LICENSE.apache peanut/NOTICE.walnut /licenses/walnut/
 COPY --from=peanut-build /src/LICENSE /licenses/llama.cpp-MIT.txt
 COPY --from=peanut-weights /src/peanut.gguf /peanut.gguf
 COPY peanut/LICENSE.apache peanut/NOTICE.vertex /licenses/peanut/

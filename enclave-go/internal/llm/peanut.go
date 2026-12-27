@@ -21,10 +21,11 @@ import (
 
 var (
 	peanutEnabled    bool // set only at measured GCP startup, before listeners
+	walnutEnabled    bool
 	peanutSlot       = make(chan struct{}, 1)
 	errPeanut        = errors.New("local inference unavailable")
-	errPeanutContext = &upstreamerror.Error{Status: 400, Body: "Peanut requires prompt and output to fit in 2048 tokens"}
-	errPeanutInput   = &upstreamerror.Error{Status: 400, Body: "Peanut accepts text chat with max_tokens from 1 to 1024"}
+	errPeanutContext = &upstreamerror.Error{Status: 400, Body: "Local inference requires prompt and output to fit in 2048 tokens"}
+	errPeanutInput   = &upstreamerror.Error{Status: 400, Body: "Local inference accepts text chat with max_tokens from 1 to 1024"}
 )
 
 func peanutInput(req *qtypes.OpenAIChatRequest) ([]byte, int, error) {
@@ -44,6 +45,10 @@ func peanutInput(req *qtypes.OpenAIChatRequest) ([]byte, int, error) {
 	}
 	var prompt bytes.Buffer
 	prompt.Write(make([]byte, 8))
+	walnut := req.Model == trustedrouter.WalnutModel
+	if walnut {
+		prompt.WriteString("<|system|>Reasoning effort: none<|end|>")
+	}
 	for _, m := range req.Messages {
 		if (m.Role != "system" && m.Role != "user" && m.Role != "assistant") || len(m.ToolCalls) > 0 || m.ToolCallID != "" {
 			return nil, 0, errPeanutInput
@@ -52,12 +57,23 @@ func peanutInput(req *qtypes.OpenAIChatRequest) ([]byte, int, error) {
 		if !ok || len(text) > 32768 || strings.Contains(text, "<|") || !utf8.ValidString(text) {
 			return nil, 0, errPeanutInput
 		}
-		prompt.WriteString("<|im_start|>" + m.Role + "\n" + text + "<|im_end|>\n")
+		if walnut {
+			if strings.Contains(text, "<think>") || strings.Contains(text, "</think>") {
+				return nil, 0, errPeanutInput
+			}
+			prompt.WriteString("<|" + m.Role + "|>" + text + "<|end|>")
+		} else {
+			prompt.WriteString("<|im_start|>" + m.Role + "\n" + text + "<|im_end|>\n")
+		}
 		if prompt.Len() > 32768 {
 			return nil, 0, errPeanutContext
 		}
 	}
-	prompt.WriteString("<|im_start|>assistant\n")
+	if walnut {
+		prompt.WriteString("<|assistant|><think></think>")
+	} else {
+		prompt.WriteString("<|im_start|>assistant\n")
+	}
 	buf := prompt.Bytes()
 	size := len(buf) - 8
 	if size <= 0 || size > 32768 {
@@ -72,15 +88,22 @@ func peanutInput(req *qtypes.OpenAIChatRequest) ([]byte, int, error) {
 }
 
 func invokePeanut(ctx context.Context, req *qtypes.OpenAIChatRequest, out io.Writer, o InvokeOptions) error {
-	if !peanutEnabled || req == nil || req.Model != trustedrouter.PeanutModel || len(req.Models) != 0 ||
-		!trustedrouter.PeanutIdentity(o.Provider, o.Model, o.UpstreamModel, o.EndpointID, o.UsageType) || o.ProviderAPIKey != "" {
+	if !peanutEnabled || req == nil || req.Model != o.Model || len(req.Models) != 0 ||
+		!trustedrouter.LocalIdentity(o.Provider, o.Model, o.UpstreamModel, o.EndpointID, o.UsageType) || o.ProviderAPIKey != "" {
 		return errPeanut
+	}
+	cpu := &peanutCPU
+	if req.Model == trustedrouter.WalnutModel {
+		if !walnutEnabled {
+			return errPeanut
+		}
+		cpu = &walnutCPU
 	}
 	input, limit, err := peanutInput(req)
 	if err != nil {
 		return err
 	}
-	job, err := peanutCPU.claim(ctx, input)
+	job, err := cpu.claim(ctx, input)
 	if err != nil {
 		return err
 	}
@@ -103,13 +126,28 @@ func invokePeanut(ctx context.Context, req *qtypes.OpenAIChatRequest, out io.Wri
 	if err := writeAnthropicStop(out, reason, usage, nil, nil, nil); err != nil {
 		return err
 	}
-	peanutCPU.remember(ctx)
+	if cpu == &peanutCPU {
+		peanutCPU.remember(ctx)
+	}
 	return nil
 }
 
 func startPeanut(ctx context.Context, input []byte) (*peanutProcess, error) {
+	return startLocal(ctx, input, false)
+}
+
+func startWalnut(ctx context.Context, input []byte) (*peanutProcess, error) {
+	return startLocal(ctx, input, true)
+}
+
+func startLocal(ctx context.Context, input []byte, walnut bool) (*peanutProcess, error) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	cmd := exec.CommandContext(ctx, "/peanut")
+	var cmd *exec.Cmd
+	if walnut {
+		cmd = exec.CommandContext(ctx, "/walnut")
+	} else {
+		cmd = exec.CommandContext(ctx, "/peanut")
+	}
 	cmd.Env = []string{}
 	cmd.Stdin = bytes.NewReader(input)
 	stdout, err := cmd.StdoutPipe()

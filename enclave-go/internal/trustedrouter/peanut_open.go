@@ -100,7 +100,7 @@ func (o *opening) bind(a *Authorization, payload []byte, nonce string, ack json.
 	var proof openProof
 	digest := sha256.Sum256(payload)
 	if a == nil || a.AuthorizationID == "" || a.IdempotentReplay || a.InvocationNonce != nonce || a.CreditReservationID == "" || !a.StageD.Eligible ||
-		a.CapMicro <= 0 || a.Model != PeanutModel || !validPeanutAuthorization(a) ||
+		a.CapMicro <= 0 || a.Model != PeanutModel || !validLocalAuthorization(a) ||
 		o.proof != nil || len(nonce) != 32 || json.Unmarshal(ack, &proof) != nil ||
 		!proof.Accepted || proof.Seq != 1 || proof.Endpoint != PeanutEndpoint ||
 		proof.StartedAtMS != o.offer.StartedAtMS || proof.Digest != hex.EncodeToString(digest[:]) || proof.Nonce != nonce ||
