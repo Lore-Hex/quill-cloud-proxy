@@ -50,6 +50,11 @@ func (c *openAICompatibleClient) InvokeEmbedding(
 	if option.Provider != "" {
 		provider = normalizeDirectProvider(option.Provider)
 	}
+	if c.provider == "tencent" || provider == "tencent" {
+		if provider != c.provider || req == nil || req.Model != option.Model || option.Model != "tencent/"+option.UpstreamModel {
+			return nil, fmt.Errorf("llm/tencent: embedding route mismatch")
+		}
+	}
 	if c.provider == "phala" || provider == "phala" {
 		return nil, errPhalaACI
 	}
@@ -139,11 +144,21 @@ func invokeOpenAICompatibleEmbeddings(
 	if err != nil {
 		return nil, err
 	}
+	path := "/embeddings"
+	if provider == "tencent" {
+		if baseURL != directBaseURL("tencent") {
+			return nil, fmt.Errorf("llm/tencent: invalid embedding endpoint")
+		}
+		path, err = prepareKinfraEmbedding(req, upstreamModel, payload)
+		if err != nil {
+			return nil, err
+		}
+	}
 	bodyBytes, err := json.Marshal(payload)
 	if err != nil {
 		return nil, fmt.Errorf("llm/%s: marshal body: %w", provider, err)
 	}
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/embeddings", bytes.NewReader(bodyBytes))
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+path, bytes.NewReader(bodyBytes))
 	if err != nil {
 		return nil, err
 	}
@@ -156,11 +171,19 @@ func invokeOpenAICompatibleEmbeddings(
 	if provider == "fireworks" {
 		httpc = fireworksFixedClient(httpc)
 	}
+	if provider == "tencent" {
+		fixed := *httpc
+		fixed.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		httpc = &fixed
+	}
 	resp, err := httpc.Do(httpReq)
 	if err != nil {
 		return nil, fmt.Errorf("llm/%s: invoke: %w", provider, err)
 	}
 	defer resp.Body.Close()
+	if provider == "tencent" {
+		return decodeKinfraEmbedding(resp, req, upstreamModel)
+	}
 	if resp.StatusCode != http.StatusOK {
 		if provider == "privatemode" {
 			return nil, privatemodeResponseError(resp)
