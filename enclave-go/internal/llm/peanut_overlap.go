@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"strings"
 	"sync"
 	"time"
 
@@ -33,14 +34,16 @@ type peanutPending struct {
 }
 
 // The digest is the gateway's credential + routing-policy digest, not a
-// credential or a reusable authorization. One completed local generation
-// earns at most one short head start on the same gateway. Never queue work.
+// credential or a reusable authorization. Successful local generations earn
+// a single repeat start; first calls share a separate per-gateway budget.
 type peanutScheduler struct {
-	mu      sync.Mutex
-	policy  string
-	expires time.Time
-	pending *peanutPending
-	start   func(context.Context, []byte) (*peanutProcess, error)
+	mu       sync.Mutex
+	policy   string
+	expires  time.Time
+	nextCold time.Time
+	idle     func() bool // only inspect after acquiring peanutSlot
+	pending  *peanutPending
+	start    func(context.Context, []byte) (*peanutProcess, error)
 }
 
 var peanutCPU = peanutScheduler{start: startPeanut}
@@ -58,7 +61,24 @@ func (*multiClient) PreparePeanut(ctx context.Context, req *qtypes.OpenAIChatReq
 	if err != nil || len(input) > 2048 {
 		return ctx, func() {}
 	}
-	return peanutCPU.prepare(ctx, policy, input)
+	return peanutCPU.prepare(ctx, policy, input, len(input) <= 1024 && peanutColdEligible(req.Provider))
+}
+
+// Only the local, managed text route can use the idle worker. Leave requests
+// with placement, pricing, or other routing constraints to normal admission.
+func peanutColdEligible(p *qtypes.ProviderRouting) bool {
+	if p == nil {
+		return true
+	}
+	for _, usage := range []string{p.Usage, p.UsageType, p.Billing} {
+		if usage != "" && !strings.EqualFold(usage, "credits") {
+			return false
+		}
+	}
+	return (len(p.Only) == 0 || len(p.Only) == 1 && strings.EqualFold(p.Only[0], "hixtube")) &&
+		len(p.Order) == 0 && len(p.Ignore) == 0 && len(p.Quantizations) == 0 &&
+		p.Jurisdiction == "" && p.Country == "" && p.ProviderCountry == "" && p.HeadquartersCountry == "" &&
+		len(p.MaxPrice) == 0 && len(p.Options) == 0
 }
 
 func (s *peanutScheduler) remember(ctx context.Context) {
@@ -69,12 +89,17 @@ func (s *peanutScheduler) remember(ctx context.Context) {
 	}
 }
 
-func (s *peanutScheduler) prepare(ctx context.Context, policy string, input []byte) (context.Context, func()) {
+func (s *peanutScheduler) prepare(ctx context.Context, policy string, input []byte, coldEligible bool) (context.Context, func()) {
 	r := &peanutRequest{policy: policy}
 	next := context.WithValue(ctx, peanutRequestKey{}, r)
-	s.mu.Lock()
+	// Never delay authorization behind another request reaping a worker.
+	if ctx.Err() != nil || !s.mu.TryLock() {
+		return next, func() {}
+	}
 	defer s.mu.Unlock()
-	if policy != s.policy || !time.Now().Before(s.expires) || ctx.Err() != nil {
+	now := time.Now()
+	repeat := policy == s.policy && now.Before(s.expires)
+	if !repeat && (!coldEligible || s.idle == nil || now.Before(s.nextCold)) {
 		return next, func() {}
 	}
 	select {
@@ -82,7 +107,17 @@ func (s *peanutScheduler) prepare(ctx context.Context, policy string, input []by
 	default:
 		return next, func() {}
 	}
-	s.policy = ""
+	if repeat {
+		s.policy = ""
+	} else {
+		if !s.idle() {
+			<-peanutSlot
+			return next, func() {}
+		}
+		// Consume before start, even on failure. Rotating keys or changing
+		// policies cannot obtain more than one 250 ms preview per 10 s.
+		s.nextCold = now.Add(10 * time.Second)
+	}
 	job, err := s.start(ctx, input)
 	if err != nil {
 		<-peanutSlot
