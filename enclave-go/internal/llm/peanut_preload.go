@@ -21,6 +21,10 @@ type unusedPeanut struct {
 func newUnusedPeanut() *unusedPeanut {
 	cmd := exec.Command("/peanut")
 	cmd.Env = []string{}
+	return launchPeanut(cmd)
+}
+
+func launchPeanut(cmd *exec.Cmd) *unusedPeanut {
 	in, err := cmd.StdinPipe()
 	if err != nil {
 		return nil
@@ -39,9 +43,13 @@ func newUnusedPeanut() *unusedPeanut {
 }
 
 func preloadPeanut() {
-	idle := newUnusedPeanut()
-	peanutCPU.idle = func() bool { return idle != nil }
-	peanutCPU.start = func(parent context.Context, input []byte) (*peanutProcess, error) {
+	peanutCPU.preload(newUnusedPeanut)
+}
+
+func (s *peanutScheduler) preload(spawn func() *unusedPeanut) {
+	idle := spawn()
+	s.idle = func() bool { return idle != nil }
+	s.start = func(parent context.Context, input []byte) (*peanutProcess, error) {
 		child := idle
 		idle = nil
 		if child == nil {
@@ -49,21 +57,39 @@ func preloadPeanut() {
 		}
 		ctx, cancel := context.WithTimeout(parent, 15*time.Second)
 		stop := context.AfterFunc(ctx, func() { _ = child.cmd.Process.Kill() })
+		// Leave both siblings to prompt evaluation first. Then load one clean
+		// replacement while authorization or a long decode is still in flight.
+		// A fast completion or cancellation never waits for this head start.
 		sent := make(chan error, 1)
+		spare := make(chan *unusedPeanut, 1)
+		var refill *time.Timer
 		go func() {
 			n, err := child.in.Write(input)
 			if n != len(input) && err == nil {
 				err = io.ErrShortWrite
 			}
-			sent <- errors.Join(err, child.in.Close())
+			err = errors.Join(err, child.in.Close())
+			if err == nil {
+				refill = time.AfterFunc(35*time.Millisecond, func() { spare <- spawn() })
+			}
+			sent <- err
 		}()
 		wait := func() error {
 			writeErr := <-sent
-			err := child.cmd.Wait()
+			err := errors.Join(writeErr, child.cmd.Wait())
 			stop()
-			err = errors.Join(err, writeErr)
-			if err == nil || ctx.Err() != nil {
-				idle = newUnusedPeanut()
+			reuseSlot := err == nil || ctx.Err() != nil
+			if refill != nil && !refill.Stop() {
+				// Only publish the spare after its predecessor is reaped.
+				idle = <-spare
+				if !reuseSlot && idle != nil {
+					_ = idle.in.Close()
+					_ = idle.cmd.Process.Kill()
+					_ = idle.cmd.Wait()
+					idle = nil
+				}
+			} else if reuseSlot {
+				idle = spawn()
 			}
 			return err
 		}
