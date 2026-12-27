@@ -118,7 +118,11 @@ type webSearchEmitter interface {
 	SearchStarted(index int, callID, query string) error
 	SearchCompleted(index int, call types.ResponseWebSearchCall) error
 	Observe(delta adapter.StreamDelta)
+	// Replay writes an answer that was not observed.
 	Replay(result adapter.StreamResult) error
+	// Deliver writes what an observed answer has besides: the end of its text
+	// and the calls of the caller's functions. It comes before the settlement.
+	Deliver(result adapter.StreamResult, calls []types.ResponseWebSearchCall) error
 }
 
 type liveResponsesWebSearchModelRunner struct {
@@ -411,8 +415,10 @@ func executeResponsesWebSearch(
 	pinWebSearchContinuation(finalReq, planner)
 	finalReq.Metadata = webSearchStageMetadata(finalReq.Metadata, "final")
 	observer := adapter.StreamObserver(nil)
+	var deliver func(adapter.StreamResult) error
 	if emitter != nil {
 		observer = emitter.Observe
+		deliver = func(result adapter.StreamResult) error { return emitter.Deliver(result, webCalls) }
 	}
 	final, err := runner.Run(
 		ctx,
@@ -420,7 +426,7 @@ func executeResponsesWebSearch(
 		routeType+".final",
 		rootID+":web-search:final",
 		observer,
-		nil,
+		deliver,
 		emitter != nil,
 	)
 	// The continuation is authorized for the model that served the planner,
@@ -909,6 +915,10 @@ func writeResponsesWebSearchFailure(conn io.Writer, outcome responsesWebSearchOu
 }
 
 func writeResponsesWebSearchError(conn io.Writer, err error) {
+	if gone, _ := answerGone(err); gone != nil {
+		writeUpstreamError(conn, "web_search", err, nil)
+		return
+	}
 	var adapterErr *adapter.AdapterError
 	if errors.As(err, &adapterErr) {
 		writeAdapterOpenAIError(conn, adapterErr)

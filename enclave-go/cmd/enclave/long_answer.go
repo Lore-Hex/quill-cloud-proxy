@@ -32,6 +32,17 @@ var (
 	errClientUnwatched = &adapter.AdapterError{Status: 504, Message: "the answer took longer than ten minutes, and the connection does not tell whether anyone still waits"}
 )
 
+// answerGone returns the one of these that err is, and its code, or nil.
+func answerGone(err error) (*adapter.AdapterError, string) {
+	switch {
+	case errors.Is(err, errClientLeft):
+		return errClientLeft, "client_closed"
+	case errors.Is(err, errClientUnwatched):
+		return errClientUnwatched, "client_unwatched"
+	}
+	return nil, ""
+}
+
 // answerWatch knows whether the client of a request is gone. That ends the work
 // for the answer (answerContext) but never a call about the bill: a hold whose
 // authorization was broken off could not be given back.
@@ -121,6 +132,9 @@ func answerContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	unlink := func() bool { return true }
 	if watch := answerWatchFrom(ctx); watch != nil {
 		unlink = context.AfterFunc(watch.gone, cancel)
+		if watch.gone.Err() != nil {
+			cancel() // now, and not when AfterFunc gets to it
+		}
 	}
 	return limited, func() {
 		unlink()
@@ -146,12 +160,16 @@ func refundIfGone(ctx context.Context, gateway *trustedrouter.Client, auth *trus
 	if gone == nil {
 		return nil
 	}
-	status, reason := 499, "client_closed"
-	if errors.Is(gone, errClientUnwatched) {
-		status, reason = 504, "client_unwatched"
-	}
-	refundFailedStream(ctx, gateway, auth, requestLogID, status, reason, time.Since(started).Seconds(), metadata)
+	refund, reason := answerGone(gone)
+	refundFailedStream(ctx, gateway, auth, requestLogID, refund.Status, reason, time.Since(started).Seconds(), metadata)
 	return gone
+}
+
+// refundIsRepeated tells whether a refund that fails is sent again. Few answers
+// take ten minutes, so those that fail then do not crowd the queue, and their
+// callers have waited enough for their credit. Batch items are not repeated here.
+func refundIsRepeated(ctx context.Context) bool {
+	return answerWatchFrom(ctx) != nil && !isBatchExecutionContext(ctx) && time.Since(requestReceived(ctx)) >= unwatchedAnswer
 }
 
 // streamWebSearch returns what the reply to a streamed web search is written to.

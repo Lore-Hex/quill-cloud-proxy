@@ -15,14 +15,17 @@ gateway has received the request. It holds for all attempts of the request
 together, whatever a provider's own client allows. The hold on the caller's
 credit lasts 2 hours. An answer that runs into either limit fails and is
 refunded: a streamed one ends with an error event, any other one gets an error
-status.
+status. If a refund for a request that has run for 10 minutes or more does not
+get through, it is sent again, as every refund for a plain stream is. Other failed
+refunds leave the hold to end by itself.
 
 A client that is not streaming gets that time only while it is connected. From
 minute 10 on, the gateway looks at the connection four times a second and once
 more before it bills the answer. If the client has closed it, the gateway stops
 the provider and refunds the request (`499 client_closed`), so nobody pays for an
 answer that came after they had given up. If the connection cannot be looked at,
-the request fails and is refunded (`504 client_unwatched`). As before, an answer
+the request fails and is refunded (`504 client_unwatched`). Both are the `code`
+of the error, whose `source` is `router`. As before, an answer
 that is ready within 10 minutes is charged even if its client has left. A client
 that leaves after that last look, while the answer is billed and sent, is charged
 too. Most client libraries stop waiting after 10 minutes unless told otherwise,
@@ -42,7 +45,9 @@ later call fails or the client leaves during it. No call begins once the client
 is known to be gone or the time is over. A streamed search sends its status 200
 and first events before anything is authorized, so a refusal arrives as an error
 event. Comments keep the stream alive while the model plans, and tell the gateway
-when the client is gone.
+when the client is gone. The text of an answer and its calls of the caller's
+functions are written before the model call that made them is billed. Citations
+of a chat, usage and the last event follow.
 
 Claude's own web search on `/v1/messages` is one call to the provider. The
 searches that it makes are known, and billed, only at its end. So the gateway
@@ -62,8 +67,11 @@ they may take.
 
 ## Response headers
 
-Except for a streamed web search (above), HTTP 200 is not sent before
-authorization, route acceptance and any required initial usage heartbeat succeed. This preserves meaningful HTTP failures.
+HTTP 200 is not sent before authorization, route acceptance and any required
+initial usage heartbeat succeed. This preserves meaningful HTTP failures. It does
+not hold for streams that consist of several model calls: a web search (above) and
+the fusion, advisor, subagent and combo models. They send their status 200 first
+and tell a refusal or failure of a model call in the stream.
 Legacy upstreams that do not signal acceptance still release headers on their
 first event. Keepalives cannot repair a failed TCP/TLS handshake or upload.
 

@@ -1294,10 +1294,13 @@ func (c *chunkedWriter) Write(p []byte) (int, error) {
 	if err != nil {
 		return n, err
 	}
-	// The client has all of p, so p was written, also if nothing can follow. A
-	// client may hang up as soon as it has read the last event of its answer.
+	// The client has all of p. It may hang up as soon as p was the last event of
+	// its answer, and then nothing is missing. After any other, it is gone.
 	_, c.broken = c.w.Write([]byte("\r\n"))
-	return n, nil
+	if bytes.HasSuffix(p, []byte("data: [DONE]\n\n")) {
+		return n, nil
+	}
+	return n, c.broken
 }
 
 func (c *chunkedWriter) Close() error {
@@ -1485,6 +1488,14 @@ func writeUpstreamError(w io.Writer, route string, err error, authorization *tru
 		if detail["type"] == "provider_error" {
 			detail["type"] = anthropicErrorType(status)
 		}
+	}
+	if gone, code := answerGone(err); gone != nil {
+		// Neither the provider nor the request is at fault.
+		status, detail = gone.Status, map[string]any{"message": gone.Message, "type": "server_error", "code": code, "param": nil, "source": "router", "status": gone.Status}
+		if route == "messages" {
+			detail["type"] = anthropicErrorType(status)
+		}
+		body["error"] = detail
 	}
 	encoded, _ := json.Marshal(body)
 	if circuitErr, ok := providerCircuitOpenFrom(err); ok {

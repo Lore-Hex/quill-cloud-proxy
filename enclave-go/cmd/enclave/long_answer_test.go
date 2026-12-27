@@ -34,7 +34,8 @@ type slowProvider struct {
 	pause time.Duration // before each word, if not a minute
 	limit time.Duration // of the client, if it is not the usual one
 	other bool          // has a client that is not one of streamhttp's
-	plans bool          // and so ends with a web search
+	plans bool          // ends with a web search
+	asks  bool          // ends with a call of the function get_weather
 	waits time.Duration // before it takes the request
 	calls int
 	ended time.Duration // when the call was over, from its start
@@ -108,6 +109,12 @@ func (b *slowBody) Read(p []byte) (int, error) {
 						`{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"query\":\"news\"}"}}`,
 						`{"type":"content_block_stop","index":1}`)
 				}
+				if b.provider.asks {
+					b.rest += sseEvents(
+						`{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"call_weather","name":"get_weather","input":{}}}`,
+						`{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"city\":\"Oslo\"}"}}`,
+						`{"type":"content_block_stop","index":1}`)
+				}
 				b.rest += sseEvents(
 					`{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":`+fmt.Sprint(b.provider.words)+`}}`,
 					`{"type":"message_stop"}`)
@@ -129,14 +136,16 @@ type slowLedger struct {
 	check       time.Duration // how long checking a key takes
 	ack         time.Duration // and answering an authorization
 	bill        time.Duration // and settling
-	refundsFail bool
+	refundsFail bool          // and leave the hold open
 }
 
 func (l *slowLedger) close(hold any, call string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	delete(l.open, fmt.Sprint(hold))
 	l.calls = append(l.calls, call)
+	if !l.refundsFail || call == "settle" {
+		delete(l.open, fmt.Sprint(hold))
+	}
 }
 
 // told returns all calls, and fails the test if a hold is still open.
@@ -248,6 +257,22 @@ func slowRequest(t *testing.T, provider llm.Client, gateway *trustedrouter.Clien
 	return reply
 }
 
+// saysWhy tells whether a reply with an error status fits the last refund. That
+// nobody waits for the answer is no fault of the provider or of the request.
+func saysWhy(body, billing string) bool {
+	var reply struct {
+		Error struct{ Type, Code, Source, Message string } `json:"error"`
+	}
+	if json.Unmarshal([]byte(body), &reply) != nil || reply.Error.Message == "" {
+		return false
+	}
+	_, code, gone := strings.Cut(billing[strings.LastIndex(billing, " ")+1:], "client_")
+	if !gone {
+		return !strings.HasPrefix(reply.Error.Code, "client_")
+	}
+	return reply.Error.Code == "client_"+code && reply.Error.Source == "router" && (reply.Error.Type == "server_error" || reply.Error.Type == "api_error")
+}
+
 // end is the part of a long reply that says how it ended.
 func end(reply string) string { return reply[max(0, len(reply)-700):] }
 
@@ -308,7 +333,7 @@ func TestAnswersThatTakeLongerThanTenMinutes(t *testing.T) {
 				words := strings.Count(reply.body, "word ")
 				switch {
 				case tt.billing != "settle":
-					if tt.stream && strings.Count(reply.body, api.failed) != 1 || !tt.stream && !strings.Contains(reply.body, `"error":{`) {
+					if tt.stream && strings.Count(reply.body, api.failed) != 1 || !tt.stream && !saysWhy(reply.body, tt.billing) {
 						t.Errorf("the failure is not told: %s", end(reply.body))
 					}
 				case words < tt.words || strings.Contains(reply.body, `"error":{`):
@@ -351,10 +376,12 @@ func TestAnswersThatTakeLongerThanTenMinutesCountFromTheRequest(t *testing.T) {
 	}
 }
 
-// A client that has left is not charged even if the first refund fails.
-func TestRefundForAClientThatLeftIsRepeated(t *testing.T) {
+// The hold of a long answer that failed, or whose client has left, ends soon
+// even if the first refund does not get through.
+func TestRefundOfALongAnswerIsRepeated(t *testing.T) {
 	t.Setenv("QUILL_USAGE_HEARTBEAT", "off")
 	const gone, unwatched, hungUp, failed = "refund 499 client_closed", "refund 504 client_unwatched", "refund 499 client_write_failed", "refund 502 provider_error"
+	const search = `"tools":[{"type":"web_search"}]`
 	for _, tt := range []struct {
 		name, path, body string
 		leaves, lost     time.Duration // what the socket tells
@@ -375,6 +402,13 @@ func TestRefundForAClientThatLeftIsRepeated(t *testing.T) {
 		{"web search", "/v1/responses", `"input":"hi","tools":[{"type":"web_search"}]`, 15 * time.Minute, 0, 0, gone},
 		{"web search, unwatched", "/v1/responses", `"input":"hi","tools":[{"type":"web_search"}]`, 0, 15 * time.Minute, 0, unwatched},
 		{"web search stream", "/v1/responses", `"stream":true,"input":"hi","tools":[{"type":"web_search"}]`, 0, 0, 15 * time.Minute, gone},
+		{"chat, one hour", "/v1/chat/completions", `"messages":[{"role":"user","content":"hi"}]`, 0, 0, 0, failed},
+		{"responses, one hour", "/v1/responses", `"input":"hi"`, 0, 0, 0, failed},
+		{"messages, one hour", "/v1/messages", `"max_tokens":64,"messages":[{"role":"user","content":"hi"}]`, 0, 0, 0, failed},
+		{"responses, not as asked", "/v1/responses", `"input":"hi","text":{"format":{"type":"json_schema","name":"x","schema":{"type":"object"}}}`, 0, 0, 0, "refund 502 provider_structured_output_error"},
+		{"web search, one hour", "/v1/responses", `"input":"hi",` + search, 0, 0, 0, failed},
+		{"web search stream, one hour", "/v1/chat/completions", `"stream":true,"messages":[{"role":"user","content":"hi"}],` + search, 0, 0, 0, failed},
+		{"endless web search", "/v1/responses", `"input":"hi",` + search, 0, 0, 0, "refund 502 fusion_validation_error"},
 	} {
 		t.Run(tt.name, onTestClock(func(t *testing.T) {
 			queue := &settlementRetryQueue{jobs: make(chan settlementRetryJob, 4)}
@@ -391,47 +425,132 @@ func TestRefundForAClientThatLeftIsRepeated(t *testing.T) {
 			if tt.name == "messages stream before its start" {
 				provider.waits = time.Minute
 			}
-			slowRequest(t, provider, gateway, tt.path, `{"model":"anthropic/claude-haiku-4.5",`+tt.body+`}`, tt.hangsUp)
-			if billing := ledger.told(t); billing != tt.billing || len(queue.jobs) != 1 {
-				t.Fatalf("billing: %s, %d repeated, want %s", billing, len(queue.jobs), tt.billing)
+			if tt.name == "responses, not as asked" {
+				provider.words = 45
 			}
-			job := <-queue.jobs
-			if repeated := fmt.Sprintf("%s %d %s", job.kind, job.refundStatus, job.refundType); repeated != tt.billing {
-				t.Errorf("repeated: %s, want %s", repeated, tt.billing)
+			if tt.name == "endless web search" {
+				provider.words, provider.plans = 29, true
+				enclaveWebSearchClient = endlessSearcher{}
+			}
+			slowRequest(t, provider, gateway, tt.path, `{"model":"anthropic/claude-haiku-4.5",`+tt.body+`}`, tt.hangsUp)
+			if len(ledger.open) != 1 || len(queue.jobs) != 1 {
+				t.Fatalf("%v, %d holds open, %d refunds wait", ledger.calls, len(ledger.open), len(queue.jobs))
+			}
+			ledger.refundsFail = false
+			queue.process(t.Context(), <-queue.jobs)
+			if billing := ledger.told(t); billing != tt.billing+", "+tt.billing {
+				t.Errorf("billing: %s, want %s twice", billing, tt.billing)
 			}
 		}))
 	}
 }
 
-// Nothing is missing from a chat answer once its last event is there. A client
-// that hangs up right then is charged, though the reply's own end never came.
-func TestClientThatLeftOnTheLastEventIsCharged(t *testing.T) {
+// Other failures are many when a provider or the control plane is in trouble,
+// and must not take the place of settlements in the queue. Batches repeat on
+// their own.
+func TestOtherRefundsAreNotRepeated(t *testing.T) {
 	t.Setenv("QUILL_USAGE_HEARTBEAT", "off")
-	onTestClock(func(t *testing.T) {
-		gateway, ledger := slowGateway(t)
-		server, client := net.Pipe()
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			serveOne(t.Context(), server, registryForBearer("slow-token"), &slowProvider{words: 3}, nil, nil, gateway, nil)
-		}()
-		request := `{"model":"anthropic/claude-haiku-4.5","stream":true,"messages":[{"role":"user","content":"hi"}]}`
-		if _, err := fmt.Fprintf(client, "POST /v1/chat/completions HTTP/1.1\r\nHost: gateway.test\r\nAuthorization: Bearer slow-token\r\nContent-Length: %d\r\n\r\n%s", len(request), request); err != nil {
-			t.Fatal(err)
-		}
-		var reply strings.Builder
-		for next := make([]byte, 1); !strings.HasSuffix(reply.String(), "data: [DONE]\n\n"); {
-			if _, err := io.ReadFull(client, next); err != nil {
-				t.Fatalf("%v after %s", err, end(reply.String()))
+	for _, tt := range []struct {
+		name  string
+		words int
+		batch bool
+	}{
+		{"within ten minutes", -1, false},
+		{"batch", 45, true},
+	} {
+		t.Run(tt.name, onTestClock(func(t *testing.T) {
+			queue := &settlementRetryQueue{jobs: make(chan settlementRetryJob, 4)}
+			old := settlementRetries
+			settlementRetries = queue
+			t.Cleanup(func() { settlementRetries = old })
+			gateway, ledger := slowGateway(t)
+			ledger.refundsFail = true
+			provider := &slowProvider{words: tt.words}
+			const body = `{"model":"anthropic/claude-haiku-4.5","messages":[{"role":"user","content":"hi"}]}`
+			if tt.batch {
+				executor := batchEnclaveExecutor{registry: registryForBearer(batchInternalBearer), backend: provider, gateway: gateway}
+				if _, _, _, err := executor.Execute(t.Context(), strings.Repeat("a", 64), "/v1/chat/completions", json.RawMessage(body), "batch-item"); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				slowRequest(t, provider, gateway, "/v1/chat/completions", body, 0)
 			}
-			reply.Write(next)
+			if got := strings.Join(ledger.calls, ", "); got != "refund 502 provider_error" || len(queue.jobs) != 0 {
+				t.Errorf("billing: %s, %d refunds wait", got, len(queue.jobs))
+			}
+		}))
+	}
+}
+
+// Nothing begins for an answer that nobody waits for any more.
+func TestAnswerContextEndsAtOnceIfTheClientHasLeft(t *testing.T) {
+	for range 100 {
+		ctx, endWatch := limitAnswer(t.Context(), nil, true)
+		answerWatchFrom(ctx).leave(errClientLeft)
+		answer, cancel := answerContext(ctx)
+		err := answer.Err()
+		cancel()
+		endWatch()
+		if err == nil {
+			t.Fatal("the work for the answer may still begin")
 		}
-		_ = client.Close()
-		<-done
-		if billing := ledger.told(t); billing != "settle" {
-			t.Errorf("billing: %s", billing)
-		}
-	})(t)
+	}
+}
+
+// A client that hangs up after an event knows that it is there before the
+// gateway can tell: only the end of the event's chunk fails to be written. That
+// ends the request, but not if it was the last event of its answer. Then nothing
+// is missing, and the client is charged.
+func TestClientThatHangsUpRightAfterAnEvent(t *testing.T) {
+	t.Setenv("QUILL_USAGE_HEARTBEAT", "off")
+	const chat, messages, search = `"messages":[{"role":"user","content":"hi"}]`, `"max_tokens":64,"messages":[{"role":"user","content":"hi"}]`, `,"tools":[{"type":"web_search"}]`
+	for _, tt := range []struct {
+		name, path, body string
+		provider         slowProvider
+		event            string // has this
+		times            int    // and is the one with that number
+		ends             time.Duration
+		billing          string
+	}{
+		{"last", "/v1/chat/completions", chat, slowProvider{words: 3}, "[DONE]", 1, 4 * time.Minute, "settle"},
+		{"word", "/v1/responses", `"input":"hi"`, slowProvider{words: 45, pause: 61 * time.Second}, `"delta":"word "`, 20, 20 * 61 * time.Second, "refund 499 client_write_failed"},
+		// Words of a chat go out from a buffer, so the next comment tells.
+		{"word", "/v1/chat/completions", chat, slowProvider{words: 45, pause: 61 * time.Second}, "word ", 20, 20*time.Minute + 30*time.Second, "refund 499 client_write_failed"},
+		{"last before the bill", "/v1/messages", messages, slowProvider{words: 3}, `"type":"content_block_stop"`, 1, 4 * time.Minute, "refund 499 client_write_failed"},
+		{"comment", "/v1/chat/completions", chat, slowProvider{words: 9, pause: 4*time.Minute - time.Second}, ": keepalive", 44, 11 * time.Minute, "refund 499 client_write_failed"},
+		{"comment while a web search is planned", "/v1/chat/completions", chat + search, slowProvider{words: 11, plans: true, pause: time.Minute - time.Second}, ": keepalive", 44, 11 * time.Minute, "refund 499 client_closed"},
+		{"comment while a web search is planned", "/v1/responses", `"input":"hi"` + search, slowProvider{words: 11, plans: true, pause: time.Minute - time.Second}, ": keepalive", 44, 11 * time.Minute, "refund 499 client_closed"},
+	} {
+		t.Run(tt.path+"/"+tt.name, onTestClock(func(t *testing.T) {
+			old := enclaveWebSearchClient
+			enclaveWebSearchClient = &fakeResponsesWebSearcher{}
+			t.Cleanup(func() { enclaveWebSearchClient = old })
+			gateway, ledger := slowGateway(t)
+			server, client := net.Pipe()
+			done := make(chan struct{})
+			provider := tt.provider
+			go func() {
+				defer close(done)
+				serveOne(t.Context(), server, registryForBearer("slow-token"), &provider, nil, nil, gateway, nil)
+			}()
+			request := `{"model":"anthropic/claude-haiku-4.5","stream":true,` + tt.body + `}`
+			if _, err := fmt.Fprintf(client, "POST %s HTTP/1.1\r\nHost: gateway.test\r\nAuthorization: Bearer slow-token\r\nContent-Length: %d\r\n\r\n%s", tt.path, len(request), request); err != nil {
+				t.Fatal(err)
+			}
+			var reply strings.Builder
+			for next := make([]byte, 1); !strings.HasSuffix(reply.String(), "\n\n") || strings.Count(reply.String(), tt.event) < tt.times; {
+				if _, err := io.ReadFull(client, next); err != nil {
+					t.Fatalf("%v after %s", err, end(reply.String()))
+				}
+				reply.Write(next)
+			}
+			_ = client.Close()
+			<-done
+			if billing := ledger.told(t); billing != tt.billing || provider.calls != 1 || provider.ended != tt.ends {
+				t.Errorf("billing: %s after %d calls and %s, want %s after %s", billing, provider.calls, provider.ended, tt.billing, tt.ends)
+			}
+		}))
+	}
 }
 
 // failingOnce fails one write, as a connection does whose deadline is over.
@@ -449,19 +568,21 @@ func (w *failingOnce) Write(p []byte) (int, error) {
 
 // Whatever comes after a chunk whose end is missing would be read as part of it.
 func TestChunkedWriterWritesNothingAfterABrokenChunk(t *testing.T) {
-	conn := &failingOnce{left: 2} // the length, the chunk and its end
-	chunked := newChunkedWriter(conn)
-	if n, err := chunked.Write([]byte("whole")); n != 5 || err != nil {
-		t.Errorf("the client has the chunk, but: %d, %v", n, err)
-	}
-	if n, err := chunked.Write([]byte("next")); n != 0 || !errors.Is(err, os.ErrDeadlineExceeded) {
-		t.Errorf("next: %d, %v", n, err)
-	}
-	if err := chunked.Complete(); !errors.Is(err, os.ErrDeadlineExceeded) {
-		t.Errorf("complete: %v", err)
-	}
-	if got := conn.String(); got != "5\r\nwhole" {
-		t.Errorf("wrote %q", got)
+	for payload, want := range map[string]error{"data: 1\n\n": os.ErrDeadlineExceeded, "data: 1\n\ndata: [DONE]\n\n": nil} {
+		conn := &failingOnce{left: 2} // the length, the chunk and its end
+		chunked := newChunkedWriter(conn)
+		if n, err := chunked.Write([]byte(payload)); n != len(payload) || !errors.Is(err, want) {
+			t.Errorf("%q: %d, %v, want %v", payload, n, err, want)
+		}
+		if n, err := chunked.Write([]byte("next")); n != 0 || !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Errorf("next: %d, %v", n, err)
+		}
+		if err := chunked.Complete(); !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Errorf("complete: %v", err)
+		}
+		if got := conn.String(); got != fmt.Sprintf("%x\r\n%s", len(payload), payload) {
+			t.Errorf("wrote %q", got)
+		}
 	}
 }
 
@@ -557,9 +678,13 @@ func (endlessSearcher) Search(ctx context.Context, _ string, _ websearch.SearchO
 func TestWebSearchAnswersThatTakeLongerThanTenMinutes(t *testing.T) {
 	t.Setenv("QUILL_USAGE_HEARTBEAT", "off")
 	quarter := time.Minute / 4 // between two comments
-	for _, api := range []struct{ path, body string }{
-		{"/v1/chat/completions", `"messages":[{"role":"user","content":"hi"}]`},
-		{"/v1/responses", `"input":"hi"`},
+	for _, api := range []struct {
+		path, body, tool string
+		oslo             int // how often a call of the function is there
+		done, failed     string
+	}{
+		{"/v1/chat/completions", `"messages":[{"role":"user","content":"hi"}]`, `{"type":"function","function":{"name":"get_weather"}}`, 1, `"finish_reason":"`, `"code":"web_search_failed"`},
+		{"/v1/responses", `"input":"hi"`, `{"type":"function","name":"get_weather"}`, 3, "event: response.completed\n", "event: response.failed\n"},
 	} {
 		for _, tt := range []struct {
 			name         string
@@ -594,6 +719,13 @@ func TestWebSearchAnswersThatTakeLongerThanTenMinutes(t *testing.T) {
 				planned: 4 * time.Minute, ends: 16*time.Minute + quarter, took: 20*time.Minute + quarter, billing: "settle, refund 499 client_closed"},
 			{name: "client leaves just before a word", stream: true, plan: &slowProvider{words: 3}, answer: &slowProvider{words: 45, pause: 61 * time.Second}, leaves: 5*time.Minute + time.Second/2,
 				planned: 4 * time.Minute, ends: 61 * time.Second, took: 5*time.Minute + time.Second, billing: "settle, refund 499 client_closed"},
+			{name: "function without a search", stream: true, answer: &slowProvider{asks: true, pause: 70 * time.Second}, ends: 70 * time.Second, took: 70 * time.Second, billing: "settle"},
+			{name: "function without a search, client leaves", stream: true, answer: &slowProvider{asks: true, pause: 70 * time.Second}, leaves: time.Minute + time.Second,
+				ends: 70 * time.Second, took: 70 * time.Second, billing: "refund 499 client_closed"},
+			{name: "function", stream: true, plan: &slowProvider{}, answer: &slowProvider{asks: true, pause: 70 * time.Second}, planned: time.Minute, ends: 70 * time.Second, took: 130 * time.Second, billing: "settle, settle"},
+			{name: "function, client leaves", stream: true, plan: &slowProvider{}, answer: &slowProvider{asks: true, pause: 70 * time.Second}, leaves: 2*time.Minute + time.Second,
+				planned: time.Minute, ends: 70 * time.Second, took: 130 * time.Second, billing: "settle, refund 499 client_closed"},
+			{name: "whole, function", plan: &slowProvider{}, answer: &slowProvider{asks: true}, planned: time.Minute, ends: time.Minute, took: 2 * time.Minute, billing: "settle, settle"},
 			{name: "whole", plan: &slowProvider{words: 7}, answer: &slowProvider{words: 45}, planned: 8 * time.Minute, ends: 46 * time.Minute, took: 54 * time.Minute, billing: "settle, settle"},
 			{name: "whole, client leaves", plan: &slowProvider{words: 7}, answer: &slowProvider{words: 45}, leaves: 11 * time.Minute, planned: 8 * time.Minute, ends: 3 * time.Minute, took: 11 * time.Minute, billing: "settle, refund 499 client_closed"},
 			{name: "whole, client leaves just before the end", plan: &slowProvider{words: 7}, answer: &slowProvider{words: 9, pause: 60010 * time.Millisecond}, leaves: 18*time.Minute + 50*time.Millisecond, planned: 8 * time.Minute, ends: 10 * 60010 * time.Millisecond, took: 18*time.Minute + 100*time.Millisecond, billing: "settle, refund 499 client_closed"},
@@ -621,7 +753,7 @@ func TestWebSearchAnswersThatTakeLongerThanTenMinutes(t *testing.T) {
 				}
 				gateway, ledger := slowGateway(t)
 				ledger.ack, ledger.bill = tt.ack, tt.bill
-				reply := slowRequest(t, provider, gateway, api.path, fmt.Sprintf(`{"model":"anthropic/claude-haiku-4.5","stream":%t,"tools":[{"type":"web_search"}],%s}`, tt.stream, api.body), hangsUp)
+				reply := slowRequest(t, provider, gateway, api.path, fmt.Sprintf(`{"model":"anthropic/claude-haiku-4.5","stream":%t,"tools":[{"type":"web_search"},%s],%s}`, tt.stream, api.tool, api.body), hangsUp)
 				if reply.took != tt.took {
 					t.Errorf("the request took %s, want %s", reply.took, tt.took)
 				}
@@ -643,6 +775,21 @@ func TestWebSearchAnswersThatTakeLongerThanTenMinutes(t *testing.T) {
 				whole := tt.ends != 0 && !strings.Contains(tt.billing, "refund")
 				if whole != (strings.Count(reply.body, "word ") >= answer.words && !strings.Contains(reply.body, `"error":{`)) {
 					t.Errorf("reply: %s", end(reply.body))
+				}
+				if !whole && !tt.stream && reply.status < 400 || !whole && !tt.stream && strings.Contains(tt.billing, "refund") && !saysWhy(reply.body, tt.billing) {
+					t.Errorf("the failure is not told: %d, %s", reply.status, reply.body)
+				}
+				if tt.stream {
+					// One event ends the reply, and one mark after it.
+					want := map[bool]int{true: 1}
+					last := reply.body[strings.LastIndex(strings.TrimSuffix(reply.body, "\n\ndata: [DONE]\n\n"), "\n\n")+2:]
+					if !strings.HasSuffix(reply.body, "\n\ndata: [DONE]\n\n") || strings.Count(reply.body, "[DONE]") != 1 || !strings.Contains(last, map[bool]string{true: api.done, false: api.failed}[whole]) ||
+						strings.Count(reply.body, api.done) != want[whole] || strings.Count(reply.body, api.failed) != want[!whole] {
+						t.Errorf("the reply does not end as it should: %s", end(reply.body))
+					}
+				}
+				if calls := strings.Count(reply.body, "Oslo"); answer.asks && calls != map[bool]int{true: api.oslo, false: 1}[tt.stream] || !answer.asks && calls != 0 {
+					t.Errorf("%d function calls: %s", calls, end(reply.body))
 				}
 			}))
 		}

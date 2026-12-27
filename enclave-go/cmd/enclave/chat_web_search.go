@@ -257,15 +257,11 @@ func (emitter *chatWebSearchEmitter) Replay(result adapter.StreamResult) error {
 	for _, thinking := range result.Thinking {
 		emitter.Observe(adapter.StreamDelta{Type: "thinking_delta", Text: thinking.Text})
 	}
-	emitter.Observe(adapter.StreamDelta{Type: "text_delta", Text: result.Text})
-	return emitter.writeErr
+	return emitter.Deliver(result, nil)
 }
 
-func (emitter *chatWebSearchEmitter) Finish(outcome responsesWebSearchOutcome) error {
-	if emitter.writeErr != nil {
-		return emitter.writeErr
-	}
-	text, _ := ensureWebSearchCitations(outcome.Final.Result.Text, outcome.WebCalls, nil)
+func (emitter *chatWebSearchEmitter) Deliver(result adapter.StreamResult, calls []types.ResponseWebSearchCall) error {
+	text, _ := ensureWebSearchCitations(result.Text, calls, nil)
 	if emitted := emitter.text.String(); strings.HasPrefix(text, emitted) {
 		remaining := strings.TrimPrefix(text, emitted)
 		if remaining != "" {
@@ -277,6 +273,11 @@ func (emitter *chatWebSearchEmitter) Finish(outcome responsesWebSearchOutcome) e
 	if emitter.writeErr != nil {
 		return emitter.writeErr
 	}
+	return writeFusionStreamToolCalls(emitter.w, emitter.requestID, emitter.model, emitter.created, visibleWebSearchToolCalls(result.ToolCalls))
+}
+
+func (emitter *chatWebSearchEmitter) Finish(outcome responsesWebSearchOutcome) error {
+	text, _ := ensureWebSearchCitations(outcome.Final.Result.Text, outcome.WebCalls, nil)
 	citations, searchResults := chatWebSearchProvenance(outcome)
 	if len(citations) > 0 || len(searchResults) > 0 {
 		if err := adapter.WriteProviderProvenanceChunk(
@@ -285,12 +286,8 @@ func (emitter *chatWebSearchEmitter) Finish(outcome responsesWebSearchOutcome) e
 			return err
 		}
 	}
-	toolCalls := visibleWebSearchToolCalls(outcome.Final.Result.ToolCalls)
-	if err := writeFusionStreamToolCalls(emitter.w, emitter.requestID, emitter.model, emitter.created, toolCalls); err != nil {
-		return err
-	}
 	finishReason := outcome.Final.Result.FinishReason
-	if len(toolCalls) > 0 {
+	if len(visibleWebSearchToolCalls(outcome.Final.Result.ToolCalls)) > 0 {
 		finishReason = "tool_calls"
 	}
 	if finishReason == "" {
