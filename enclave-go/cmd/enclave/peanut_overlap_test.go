@@ -27,9 +27,18 @@ func (p *peanutPreviewClient) PreparePeanut(ctx context.Context, _ *types.OpenAI
 }
 
 func TestPeanutAuthorizationBarrier(t *testing.T) {
+	for _, model := range []string{trustedrouter.PeanutModel, trustedrouter.WalnutModel} {
+		t.Run(model, func(t *testing.T) { checkLocalBarrier(t, model) })
+	}
+}
+
+func checkLocalBarrier(t *testing.T, model string) {
 	t.Setenv("QUILL_USAGE_HEARTBEAT", "on")
-	const valid = `{"data":{"authorization_id":"auth_p","workspace_id":"ws_p","api_key_hash":"key_p","model":"hixtube/peanut","upstream_model":"vertex-0.6-15m-instruct-q4-0","endpoint_id":"hixtube/peanut@trustedrouter/prepaid","provider":"trustedrouter","usage_type":"Credits","limit_usage_type":"Credits","route_candidates":[]}}`
-	const body = `{"model":"hixtube/peanut","max_tokens":8,"stream":true,"messages":[{"role":"user","content":"synthetic"}],"provider":{"only":["hixtube"],"allow_fallbacks":false,"usage":"credits"}}`
+	const validPeanut = `{"data":{"authorization_id":"auth_p","workspace_id":"ws_p","api_key_hash":"key_p","model":"hixtube/peanut","upstream_model":"vertex-0.6-15m-instruct-q4-0","endpoint_id":"hixtube/peanut@trustedrouter/prepaid","provider":"trustedrouter","usage_type":"Credits","limit_usage_type":"Credits","route_candidates":[]}}`
+	const bodyPeanut = `{"model":"hixtube/peanut","max_tokens":8,"stream":true,"messages":[{"role":"user","content":"synthetic"}],"provider":{"only":["hixtube"],"allow_fallbacks":false,"usage":"credits"}}`
+	native := trustedrouter.LocalNative(model)
+	valid := strings.NewReplacer(trustedrouter.PeanutModel, model, trustedrouter.PeanutNative, native).Replace(validPeanut)
+	body := strings.Replace(bodyPeanut, trustedrouter.PeanutModel, model, 1)
 	for _, tc := range []struct {
 		name, header, reply string
 		status              int
@@ -38,7 +47,7 @@ func TestPeanutAuthorizationBarrier(t *testing.T) {
 	}{
 		{"approved", "", valid, 200, 1, true},
 		{"no credits", "", `{"error":{"message":"insufficient credits","type":"insufficient_credits"}}`, 402, 1, false},
-		{"wrong route", "", strings.Replace(valid, "vertex-0.6-15m-instruct-q4-0", "different", 1), 200, 1, false},
+		{"wrong route", "", strings.Replace(valid, native, "different", 1), 200, 1, false},
 		{"idempotent", "Idempotency-Key: explicit\r\n", valid, 200, 0, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -47,7 +56,7 @@ func TestPeanutAuthorizationBarrier(t *testing.T) {
 			var authorizes, settles atomic.Int32
 			conn := newScriptedConn(fmt.Sprintf("POST /v1/chat/completions HTTP/1.1\r\nAuthorization: Bearer test-peanut\r\n%sContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", tc.header, len(body), body), nil)
 			provider.invoke = func(option llm.InvokeOptions, out io.Writer) error {
-				if !authorized.Load() || option.EndpointID != trustedrouter.PeanutEndpoint {
+				if !authorized.Load() || option.EndpointID != trustedrouter.LocalEndpoint(model) {
 					t.Error("premature or misdirected dispatch")
 				}
 				_, err := io.WriteString(out, providerStreamTestResponse)

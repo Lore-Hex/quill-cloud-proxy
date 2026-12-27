@@ -279,10 +279,11 @@ func (c *Client) authorizeAtDecodeSeamWithAdmission(
 	// Only a gateway that serves the local model can offer an opening. The
 	// caller cannot supply an endpoint, authorization, price or sequence.
 	var open *opening
-	if body["model"] == PeanutModel && plan == nil && !sealed && body["route_type"] == "chat.completions" &&
-		body["stream"] == true && trustedManagedRoutes[[3]string{"trustedrouter", PeanutModel, PeanutNative}] &&
+	if model, _ := body["model"].(string); LocalEndpoint(model) != "" && plan == nil && !sealed && body["route_type"] == "chat.completions" &&
+		body["stream"] == true && trustedManagedRoutes[[3]string{"trustedrouter", model, LocalNative(model)}] &&
 		c.stageDBootDigestSigner() != nil {
 		if o, ok := ctx.Value(openKey{}).(*opening); ok && o.offer.Usage.InputTokens > 0 &&
+			o.offer.SelectedEndpointID == LocalEndpoint(model) &&
 			body["estimated_input_tokens"] == o.offer.Usage.InputTokens {
 			open = o
 			body["peanut_open_ms"] = o.offer.StartedAtMS
