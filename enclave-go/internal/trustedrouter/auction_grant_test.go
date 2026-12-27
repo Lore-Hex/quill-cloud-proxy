@@ -686,6 +686,8 @@ func TestAuctionGrantT9SpendLeaseOtherAuthorizesAndControlPlaneMethods(t *testin
 		forbidden("PublicModels", err)
 		_, err = client.PublicModelsWithEndpoints(ctx)
 		forbidden("PublicModelsWithEndpoints", err)
+		_, err = client.PublicModelsCompact(ctx)
+		forbidden("PublicModelsCompact", err)
 		// The plan is empty on purpose: without the guard this call fails for
 		// another reason, which the forbidden check tells apart.
 		_, _, err = client.ReserveSpendLeaseAdmission(ctx, &SpendLeaseAdmissionPlan{}, &qtypes.OpenAIChatRequest{Model: grant.Model})
