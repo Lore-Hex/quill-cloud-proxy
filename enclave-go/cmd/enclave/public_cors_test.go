@@ -41,6 +41,7 @@ func TestServeOnePublicPreflightAnswersBrowsers(t *testing.T) {
 		for _, target := range []string{
 			"/v1/models",
 			"/v1/models?include=endpoints",
+			"/v1/models?view=compact",
 			"/v1/models/openai/gpt-4o/endpoints",
 			"/v1/images/models",
 			"/v1/images/models/google/gemini-3.1-flash-image/endpoints",
@@ -139,7 +140,12 @@ func TestServeOnePublicCatalogErrorsAreReadableCrossOrigin(t *testing.T) {
 	defer server.Close()
 	gateway := trustedrouter.New(server.URL, "internal", server.Client())
 
-	for _, route := range []string{"/v1/models", "/v1/models?include=endpoints", "/v1/models/openai/gpt-4o/endpoints"} {
+	for _, route := range []string{
+		"/v1/models",
+		"/v1/models?include=endpoints",
+		"/v1/models?view=compact",
+		"/v1/models/openai/gpt-4o/endpoints",
+	} {
 		conn := newScriptedConn("GET "+route+" HTTP/1.1\r\nHost: api.trustedrouter.com\r\n\r\n", nil)
 		serveOne(context.Background(), conn, nil, nil, nil, nil, gateway, nil)
 		resp, body := readRawHTTPResponse(t, conn.writes.Bytes())

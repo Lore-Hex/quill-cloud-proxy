@@ -125,26 +125,29 @@ type Client struct {
 	// later entries are fallbacks used only when an earlier one cannot be
 	// dialled. Observer/status services are never valid entries. See
 	// endpoints.go for why only dial failures may advance it.
-	baseURLs           []string
-	configurationError error
-	internalToken      string
-	httpc              *http.Client
-	region             string
-	authorizeRetry     retryPolicy
-	credentialGuard    CredentialGuard
-	billingBackoff     *BillingBackoff
-	modelsMu           sync.Mutex
-	modelsBody         []byte
-	modelsFetched      time.Time
-	fullModelsMu       sync.Mutex
-	fullModelsBody     []byte
-	fullModelsFetched  time.Time
-	imageModelsMu      sync.Mutex
-	imageModelsBody    []byte
-	imageModelsFetched time.Time
-	videoModelsMu      sync.Mutex
-	videoModelsBody    []byte
-	videoModelsFetched time.Time
+	baseURLs             []string
+	configurationError   error
+	internalToken        string
+	httpc                *http.Client
+	region               string
+	authorizeRetry       retryPolicy
+	credentialGuard      CredentialGuard
+	billingBackoff       *BillingBackoff
+	modelsMu             sync.Mutex
+	modelsBody           []byte
+	modelsFetched        time.Time
+	fullModelsMu         sync.Mutex
+	fullModelsBody       []byte
+	fullModelsFetched    time.Time
+	compactModelsMu      sync.Mutex
+	compactModelsBody    []byte
+	compactModelsFetched time.Time
+	imageModelsMu        sync.Mutex
+	imageModelsBody      []byte
+	imageModelsFetched   time.Time
+	videoModelsMu        sync.Mutex
+	videoModelsBody      []byte
+	videoModelsFetched   time.Time
 	// Anonymous per-model endpoint manifests, keyed by validated model ID.
 	modelEndpointsMu    sync.Mutex
 	modelEndpoints      map[string]publicCatalogEntry
@@ -384,6 +387,20 @@ func (c *Client) PublicModelsWithEndpoints(ctx context.Context) ([]byte, error) 
 	defer c.fullModelsMu.Unlock()
 	return cachedPublicCatalog(&c.fullModelsBody, &c.fullModelsFetched, "enclave.full_models_stale_fallback", func() ([]byte, error) {
 		return c.fetchPublicCatalog(ctx, "/v1/models?include=endpoints", "/models?include=endpoints", validPublicCatalogList)
+	})
+}
+
+// PublicModelsCompact returns the compact public catalog served by the control
+// plane for GET /v1/models?view=compact. It is cached separately from
+// PublicModels and PublicModelsWithEndpoints with the same semantics.
+func (c *Client) PublicModelsCompact(ctx context.Context) ([]byte, error) {
+	if err := c.publicCatalogConfigured(); err != nil {
+		return nil, err
+	}
+	c.compactModelsMu.Lock()
+	defer c.compactModelsMu.Unlock()
+	return cachedPublicCatalog(&c.compactModelsBody, &c.compactModelsFetched, "enclave.compact_models_stale_fallback", func() ([]byte, error) {
+		return c.fetchPublicCatalog(ctx, "/v1/models?view=compact", "/models?view=compact", validPublicCatalogList)
 	})
 }
 

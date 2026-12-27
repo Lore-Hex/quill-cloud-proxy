@@ -39,9 +39,13 @@ func maybeServePublicModels(
 	label := "model"
 	switch {
 	case routePath == "/v1/models":
-		fetch = gateway.PublicModels
-		if publicModelsIncludeEndpoints(rawTarget) {
+		switch {
+		case publicModelsQueryHas(rawTarget, "include", "endpoints"):
 			fetch = gateway.PublicModelsWithEndpoints
+		case publicModelsQueryHas(rawTarget, "view", "compact"):
+			fetch = gateway.PublicModelsCompact
+		default:
+			fetch = gateway.PublicModels
 		}
 	case routePath == "/v1/images/models":
 		label = "image model"
@@ -130,16 +134,17 @@ func publicEndpointsModelID(routePath, prefix string) (string, bool) {
 	return modelID, trustedrouter.ValidPublicModelID(modelID)
 }
 
-// publicModelsIncludeEndpoints mirrors the control plane's include parameter:
-// case-insensitive, comma-separated or repeated, unknown values ignored.
-func publicModelsIncludeEndpoints(rawTarget string) bool {
+// publicModelsQueryHas mirrors the control plane's include and view
+// parameters: case-insensitive, comma-separated or repeated, spaces trimmed,
+// unknown values ignored.
+func publicModelsQueryHas(rawTarget, param, want string) bool {
 	target, err := url.ParseRequestURI(rawTarget)
 	if err != nil {
 		return false
 	}
-	for _, raw := range target.Query()["include"] {
+	for _, raw := range target.Query()[param] {
 		for _, value := range strings.Split(raw, ",") {
-			if strings.EqualFold(strings.TrimSpace(value), "endpoints") {
+			if strings.EqualFold(strings.TrimSpace(value), want) {
 				return true
 			}
 		}

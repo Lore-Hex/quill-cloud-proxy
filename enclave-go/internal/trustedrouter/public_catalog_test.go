@@ -2,6 +2,7 @@ package trustedrouter
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -25,8 +26,8 @@ func assertAnonymousCatalogRequest(t *testing.T, r *http.Request) {
 	}
 }
 
-func TestPublicModelsWithEndpointsIsASeparateCachedCopy(t *testing.T) {
-	var defaultCalls, fullCalls atomic.Int32
+func TestPublicModelsCopiesAreCachedSeparately(t *testing.T) {
+	var defaultCalls, fullCalls, compactCalls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		assertAnonymousCatalogRequest(t, r)
 		if r.URL.Path != "/v1/models" {
@@ -36,10 +37,13 @@ func TestPublicModelsWithEndpointsIsASeparateCachedCopy(t *testing.T) {
 		switch r.URL.RawQuery {
 		case "":
 			defaultCalls.Add(1)
-			_, _ = io.WriteString(w, `{"data":[{"id":"m","trustedrouter":{}}]}`)
+			_, _ = io.WriteString(w, `{"data":[{"id":"m","description":"default","trustedrouter":{}}]}`)
 		case "include=endpoints":
 			fullCalls.Add(1)
 			_, _ = io.WriteString(w, `{"data":[{"id":"m","trustedrouter":{"endpoints":[{"provider":"p"}]}}]}`)
+		case "view=compact":
+			compactCalls.Add(1)
+			_, _ = io.WriteString(w, `{"data":[{"id":"m","view":"compact"}]}`)
 		default:
 			t.Errorf("unexpected query %q", r.URL.RawQuery)
 			http.Error(w, "bad query", http.StatusBadRequest)
@@ -48,66 +52,112 @@ func TestPublicModelsWithEndpointsIsASeparateCachedCopy(t *testing.T) {
 	defer server.Close()
 	client := New(server.URL, "internal-secret", server.Client())
 
+	variants := []struct {
+		name   string
+		fetch  func(*Client, context.Context) ([]byte, error)
+		marker string
+	}{
+		{"full", (*Client).PublicModelsWithEndpoints, `"endpoints"`},
+		{"compact", (*Client).PublicModelsCompact, `"compact"`},
+		{"default", (*Client).PublicModels, `"default"`},
+	}
 	for range 2 {
-		full, err := client.PublicModelsWithEndpoints(t.Context())
-		if err != nil {
-			t.Fatalf("PublicModelsWithEndpoints: %v", err)
-		}
-		if !strings.Contains(string(full), `"endpoints"`) {
-			t.Fatalf("complete catalog = %s", full)
-		}
-		full[0] = 'x' // callers own their copy
-		slim, err := client.PublicModels(t.Context())
-		if err != nil {
-			t.Fatalf("PublicModels: %v", err)
-		}
-		if strings.Contains(string(slim), `"endpoints"`) {
-			t.Fatalf("default catalog served the complete copy: %s", slim)
+		for _, v := range variants {
+			body, err := v.fetch(client, t.Context())
+			if err != nil {
+				t.Fatalf("%s: %v", v.name, err)
+			}
+			if !strings.Contains(string(body), v.marker) {
+				t.Fatalf("%s catalog = %s, want %s", v.name, body, v.marker)
+			}
+			for _, other := range variants {
+				if other.name != v.name && strings.Contains(string(body), other.marker) {
+					t.Fatalf("%s catalog served %s copy: %s", v.name, other.name, body)
+				}
+			}
+			body[0] = 'x' // callers own their copy
 		}
 	}
-	if defaultCalls.Load() != 1 || fullCalls.Load() != 1 {
-		t.Fatalf("control-plane calls default=%d full=%d, want one each (both cached)", defaultCalls.Load(), fullCalls.Load())
+	if defaultCalls.Load() != 1 || fullCalls.Load() != 1 || compactCalls.Load() != 1 {
+		t.Fatalf("control-plane calls default=%d full=%d compact=%d, want one each (all cached)",
+			defaultCalls.Load(), fullCalls.Load(), compactCalls.Load())
 	}
 }
 
-func TestPublicModelsWithEndpointsUsesBoundedStaleCopyOnRefreshFailure(t *testing.T) {
-	var calls atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		if calls.Add(1) == 1 {
-			_, _ = io.WriteString(w, `{"data":[{"id":"m","trustedrouter":{"endpoints":[]}}]}`)
-			return
-		}
-		http.Error(w, "temporary failure", http.StatusBadGateway)
-	}))
-	defer server.Close()
-	client := New(server.URL, "internal", server.Client())
+func TestPublicModelsVariantsUseBoundedStaleCopyOnRefreshFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		wantQuery string
+		fetch     func(*Client, context.Context) ([]byte, error)
+		setAge    func(*Client, time.Duration)
+	}{
+		{
+			name:      "include=endpoints",
+			wantQuery: "include=endpoints",
+			fetch:     (*Client).PublicModelsWithEndpoints,
+			setAge:    func(c *Client, age time.Duration) { c.fullModelsFetched = time.Now().Add(-age) },
+		},
+		{
+			name:      "view=compact",
+			wantQuery: "view=compact",
+			fetch:     (*Client).PublicModelsCompact,
+			setAge:    func(c *Client, age time.Duration) { c.compactModelsFetched = time.Now().Add(-age) },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/v1/models" || r.URL.RawQuery != tc.wantQuery {
+					t.Errorf("request = %s?%s, want /v1/models?%s", r.URL.Path, r.URL.RawQuery, tc.wantQuery)
+				}
+				if calls.Add(1) == 1 {
+					_, _ = io.WriteString(w, `{"data":[{"id":"m","trustedrouter":{"endpoints":[]}}]}`)
+					return
+				}
+				http.Error(w, "temporary failure", http.StatusBadGateway)
+			}))
+			defer server.Close()
+			client := New(server.URL, "internal", server.Client())
 
-	want, err := client.PublicModelsWithEndpoints(t.Context())
-	if err != nil {
-		t.Fatalf("prime: %v", err)
-	}
-	client.fullModelsFetched = time.Now().Add(-publicModelsFreshTTL - time.Second)
-	got, err := client.PublicModelsWithEndpoints(t.Context())
-	if err != nil || !bytes.Equal(got, want) {
-		t.Fatalf("stale fallback = %s, %v; want %s", got, err, want)
-	}
-	client.fullModelsFetched = time.Now().Add(-publicModelsStaleTTL - time.Second)
-	if _, err := client.PublicModelsWithEndpoints(t.Context()); err == nil {
-		t.Fatal("a copy older than the stale TTL was served")
-	}
-	if calls.Load() != 3 {
-		t.Fatalf("control-plane calls = %d, want 3", calls.Load())
+			want, err := tc.fetch(client, t.Context())
+			if err != nil {
+				t.Fatalf("prime: %v", err)
+			}
+			tc.setAge(client, publicModelsFreshTTL+time.Second)
+			got, err := tc.fetch(client, t.Context())
+			if err != nil || !bytes.Equal(got, want) {
+				t.Fatalf("stale fallback = %s, %v; want %s", got, err, want)
+			}
+			tc.setAge(client, publicModelsStaleTTL+time.Second)
+			if _, err := tc.fetch(client, t.Context()); err == nil {
+				t.Fatal("a copy older than the stale TTL was served")
+			}
+			if calls.Load() != 3 {
+				t.Fatalf("control-plane calls = %d, want 3", calls.Load())
+			}
+		})
 	}
 }
 
-func TestPublicModelsWithEndpointsKeepsTheSizeCap(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = io.WriteString(w, `{"data":[{"id":"`+strings.Repeat("x", publicModelsMaxBytes)+`"}]}`)
-	}))
-	defer server.Close()
-	client := New(server.URL, "internal", server.Client())
-	if _, err := client.PublicModelsWithEndpoints(t.Context()); err == nil || !strings.Contains(err.Error(), "too large") {
-		t.Fatalf("oversized complete catalog error = %v", err)
+func TestPublicModelsVariantsKeepTheSizeCap(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		wantLabel string
+		fetch     func(*Client, context.Context) ([]byte, error)
+	}{
+		{"include=endpoints", "/models?include=endpoints", (*Client).PublicModelsWithEndpoints},
+		{"view=compact", "/models?view=compact", (*Client).PublicModelsCompact},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = io.WriteString(w, `{"data":[{"id":"`+strings.Repeat("x", publicModelsMaxBytes)+`"}]}`)
+			}))
+			defer server.Close()
+			client := New(server.URL, "internal", server.Client())
+			if _, err := tc.fetch(client, t.Context()); err == nil || !strings.Contains(err.Error(), "too large") || !strings.Contains(err.Error(), tc.wantLabel) {
+				t.Fatalf("oversized %s catalog error = %v", tc.name, err)
+			}
+		})
 	}
 }
 

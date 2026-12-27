@@ -160,8 +160,9 @@ func TestServeOnePublicModelsHidesControlPlaneFailureBody(t *testing.T) {
 }
 
 // catalogServer answers like the control plane after quill-router#1732: the
-// default list is slim, ?include=endpoints restores per-route detail, and the
-// per-model endpoints route is anonymous. It records every request target.
+// default list is slim, ?include=endpoints restores per-route detail,
+// ?view=compact drops extra metadata fields, and the per-model endpoints route
+// is anonymous. It records every request target.
 func catalogServer(t *testing.T) (*httptest.Server, *[]string) {
 	t.Helper()
 	var mu sync.Mutex
@@ -177,12 +178,16 @@ func catalogServer(t *testing.T) (*httptest.Server, *[]string) {
 		switch {
 		case r.URL.Path == "/v1/models" && r.URL.RawQuery == "include=endpoints":
 			_, _ = io.WriteString(w, `{"data":[`+
-				`{"id":"text-only","architecture":{"output_modalities":["text"]},"trustedrouter":{"endpoints":[{"provider":"full-detail"}]}},`+
-				`{"id":"image-only","architecture":{"output_modalities":["image"]},"trustedrouter":{"endpoints":[{"provider":"full-detail"}]}}]}`)
+				`{"id":"text-only","description":"default-detail","architecture":{"output_modalities":["text"]},"trustedrouter":{"standard":true,"endpoints":[{"provider":"full-detail"}]}},`+
+				`{"id":"image-only","description":"default-detail","architecture":{"output_modalities":["image"]},"trustedrouter":{"standard":false,"endpoints":[{"provider":"full-detail"}]}}]}`)
+		case r.URL.Path == "/v1/models" && r.URL.RawQuery == "view=compact":
+			_, _ = io.WriteString(w, `{"data":[`+
+				`{"id":"text-only","architecture":{"output_modalities":["text"]},"trustedrouter":{"standard":true}},`+
+				`{"id":"image-only","architecture":{"output_modalities":["image"]},"trustedrouter":{"standard":false}}]}`)
 		case r.URL.Path == "/v1/models" && r.URL.RawQuery == "":
 			_, _ = io.WriteString(w, `{"data":[`+
-				`{"id":"text-only","architecture":{"output_modalities":["text"]},"trustedrouter":{}},`+
-				`{"id":"image-only","architecture":{"output_modalities":["image"]},"trustedrouter":{}}]}`)
+				`{"id":"text-only","description":"default-detail","architecture":{"output_modalities":["text"]},"trustedrouter":{"standard":true}},`+
+				`{"id":"image-only","description":"default-detail","architecture":{"output_modalities":["image"]},"trustedrouter":{"standard":false}}]}`)
 		case r.URL.Path == "/v1/models/openai/gpt-4o/endpoints" && r.URL.RawQuery == "":
 			_, _ = io.WriteString(w, `{"data":[{"endpoint_id":"openai/gpt-4o@openai/prepaid"}]}`)
 		default:
@@ -240,6 +245,103 @@ func TestServeOnePublicModelsIncludeEndpointsComposesWithOutputModalities(t *tes
 	_, body := serveOneRequestText(t, gateway, "GET /v1/models?include=endpoints&output_modalities=image HTTP/1.1\r\nHost: api.trustedrouter.com\r\n\r\n")
 	if !strings.Contains(string(body), "image-only") || strings.Contains(string(body), "text-only") || !strings.Contains(string(body), "full-detail") {
 		t.Fatalf("filtered complete catalog = %s", body)
+	}
+}
+
+func TestServeOnePublicModelsRelaysViewCompact(t *testing.T) {
+	server, targets := catalogServer(t)
+	gateway := trustedrouter.New(server.URL, "internal", server.Client())
+
+	classify := func(body []byte) string {
+		s := string(body)
+		switch {
+		case strings.Contains(s, "full-detail"):
+			return "complete"
+		case strings.Contains(s, "default-detail"):
+			return "default"
+		case strings.Contains(s, "text-only"):
+			return "compact"
+		default:
+			return "unknown"
+		}
+	}
+
+	for _, tc := range []struct {
+		query string
+		want  string
+	}{
+		{"", "default"},
+		{"?view=compact", "compact"},
+		{"?view=COMPACT", "compact"},
+		{"?view=%20compact%20", "compact"},
+		{"?view=foo,%20Compact", "compact"},
+		{"?view=foo&view=compact", "compact"},
+		{"?view=foo", "default"},
+		{"?view=", "default"},
+		{"?include=endpoints&view=compact", "complete"},
+		{"?view=compact&include=endpoints", "complete"},
+		{"?include=other&view=compact", "compact"},
+	} {
+		resp, body := serveOneRequestText(t, gateway, "GET /v1/models"+tc.query+" HTTP/1.1\r\nHost: api.trustedrouter.com\r\n\r\n")
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%q status = %d body=%s", tc.query, resp.StatusCode, body)
+		}
+		if got := classify(body); got != tc.want {
+			t.Errorf("%q got %s, want %s: %s", tc.query, got, tc.want, body)
+		}
+	}
+	// One fetch per cached copy, and each query reaches the control plane in
+	// its canonical form only.
+	want := []string{"/v1/models", "/v1/models?view=compact", "/v1/models?include=endpoints"}
+	if fmt.Sprint(*targets) != fmt.Sprint(want) {
+		t.Fatalf("control-plane requests = %v, want %v", *targets, want)
+	}
+}
+
+func TestServeOnePublicModelsViewCompactComposesWithOutputModalities(t *testing.T) {
+	server, targets := catalogServer(t)
+	gateway := trustedrouter.New(server.URL, "internal", server.Client())
+
+	resp, body := serveOneRequestText(t, gateway, "GET /v1/models?view=compact&output_modalities=image HTTP/1.1\r\nHost: api.trustedrouter.com\r\n\r\n")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d body = %s", resp.StatusCode, body)
+	}
+	s := string(body)
+	if !strings.Contains(s, "image-only") || strings.Contains(s, "text-only") || strings.Contains(s, "default-detail") || strings.Contains(s, "full-detail") {
+		t.Fatalf("filtered compact catalog = %s", body)
+	}
+	if want := []string{"/v1/models?view=compact"}; fmt.Sprint(*targets) != fmt.Sprint(want) {
+		t.Fatalf("control-plane requests = %v, want %v", *targets, want)
+	}
+}
+
+func TestServeOneStandardPublicModelsSupportsViewCompact(t *testing.T) {
+	server, targets := catalogServer(t)
+	gateway := trustedrouter.New(server.URL, "internal", server.Client())
+
+	resp, body := serveOneRequestText(t, gateway, "GET /v1/standard/models?view=compact HTTP/1.1\r\nHost: api.trustedrouter.com\r\n\r\n")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("compact standard status = %d body = %s", resp.StatusCode, body)
+	}
+	compact := string(body)
+	if !strings.Contains(compact, "text-only") || strings.Contains(compact, "image-only") ||
+		strings.Contains(compact, "default-detail") || strings.Contains(compact, "full-detail") {
+		t.Fatalf("compact standard catalog = %s", compact)
+	}
+
+	resp, body = serveOneRequestText(t, gateway, "GET /v1/standard/models HTTP/1.1\r\nHost: api.trustedrouter.com\r\n\r\n")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("default standard status = %d body = %s", resp.StatusCode, body)
+	}
+	def := string(body)
+	if !strings.Contains(def, "text-only") || strings.Contains(def, "image-only") ||
+		!strings.Contains(def, "default-detail") || strings.Contains(def, "full-detail") {
+		t.Fatalf("default standard catalog = %s", def)
+	}
+
+	want := []string{"/v1/models?view=compact", "/v1/models"}
+	if fmt.Sprint(*targets) != fmt.Sprint(want) {
+		t.Fatalf("control-plane requests = %v, want %v", *targets, want)
 	}
 }
 
@@ -302,6 +404,7 @@ func TestServeOnePublicCatalogNegotiatesGzip(t *testing.T) {
 	for _, route := range []string{
 		"/v1/models",
 		"/v1/models?include=endpoints",
+		"/v1/models?view=compact",
 		"/v1/models/openai/gpt-4o/endpoints",
 	} {
 		_, identity := serveOneRequestText(t, gateway, "GET "+route+" HTTP/1.1\r\nHost: api.trustedrouter.com\r\n\r\n")
