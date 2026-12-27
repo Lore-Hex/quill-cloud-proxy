@@ -643,6 +643,7 @@ func (c *Client) primaryBaseURL() string {
 }
 
 type Authorization struct {
+	delivery      *peanutDelivery
 	peanutOpen    *opening
 	openingFailed bool
 	// Only set by the internal authorize response, never by public request metadata.
@@ -731,7 +732,7 @@ type Authorization struct {
 // settle or refund retry. Gateway-local auction grants never retry at the
 // control plane, so CopyForRetry returns nil for them.
 func (a *Authorization) CopyForRetry() *Authorization {
-	if a == nil || a.auctionRun != nil {
+	if a == nil || a.auctionRun != nil || a.delivery != nil {
 		return nil
 	}
 	return &Authorization{
@@ -1190,7 +1191,9 @@ func (c *Client) AuthorizeWithRoute(ctx context.Context, bearer string, req *qty
 		return nil, explainSealedRefusal(ctx, err)
 	}
 	c.afterCredentialCheck(ctx, lookupHash, nil)
-	decoded.trackHold()
+	if !decoded.PeanutDelivery() {
+		decoded.trackHold()
+	}
 	decoded.pinControlPlaneEndpoint(controlPlaneEndpoint)
 	decoded.sealed = sealed
 	if sealed {
@@ -1200,10 +1203,10 @@ func (c *Client) AuthorizeWithRoute(ctx context.Context, bearer string, req *qty
 		decoded.cacheAffinityKey, decoded.cacheAffinityExplicit = cacheAffinity(lookupHash, req, routeType)
 	}
 	decoded.RouteType = routeType
-	if !sealed && asyncCohort(routeType) {
+	if !sealed && !decoded.PeanutDelivery() && asyncCohort(routeType) {
 		c.bindAsyncAuthorization(decoded, req, routeType)
 	}
-	if !sealed {
+	if !sealed && !decoded.PeanutDelivery() {
 		startupStart := c.recordStartupAdmissionStart(decoded, routeType)
 		c.retainShadowAuthorization(decoded, req, routeType)
 		startupStart.record(decoded.shadowSettlement != nil)
@@ -1463,6 +1466,9 @@ type SettleResult struct {
 }
 
 func (c *Client) Settle(ctx context.Context, auth *Authorization, usage Usage) (result *SettleResult, err error) {
+	if auth.PeanutDelivery() {
+		return nil, errOpening
+	}
 	if auth != nil && auth.RouteType == "rerank" {
 		ctx = context.WithValue(ctx, rerankSyncKey{}, true)
 	}
@@ -1687,7 +1693,7 @@ func (c *Client) refundDetailed(
 	metadata map[string]any,
 	attribution RefundAttribution,
 ) (*SettleResult, error) {
-	if auth == nil {
+	if auth == nil || auth.PeanutDelivery() {
 		return &SettleResult{}, nil
 	}
 	ctx, err := bindBilling(ctx, auth, refundPath)
@@ -1928,7 +1934,7 @@ func (c *Client) postToControlPlaneWithBootAuth(
 			req.Header.Set("X-TR-OpenAI-Safety", "v1")
 		}
 		if !sealedRequest(ctx, nil) {
-			if c.asyncShadow && path == "/internal/gateway/authorize" && ctx.Value(rerankSyncKey{}) != true {
+			if c.asyncShadow && path == "/internal/gateway/authorize" && ctx.Value(rerankSyncKey{}) != true && ctx.Value(peanutAuthorizeKey{}) == nil {
 				req.Header.Set(shadowPolicyHeader, shadowPolicyV2)
 			}
 			if mode, _ := ctx.Value(asyncModeKey{}).(string); ctx.Value(rerankSyncKey{}) != true && (mode == "async-v1" || mode == "sync") && (path == "/internal/gateway/authorize" || path == "/internal/gateway/settle") {
@@ -1950,7 +1956,7 @@ func (c *Client) postToControlPlaneWithBootAuth(
 			requesttiming.FromContext(ctx).AuthorizeAttempt(req.URL.String())
 		}
 		httpc := c.httpc
-		if sealedRequest(ctx, nil) {
+		if sealedRequest(ctx, nil) || ctx.Value(peanutAuthorizeKey{}) != nil {
 			// A redirect cannot supply a receipt from the pinned authority.
 			local := *httpc
 			local.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }

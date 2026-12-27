@@ -289,6 +289,12 @@ func (c *Client) authorizeAtDecodeSeamWithAdmission(
 			body["peanut_open_ms"] = o.offer.StartedAtMS
 		}
 	}
+	offerDelivery := open != nil && body["model"] == PeanutModel &&
+		body["idempotency_key_source"] == idempotencyKeySourceGateway && body["tags"] == nil
+	if offerDelivery {
+		body["peanut_delivery_v1"] = true
+		ctx = context.WithValue(ctx, peanutAuthorizeKey{}, true)
+	}
 	// Marshal once: SignAuthorize and the retry transport share this exact
 	// slice, so the digest cannot drift from the bytes put on the wire.
 	var bodyBytes []byte
@@ -316,10 +322,7 @@ func (c *Client) authorizeAtDecodeSeamWithAdmission(
 	var wire struct {
 		Data json.RawMessage `json:"data"`
 	}
-	var decoded struct {
-		Data    Authorization   `json:"data"`
-		Opening json.RawMessage `json:"peanut_open_v1"`
-	}
+	var decoded authorizeReply
 	var out any = &decoded
 	var capture *shadowCapture
 	if c.asyncShadow && !sealedRequest(ctx, nil) {
@@ -403,6 +406,14 @@ func (c *Client) authorizeAtDecodeSeamWithAdmission(
 	// acquire dispatch rights. Ordinary calls cannot steal a prepared plan.
 	if !invocation.claimPlan(idempotencyKey, plan) {
 		return nil, controlPlaneEndpoint, idempotencyReplayConflict()
+	}
+	if decoded.Delivery != nil {
+		if !offerDelivery || bootAuthHeader == "" || decoded.Opening != nil || decoded.Data.AuthorizationID != "" ||
+			decoded.Data.CreditReservationID != "" || decoded.Data.IdempotentReplay || decoded.Data.SpendLease != nil {
+			return nil, controlPlaneEndpoint, errOpening
+		}
+		delivery, err := c.bindPeanutDelivery(open, decoded.Delivery, body, bodyBytes, invocationNonce, controlPlaneEndpoint)
+		return delivery, controlPlaneEndpoint, err
 	}
 	if c.spendLease != nil && c.shadow == nil && decoded.Data.SpendLease != nil {
 		var leaseErr error
