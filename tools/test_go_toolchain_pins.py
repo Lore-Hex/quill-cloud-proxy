@@ -53,7 +53,8 @@ STAGE_PINS = {
     ("enclave-go/Dockerfile.enclave.gcp", "builder"): BUILDERS["builder"],
     ("enclave-go/Dockerfile.enclave.gcp.anthropic", "builder"): BUILDERS["builder"],
     ("enclave-go/Dockerfile.enclave.gcp.multi", "builder"): BUILDERS["builder"],
-    ("enclave-go/Dockerfile.enclave.gcp.multi", "local-model-build"): BUILDERS["builder"],
+    ("enclave-go/Dockerfile.enclave.gcp.multi", "peanut-build"): BUILDERS["builder"],
+    ("enclave-go/Dockerfile.enclave.gcp.multi", "walnut-build"): BUILDERS["builder"],
     ("enclave-go/Dockerfile.enclave.gcp.multi", "privatemode"): BUILDERS["privatemode"],
     ("enclave-go/Dockerfile.enclave.gcp.multi", "confai"): BUILDERS["privatemode"],
     ("enclave-go/Dockerfile.enclave.gcp.multi", "near"): BUILDERS["privatemode"],
@@ -245,11 +246,6 @@ class GoToolchainPinsTest(unittest.TestCase):
                         self.assertNotIn(key, stages, "Duplicate Go stage")
                         stages[key] = image
         self.assertEqual(stages, STAGE_PINS, "Go stages must match their reviewed file, name and image")
-
-    def test_local_workers_use_the_pinned_builder(self):
-        content = (ROOT / "enclave-go/Dockerfile.enclave.gcp.multi").read_text()
-        for worker in ("peanut", "walnut"):
-            self.assertEqual(content.splitlines().count(f"FROM local-model-build AS {worker}-build"), 1)
 
     def test_ci_and_release_toolchains_match_modules(self):
         found = {}
