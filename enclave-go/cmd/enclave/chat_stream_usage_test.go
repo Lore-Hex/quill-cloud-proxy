@@ -170,7 +170,7 @@ func TestCutResponsesUsageCountsCachedTokensAsInput(t *testing.T) {
 			usage := reported
 			usage.InputExcludesCache, usage.UsageEstimated = tc.excludesCache, tc.isEstimated
 			fields := map[string]any{"cost_microdollars": 7}
-			annotateCutResponsesUsage(fields, usage)
+			annotateCutResponsesUsage(fields, nil, usage)
 			want := map[string]any{
 				"cost_microdollars": 7,
 				"input_tokens":      tc.wantInput, "input_tokens_details": map[string]any{"cached_tokens": 6},
@@ -182,5 +182,5 @@ func TestCutResponsesUsageCountsCachedTokensAsInput(t *testing.T) {
 			}
 		})
 	}
-	annotateCutResponsesUsage(nil, reported) // a stream that shows no usage
+	annotateCutResponsesUsage(nil, nil, reported) // a stream that shows no usage
 }

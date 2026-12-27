@@ -21,19 +21,23 @@ func annotateChatTerminalUsage(terminal adapter.StreamTerminal, settlement *trus
 	terminal.UsageFields["usage_estimated"] = usage.UsageEstimated
 }
 
-// annotateCutResponsesUsage puts the counts that are billed into the last event
-// of a Responses stream that the gateway itself has cut off. The provider's own
-// last event, which has them for any other stream, never came.
-func annotateCutResponsesUsage(fields map[string]any, usage trustedrouter.Usage) {
+// annotateCutResponsesUsage gives a Responses stream that the gateway itself has
+// cut off the counts that were submitted for settlement. If the control plane had
+// billed the stream's last heartbeat by then, and says for which counts, it is
+// those, so that they fit the cost.
+func annotateCutResponsesUsage(fields map[string]any, settlement *trustedrouter.SettleResult, usage trustedrouter.Usage) {
 	if fields == nil {
 		return
 	}
-	prompt := fullPromptTokens(usage)
+	prompt, cached, output, reasoning := fullPromptTokens(usage), usage.CacheReadInputTokens, usage.OutputTokens, usage.ReasoningTokens
+	if settlement != nil && settlement.Disposition == trustedrouter.DispositionReapedSnapshot && settlement.InputTokens+settlement.OutputTokens > 0 {
+		prompt, cached, output, reasoning = settlement.InputTokens, settlement.CacheReadInputTokens, settlement.OutputTokens, settlement.ReasoningTokens
+	}
 	fields["input_tokens"] = prompt
-	fields["input_tokens_details"] = map[string]any{"cached_tokens": usage.CacheReadInputTokens}
-	fields["output_tokens"] = usage.OutputTokens
-	fields["output_tokens_details"] = map[string]any{"reasoning_tokens": usage.ReasoningTokens}
-	fields["total_tokens"] = prompt + usage.OutputTokens
+	fields["input_tokens_details"] = map[string]any{"cached_tokens": cached}
+	fields["output_tokens"] = output
+	fields["output_tokens_details"] = map[string]any{"reasoning_tokens": reasoning}
+	fields["total_tokens"] = prompt + output
 }
 
 func fullPromptTokens(usage trustedrouter.Usage) int {

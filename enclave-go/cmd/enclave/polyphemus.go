@@ -518,6 +518,32 @@ func annotatePolyphemusUsage(ctx context.Context, usage map[string]any) {
 	usage["provider_usage"] = providerUsage
 }
 
+// withPolyphemusUsage adds the selector's part to the usage that a Responses
+// stream shows. It is added to the cost, so only once the settlement has told
+// that: an asynchronous one does in AfterTerminal, any other in BeforeTerminal.
+func withPolyphemusUsage(ctx context.Context, control *adapter.StreamControl) {
+	var fields map[string]any
+	before, after := control.BeforeTerminal, control.AfterTerminal
+	control.BeforeTerminal = func(terminal adapter.StreamTerminal) error {
+		fields = terminal.UsageFields
+		if after == nil {
+			emit := terminal.Emit
+			terminal.Emit = func() error { annotatePolyphemusUsage(ctx, fields); return emit() }
+		}
+		return before(terminal)
+	}
+	if after == nil {
+		return
+	}
+	control.AfterTerminal = func(result adapter.StreamResult) (map[string]any, error) {
+		metadata, err := after(result)
+		annotatePolyphemusUsage(ctx, fields)
+		settled, _ := metadata["usage"].(map[string]any)
+		annotatePolyphemusUsage(ctx, settled)
+		return metadata, err
+	}
+}
+
 func annotatePolyphemusResponse(ctx context.Context, body []byte) ([]byte, error) {
 	if polyphemusReceiptFromContext(ctx) == nil {
 		return body, nil

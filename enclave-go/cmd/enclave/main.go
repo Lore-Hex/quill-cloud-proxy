@@ -2748,7 +2748,7 @@ func serveStreaming(
 					annotateStreamUsageCost(terminal.UsageFields, settlement)
 					annotateEstimatedTokenUsage(terminal.UsageFields, usage)
 					if terminal.TRFinishReason != "" {
-						annotateCutResponsesUsage(terminal.UsageFields, usage)
+						annotateCutResponsesUsage(terminal.UsageFields, settlement, usage)
 					}
 				} else {
 					annotateChatTerminalUsage(terminal, settlement, usage)
@@ -2885,12 +2885,7 @@ func serveStreaming(
 				return terminal.Emit()
 			}}
 		} else {
-			before := stageDControl.BeforeTerminal
-			stageDControl.BeforeTerminal = func(terminal adapter.StreamTerminal) error {
-				emit := terminal.Emit
-				terminal.Emit = func() error { annotatePolyphemusUsage(ctx, terminal.UsageFields); return emit() }
-				return before(terminal)
-			}
+			withPolyphemusUsage(ctx, stageDControl)
 		}
 		stageDControl.ToolCallID = polyphemusToolCallStamp(ctx)
 	}
