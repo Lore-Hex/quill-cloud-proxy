@@ -25,6 +25,7 @@ const (
 	PricingGeminiTokens PricingKind = "gemini_tokens"
 	PricingOpenAITokens PricingKind = "openai_tokens"
 	PricingFixed        PricingKind = "fixed"
+	PricingTokenHub     PricingKind = "tokenhub"
 )
 
 type ModelSpec struct {
@@ -379,6 +380,13 @@ var modelSpecs = func() map[string]ModelSpec {
 		fixedSquareSpec("tencent/hy-image-v3.5", "tencent", "hy-image-v3.5", "png", map[string]int{"1k": 24_000}),
 		fixedSquareSpec("tencent/seedream-image-v5.0-flash", "tencent", "seedream-image-v5.0-flash", "png", map[string]int{"1k": 18_000}),
 		fixedSquareSpec("tencent/seedream-image-v5.5", "tencent", "seedream-image-v5.5", "png", map[string]int{"1k": 20_000}),
+		tokenHubSpec("minimax-image-h3"),
+		tokenHubSpec("minimax-image-h3-highspeed"),
+		tokenHubSpec("hidream-image-o1-1.5"),
+		tokenHubSpec("hidream-image-o1-1.5-edit"),
+		tokenHubSpec("kling-image-v4"),
+		tokenHubSpec("kling-image-v4-long"),
+		tokenHubSpec("wand-vega-image-2.0-flash"),
 		fixedSquareSpec("qwen/qwen-image-3-pro", "alibaba", "qwen-image-3.0-pro", "png", map[string]int{"1k": 34_380}),
 		fixedSquareSpec("qwen/qwen-image-2.1-pro", "alibaba", "qwen-image-2.1-pro", "png", map[string]int{"1k": 35_333}),
 		fixedSquareSpec("qwen/qwen-image-2.1-turbo", "alibaba", "qwen-image-2.1-turbo", "png", map[string]int{"1k": 14_133}),
@@ -531,7 +539,7 @@ func defaultResolution(spec ModelSpec) string {
 	if spec.Pricing == PricingGeminiTokens {
 		return "1K"
 	}
-	if spec.Pricing == PricingFixed && len(spec.Resolutions) > 0 {
+	if (spec.Pricing == PricingFixed || spec.Pricing == PricingTokenHub) && len(spec.Resolutions) > 0 {
 		return spec.Resolutions[0]
 	}
 	return ""
@@ -689,6 +697,9 @@ func unsupportedRange(field string, minimum, maximum int) *RequestError {
 }
 
 func (r *ResolvedRequest) MaxOutputTokens() int {
+	if r.Spec.Pricing == PricingTokenHub {
+		return tokenHubImages[r.Spec.UpstreamID].limit
+	}
 	if r.Spec.Pricing == PricingGeminiTokens {
 		return googleOutputTokensByResolution[r.Resolution]
 	}

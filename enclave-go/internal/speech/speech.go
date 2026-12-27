@@ -48,6 +48,7 @@ var elevenLabsVoices = []string{
 }
 
 var Models = map[string]Spec{
+	"tencent/mureka-music-v9.5":           {"tencent", "mureka-music-v9.5", []string{"instrumental"}, []string{"mp3"}, 256, 1, 1},
 	"fish-audio/s3-pro":                   {"fish-audio", "s3-pro", []string{"default"}, []string{"wav"}, 256, 1, 1},
 	"fish-audio/s2-pro":                   {"fish-audio", "s2-pro", []string{"default"}, []string{"wav"}, 256, 1, 1},
 	"fish-audio/s2.1-pro":                 {"fish-audio", "s2.1-pro", []string{"default"}, []string{"wav"}, 256, 1, 1},
@@ -120,6 +121,9 @@ func Parse(raw []byte) (*Request, error) {
 	if strings.TrimSpace(req.Input) == "" || utf8.RuneCountInString(req.Input) > spec.MaxCharacters {
 		return nil, &RequestError{"input", "input must be non-empty text within the model character limit"}
 	}
+	if spec.Music() && req.Voice == "" {
+		req.Voice = "instrumental"
+	}
 	if !slices.Contains(spec.Voices, req.Voice) {
 		return nil, &RequestError{"voice", "unsupported voice; see the model's supported_voices"}
 	}
@@ -131,7 +135,7 @@ func Parse(raw []byte) (*Request, error) {
 		if spec.Provider == "tinfoil" || spec.Provider == "deepinfra" || spec.Provider == "fish-audio" {
 			req.Format = "wav"
 		}
-		if spec.Provider == "minimax" {
+		if spec.Provider == "minimax" || spec.Music() {
 			req.Format = "mp3"
 		}
 	}
@@ -172,9 +176,15 @@ func (e *ResponseError) Error() string { return e.Err.Error() }
 func (e *ResponseError) Unwrap() error { return e.Err }
 
 type Client struct {
+	artifactClient    func(*http.Client, string) (*http.Client, error)
 	http              *http.Client
 	keys              map[string]string
 	tinfoilHTTPClient func() (*http.Client, error)
+}
+
+func (c *Client) WithArtifactClient(factory func(*http.Client, string) (*http.Client, error)) *Client {
+	c.artifactClient = factory
+	return c
 }
 
 // WithTinfoilAttestation configures the verified transport at startup. There is
@@ -199,6 +209,9 @@ func (c *Client) Generate(ctx context.Context, req *Request) (*Result, error) {
 	key := c.keys[spec.Provider]
 	if key == "" {
 		return nil, ErrNotConfigured
+	}
+	if spec.Music() {
+		return c.generateMusic(ctx, spec, req, key)
 	}
 	if spec.Provider == "minimax" {
 		return c.generateMiniMax(ctx, spec, req, key)

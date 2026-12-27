@@ -96,10 +96,15 @@ func serveSpeech(ctx context.Context, conn io.Writer, raw []byte, gateway *trust
 	}
 	generationCtx, cancelGeneration := context.WithCancel(ctx)
 	defer cancelGeneration()
-	clientClosed := cancelOnClientDisconnect(generationCtx, cancelGeneration, conn)
+	// Like images, a submitted music generation cannot be recalled. Settle
+	// verified output even when the client disconnects before delivery.
+	disconnected := func() bool { return false }
+	if !spec.Music() {
+		disconnected = cancelOnClientDisconnect(generationCtx, cancelGeneration, conn).Load
+	}
 	authorization.RecordShadowInvocation(authorization.EndpointID, authorization.Provider)
 	result, err := speechProviderGateway.Generate(generationCtx, req)
-	if clientClosed.Load() {
+	if disconnected() {
 		refund(499, "client_closed")
 		return
 	}

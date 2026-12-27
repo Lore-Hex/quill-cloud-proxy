@@ -39,6 +39,9 @@ func validateSeedreamPrompt(prompt string) error {
 
 func (r *Registry) generateTencent(ctx context.Context, resolved *ResolvedRequest, key string) (*Result, error) {
 	spec, ok := Spec(resolved.Request.Model)
+	if ok && spec.Pricing == PricingTokenHub && spec.Provider == "tencent" && resolved.Spec.UpstreamID == spec.UpstreamID && resolved.N == 1 {
+		return r.generateTokenHub(ctx, resolved, key)
+	}
 	if !ok || spec.Provider != "tencent" || spec.UpstreamID != resolved.Spec.UpstreamID || resolved.N != 1 ||
 		resolved.Resolution != "1K" || resolved.AspectRatio != "1:1" || resolved.Format != "png" || len(resolved.Request.InputReferences) != 0 {
 		return nil, errors.New("unsupported Tencent image parameters")

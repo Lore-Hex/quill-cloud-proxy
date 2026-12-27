@@ -1147,6 +1147,13 @@ func decodeExactJSON(raw []byte, target any) error {
 }
 
 func validateOutputShape(resolved *ResolvedRequest, generated *GeneratedImage) error {
+	if resolved.Spec.Pricing == PricingTokenHub {
+		p, ok := tokenHubImages[resolved.Spec.UpstreamID]
+		if !ok || generated.Width != p.width || (p.long && generated.Height <= p.width) || (!p.long && generated.Height != p.width) {
+			return fmt.Errorf("unexpected Tencent image dimensions")
+		}
+		return nil
+	}
 	switch resolved.Spec.Provider {
 	case "byteplus":
 		if generated.Width != 2048 || generated.Height != 2048 {
