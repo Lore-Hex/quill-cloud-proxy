@@ -40,7 +40,7 @@ var (
 	privatemodeRoute = itemRoute("privatemode", glmModel, "glm-5.3-flash")
 	mapleRoute       = itemRoute("maple", flashModel, "deepseek-v4-1-flash-1214")
 	flashRoute       = itemRoute("tinfoil", flashModel, "deepseek-v4-1-flash-1214")
-	newFlashRoute    = itemRoute("chutes", flashModel, "deepseek-ai/DeepSeek-V4.1-Flash-1214-TEE")
+	newFlashRoute    = itemRoute("chutes", flashModel, "a-route/this-build-does-not-admit")
 	chutesRoute      = itemRoute("chutes", "moonshotai/kimi-k3", "moonshotai/Kimi-K3-TEE")
 	nearRoute        = itemRoute("near-ai", glmModel, glmModel)
 	nearDirectRoute  = itemRoute("near-ai", "levanto/sage2", "levanto/sage2")

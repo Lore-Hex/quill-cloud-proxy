@@ -34,6 +34,29 @@ func TestConfidentialRoutesProviderFamilies(t *testing.T) {
 	}
 }
 
+// Chutes serves some models on ordinary machines under their plain name and on
+// confidential machines under a name ending in "-TEE". Every chutes row in
+// confidentialRoutes must point to a distinct "-TEE" deployment.
+func TestChutesRoutesAreItsConfidentialDeployments(t *testing.T) {
+	seen := make(map[string]string)
+	for route := range confidentialRoutes {
+		if route[0] != "chutes" {
+			continue
+		}
+		model, upstream := route[1], route[2]
+		if !strings.HasSuffix(upstream, "-TEE") {
+			t.Errorf("chutes route %q uses upstream %q, which does not end in -TEE", model, upstream)
+		}
+		if prev, dup := seen[upstream]; dup {
+			t.Errorf("chutes upstream %q is used by both %q and %q", upstream, prev, model)
+		}
+		seen[upstream] = model
+	}
+	if len(seen) == 0 {
+		t.Fatal("confidentialRoutes has no chutes rows")
+	}
+}
+
 func TestConfidentialAuctionRoute(t *testing.T) {
 	t.Run("grade alias confidential pairs resolve", func(t *testing.T) {
 		cases := []struct {
@@ -46,6 +69,8 @@ func TestConfidentialAuctionRoute(t *testing.T) {
 			{"privatemode", "z-ai/glm-5.3-flash", "glm-5.3-flash"},
 			{"chutes", "z-ai/glm-5.2", "zai-org/GLM-5.2-TEE"},
 			{"chutes", "deepseek/deepseek-v4-flash-0731", "deepseek-ai/DeepSeek-V4-Flash-0731-TEE"},
+			{"chutes", "deepseek/deepseek-v4.1-flash-1214", "deepseek-ai/DeepSeek-V4.1-Flash-1214-TEE"},
+			{"chutes", "qwen/qwen4-35b-a3b", "Qwen/Qwen4-35B-A3B-TEE"},
 		}
 		for _, tc := range cases {
 			got, ok := ConfidentialAuctionRoute(tc.provider, tc.model)
