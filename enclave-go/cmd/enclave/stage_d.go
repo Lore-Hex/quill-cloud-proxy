@@ -149,20 +149,18 @@ type stageDController struct {
 	// (EstimateInputTokens, the control plane's stage_d_prompt_tokens). The
 	// meter's promptTokens starts there and rises to the provider's count.
 	authorizedPromptTokens int
-	// claudeOutputLimit is the max_tokens that a Claude route was sent.
-	claudeOutputLimit   int
-	seq                 int64
-	lastAccepted        time.Time
-	lastOutput          int
-	capMicro            int64
-	price               trustedrouter.CandidatePrice
-	hasPrice            bool
-	heartbeatLostReason trustedrouter.HeartbeatRejectionReason
-	heartbeatLost       bool
-	sliceInFlight       bool
-	stopOnce            sync.Once
-	stopCh              chan struct{}
-	background          sync.WaitGroup
+	seq                    int64
+	lastAccepted           time.Time
+	lastOutput             int
+	capMicro               int64
+	price                  trustedrouter.CandidatePrice
+	hasPrice               bool
+	heartbeatLostReason    trustedrouter.HeartbeatRejectionReason
+	heartbeatLost          bool
+	sliceInFlight          bool
+	stopOnce               sync.Once
+	stopCh                 chan struct{}
+	background             sync.WaitGroup
 }
 
 func newStageDController(
@@ -407,6 +405,25 @@ func (c *stageDController) promptOverrunMicroLocked() int64 {
 	return max(delivered-authorized, 0)
 }
 
+// reservedOutputTokensLocked is how much output is within the reserved amount
+// whatever the prompt turned out to be and whatever is charged beside the
+// prices that the meter knows. The cap has the prompt estimate and the whole
+// output budget at the dearest candidate's prices, with the fees of a receipt or
+// an app, and what the prompt cost above its estimate is allowed on top. The
+// meter can let more pass: it knows no fees and no one-hour cache writes, and
+// lends to the output what the prompt or the endpoint did not need. If the
+// prompt has reached a tier with dearer output than its estimate, the budget
+// buys less of it.
+func (c *stageDController) reservedOutputTokensLocked(req *types.OpenAIChatRequest) int {
+	budget := trustedrouter.OutputTokenEstimate(req)
+	reserved := c.price.RatesForPrompt(c.authorizedPromptTokens).OutputMicroPerMillion
+	charged := c.price.RatesForPrompt(c.meter.promptTokens).OutputMicroPerMillion
+	if charged <= reserved {
+		return budget
+	}
+	return int(int64(budget) * reserved / charged)
+}
+
 func stageDUsageMicro(price trustedrouter.CandidatePrice, rates trustedrouter.PriceRates, input, output, cached, cacheCreation int) int64 {
 	uncached := max(input-cached-cacheCreation, 0)
 	total := price.RequestFeeMicro +
@@ -434,7 +451,7 @@ func halfUpPerMillion(tokens int, rate int64) int64 {
 func (c *stageDController) terminalUsage(terminal adapter.StreamTerminal, requestID, routeType, selectedModel string, req *types.OpenAIChatRequest, firstTokenSeconds float64) trustedrouter.Usage {
 	c.mu.Lock()
 	meteredInput, meteredOutput, meteredReasoning := c.meter.promptTokens, c.meter.outputTokens(), c.meter.reasoningTokens()
-	heartbeatLost := c.heartbeatLost
+	heartbeatLost, reservedOutput := c.heartbeatLost, c.reservedOutputTokensLocked(req)
 	c.mu.Unlock()
 	input, output, estimated := meteredInput, meteredOutput, true
 	providerExact := terminal.Result.Usage != nil && terminal.Result.Usage.OutputTokens > 0
@@ -452,10 +469,7 @@ func (c *stageDController) terminalUsage(terminal adapter.StreamTerminal, reques
 		// tokens to it, and the meter's count has them already.
 		providerExact, estimated = false, true
 		input, inputReported = reportedInputTokens(reported, meteredInput)
-		output = max(reported.OutputTokens, meteredOutput)
-		if c.claudeOutputLimit > 0 {
-			output = min(output, c.claudeOutputLimit) // the meter estimates from the length of the text
-		}
+		output = min(max(reported.OutputTokens, meteredOutput), reservedOutput)
 		meteredReasoning = min(meteredReasoning, output)
 	}
 	finishReason := terminal.FinishReason

@@ -288,7 +288,7 @@ type cutStreamCounts struct {
 
 type cutStreamCase struct {
 	name, route, reason string
-	limit               int    // on the output, as sent to Claude
+	limit               int    // the request's max_tokens
 	started             string // the usage in Claude's message_start
 	reported            string // by the provider, after the first piece
 	settlement          string // the control plane's answer; it refuses if there is none
@@ -394,6 +394,9 @@ func cutStreamUsage(t *testing.T, tc cutStreamCase) (usage, submitted map[string
 	t.Setenv("QUILL_USAGE_HEARTBEAT", "on")
 	t.Setenv("QUILL_TERMINATE_AT_CAP", "on")
 	authorized := asyncStreamAuthorization(t, tc.route)
+	if tc.started != "" {
+		authorized["model"], authorized["provider"], authorized["endpoint_id"] = "anthropic/claude-v1", "amazon-bedrock", "anthropic/claude-v1@amazon-bedrock/prepaid"
+	}
 	authorized["stage_d"] = map[string]any{"eligible": true}
 	authorized["cap_micro"] = 150 // a token costs a micro-dollar: two pieces, not three
 	if tc.reason == "heartbeat_lost" {
@@ -440,6 +443,9 @@ func cutStreamUsage(t *testing.T, tc cutStreamCase) (usage, submitted map[string
 	}
 	gateway.ConfigureStageDBoot(signer)
 	req := &types.OpenAIChatRequest{Model: "openai/billing-v1", Stream: true, IdempotencyKey: "cut", StreamOptions: &types.ChatStreamOptions{IncludeUsage: true}}
+	if tc.limit > 0 {
+		req.MaxTokens = &tc.limit
+	}
 	auth, err := gateway.AuthorizeWithRoute(t.Context(), "key", req, tc.route)
 	if err != nil {
 		t.Fatal(err)
@@ -467,7 +473,7 @@ func cutStreamUsage(t *testing.T, tc cutStreamCase) (usage, submitted map[string
 		ctx = context.WithValue(ctx, polyphemusContextKey{}, tc.selector)
 	}
 	var out asyncOutput
-	serveStreaming(ctx, &out, provider, req, &types.AnthropicMessagesRequest{MaxTokens: tc.limit}, []llm.InvokeOptions{{Model: auth.Model, Provider: auth.Provider, EndpointID: auth.EndpointID}}, gateway, auth, nil, time.Now(), nil, tc.route, "cut-stream", auth.Model)
+	serveStreaming(ctx, &out, provider, req, &types.AnthropicMessagesRequest{}, []llm.InvokeOptions{{Model: auth.Model, Provider: auth.Provider, EndpointID: auth.EndpointID}}, gateway, auth, nil, time.Now(), nil, tc.route, "cut-stream", auth.Model)
 	wire := out.String()
 	if settlements != 1 || !strings.Contains(wire, `"tr_finish_reason":"`+tc.reason+`"`) {
 		t.Fatalf("%d settlements: %s", settlements, wire)

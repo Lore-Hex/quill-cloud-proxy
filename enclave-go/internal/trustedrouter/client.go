@@ -1020,7 +1020,7 @@ func chatAuthorizeBody(c *Client, lookupHash, idempotencyKey string, minted bool
 		"api_key_lookup_hash":    lookupHash,
 		"model":                  req.Model,
 		"estimated_input_tokens": EstimateInputTokens(req) + req.HostedToolPromptTokens,
-		"max_output_tokens":      outputTokenEstimate(req),
+		"max_output_tokens":      OutputTokenEstimate(req),
 		"max_tokens":             req.MaxTokens,
 		"region":                 c.region,
 		"route_type":             routeType,
@@ -2295,7 +2295,9 @@ func RequestLookupHash(ctx context.Context, bearer string) string {
 	return requestLookupHash(ctx, bearer)
 }
 
-func outputTokenEstimate(req *qtypes.OpenAIChatRequest) int {
+// OutputTokenEstimate is the output budget that the authorization of a request
+// prices: the caller's limit, or 512 tokens if there is none.
+func OutputTokenEstimate(req *qtypes.OpenAIChatRequest) int {
 	if req.MaxTokens != nil && *req.MaxTokens > 0 {
 		return *req.MaxTokens
 	}

@@ -220,6 +220,80 @@ func TestStageDTerminalUsageKeepsMeteredReasoningWithoutProviderTerminalUsage(t 
 // What Claude had counted when the stream started is the least there is, also
 // if nothing of the answer has reached the client. A stream that the provider
 // ends without a final count is billed as before.
+// The meter does not know every price that a stream is charged. Whatever it lets
+// pass, a Claude stream that was cut off costs no more than what was reserved
+// for it, plus what its prompt cost above the estimate.
+func TestCutClaudeStreamCostsNoMoreThanItsReserve(t *testing.T) {
+	flat := func(input, output int64) trustedrouter.PriceRates {
+		return trustedrouter.PriceRates{InputMicroPerMillion: input, OutputMicroPerMillion: output, CachedInputMicroPerMillion: input / 10, CacheCreationMicroPerMillion: input * 5 / 4}
+	}
+	price := func(rates trustedrouter.PriceRates, tiers ...trustedrouter.PriceTier) trustedrouter.CandidatePrice {
+		return trustedrouter.CandidatePrice{EndpointID: "claude", PriceHistoryVersion: 1, Rounding: "half_up_per_million", Rates: rates, Tiers: tiers}
+	}
+	haiku, sonnet := price(flat(1_055_000, 5_275_000)), price(flat(3_165_000, 15_825_000))
+	boundary := int64(100_000)
+	tiered := price(flat(105_500, 527_500), trustedrouter.PriceTier{MaxPromptTokens: &boundary, Rates: flat(105_500, 527_500)}, trustedrouter.PriceTier{Rates: flat(527_500, 2_637_500)})
+	noFee := func(cost int) int { return cost }
+	receipt := func(cost int) int { return (cost*11_200 + 10_549) / 10_550 }
+	markup := func(cost int) int { return cost + (cost*2_000+9_999)/10_000 }
+	for _, tc := range []struct {
+		name             string
+		limit, estimate  int // max_tokens, and the prompt estimate
+		served, dearest  trustedrouter.CandidatePrice
+		fee              func(int) int
+		started          adapter.StreamUsage
+		output, admitted int // tokens: charged, and at least so many passed the meter
+	}{
+		{"exact prices", 0, 10, haiku, haiku, noFee, adapter.StreamUsage{InputTokens: 10}, 512, 512},
+		{"receipt", 0, 10, haiku, haiku, receipt, adapter.StreamUsage{InputTokens: 10}, 512, 540},
+		{"app markup", 0, 10, haiku, haiku, markup, adapter.StreamUsage{InputTokens: 10}, 512, 600},
+		{"one-hour cache writes", 64, 42_410, haiku, haiku, noFee, adapter.StreamUsage{InputTokens: 10, CacheReadInputTokens: 10_000, CacheCreationInputTokens: 32_400, CacheCreation1hInputTokens: 1_200}, 64, 240},
+		{"one-hour cache writes below the estimate", 64, 70_000, haiku, haiku, receipt, adapter.StreamUsage{InputTokens: 10, CacheCreationInputTokens: 34_000, CacheCreation1hInputTokens: 34_000}, 64, 900},
+		{"cheaper fallback", 0, 10, haiku, sonnet, noFee, adapter.StreamUsage{InputTokens: 10}, 512, 1_500},
+		{"longer prompt", 100, 10, haiku, haiku, receipt, adapter.StreamUsage{InputTokens: 9_000}, 100, 105},
+		{"longer prompt in a dearer tier", 1_000, 90_000, tiered, tiered, receipt, adapter.StreamUsage{InputTokens: 110_000}, 200, 210},
+		{"shorter prompt in a cheaper tier", 1_000, 110_000, tiered, tiered, receipt, adapter.StreamUsage{InputTokens: 90_000}, 1_000, 1_000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			charge := func(price trustedrouter.CandidatePrice, input, output, cached, created, created1h int) int {
+				cost, ok := price.CostMicrodollars(input, output, cached, created, created1h, 0)
+				if !ok {
+					t.Fatal("no price")
+				}
+				return tc.fee(cost)
+			}
+			req := &types.OpenAIChatRequest{}
+			if tc.limit > 0 {
+				req.MaxTokens = &tc.limit
+			}
+			reserve := charge(tc.dearest, tc.estimate, trustedrouter.OutputTokenEstimate(req), 0, 0, 0)
+			auth := &trustedrouter.Authorization{AuthorizationID: "cut", CapMicro: int64(reserve), CandidatePrices: []trustedrouter.CandidatePrice{tc.served}}
+			c := newStageDController(t.Context(), nil, auth, nil, nil, stageDConfig{terminateAtCap: true}, time.Now(), "claude", tc.estimate)
+			c.lastAccepted, c.lastOutput = time.Now().Add(time.Hour), 1<<40 // no heartbeat
+			reported := tc.started
+			reported.OutputTokens, reported.OutputUnfinished, reported.InputExcludesCache = 4, true, true
+			c.observeUsage(&reported)
+			delta := adapter.StreamDelta{Type: "text_delta", Text: "text"}
+			var end *adapter.ControlledTermination
+			for !errors.As(c.beforeSlice(delta), &end) {
+				if err := c.afterSlice(delta); err != nil {
+					t.Fatal(err)
+				}
+			}
+			usage := c.terminalUsage(adapter.StreamTerminal{TRFinishReason: end.TRFinishReason, Result: adapter.StreamResult{Usage: &reported}}, "request", "responses", "model", req, 0.1)
+			if usage.OutputTokens != tc.output || c.meter.outputTokens() < tc.admitted {
+				t.Errorf("%d tokens passed and %d are charged, want at least %d and %d", c.meter.outputTokens(), usage.OutputTokens, tc.admitted, tc.output)
+			}
+			cached, created, created1h := usage.CacheReadInputTokens, usage.CacheCreationInputTokens, usage.CacheCreation1hInputTokens
+			prompt := charge(tc.served, usage.InputTokens, 0, cached, created, created1h)
+			allowed := reserve + max(prompt-charge(tc.served, tc.estimate, 0, 0, 0, 0), 0)
+			if cost := charge(tc.served, usage.InputTokens, usage.OutputTokens, cached, created, created1h); cost > allowed+1 { // rounding
+				t.Errorf("costs %d, and %d is allowed", cost, allowed)
+			}
+		})
+	}
+}
+
 func TestStageDTerminalUsageOfClaudeWithoutFinalCount(t *testing.T) {
 	reported := &adapter.StreamUsage{InputTokens: 6, CacheReadInputTokens: 90, OutputTokens: 3, OutputUnfinished: true, InputExcludesCache: true}
 	for _, tc := range []struct {
