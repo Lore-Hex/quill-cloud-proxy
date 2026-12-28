@@ -101,8 +101,9 @@ func candidateSettlement(settlement *trustedrouter.SettleResult, auth *trustedro
 		return settlement
 	}
 	// A heartbeat that was refused as over the limit leaves usage that nobody
-	// accepted. What such a stream costs is only known once it is settled.
-	if usage.FinishReason == "cap_reached" && auth.CapMicro > 0 && int64(cost) > auth.CapMicro {
+	// accepted. What such a stream costs is only known once it is settled, and so
+	// is what one costs whose limit only the heartbeats' answers told.
+	if usage.FinishReason == "cap_reached" && int64(cost) > auth.CapMicro {
 		return settlement
 	}
 	reported := trustedrouter.SettleResult{}

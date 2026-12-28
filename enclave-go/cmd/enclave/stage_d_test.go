@@ -42,7 +42,7 @@ type stageDTerminalOrderConn struct {
 }
 
 func (w *stageDTerminalOrderConn) Write(p []byte) (int, error) {
-	if bytes.Contains(p, []byte(`"tr_finish_reason":`)) && !w.settled.Load() {
+	if (bytes.Contains(p, []byte(`"tr_finish_reason":`)) || bytes.Contains(p, []byte(`"finish_reason":"`))) && !w.settled.Load() {
 		return 0, errors.New("terminal written before settle")
 	}
 	w.mu.Lock()
@@ -565,6 +565,65 @@ func TestStageDControllerPreHeaderSendsPinnedHeartbeatBytes(t *testing.T) {
 	}
 	if !bytes.Equal(wireBody, want) {
 		t.Fatalf("controller heartbeat wire bytes differ\ngot:  %s\nwant: %s", wireBody, want)
+	}
+}
+
+// atEnd calls end once, when all of a stream has been read and before that is told.
+type atEnd struct {
+	stream io.Reader
+	end    func()
+}
+
+func (r *atEnd) Read(p []byte) (int, error) {
+	n, err := r.stream.Read(p)
+	if n == 0 && err == io.EOF && r.end != nil {
+		r.end()
+		r.end = nil
+	}
+	return n, err
+}
+
+// A provider can end its stream without an event that says so, just as the cadence's
+// heartbeat is refused. The client is told of the refusal then too.
+func TestAStreamThatOnlyStopsEndsAsItsRefusedHeartbeatSays(t *testing.T) {
+	for refused, want := range map[string]string{"usage_exceeds_cap": "cap_reached", "stale_seq": "heartbeat_lost", "": ""} {
+		for _, route := range []string{"chat.completions", "responses"} {
+			t.Run(route+"/"+refused, onTestClock(func(t *testing.T) {
+				heartbeats := 0
+				gateway := stageDStreamingGateway(t, func(request *http.Request) (*http.Response, error) {
+					if heartbeats++; heartbeats > 1 && refused != "" {
+						return replayHTTPResponse(request, 409, string(enclaveStageDFixture(t, "rejection_"+refused+".json"))), nil
+					}
+					return replayHTTPResponse(request, 200, fmt.Sprintf(`{"accepted":true,"seq":%d,"cap_micro":300}`, heartbeats)), nil
+				})
+				c := newStageDController(t.Context(), gateway, stageDStreamingAuthorization(), nil, nil,
+					stageDConfig{heartbeatBudget: time.Second}, time.Now(), "anthropic/test", 0)
+				if err := c.preHeader(); err != nil {
+					t.Fatal(err)
+				}
+				defer c.stopCadence()
+				provider := &atEnd{stream: strings.NewReader("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hello\"}}\n\n"), end: func() {
+					time.Sleep(stageDHeartbeatInterval)
+					synctest.Wait()
+				}}
+				var terminal adapter.StreamTerminal
+				control := &adapter.StreamControl{BeforeSlice: c.beforeSlice, AfterSlice: c.afterSlice, ObserveUsage: c.observeUsage,
+					Termination: c.termination, BeforeTerminal: func(s adapter.StreamTerminal) error {
+						terminal = s
+						return s.Emit()
+					}}
+				var out bytes.Buffer
+				var err error
+				if route == "responses" {
+					_, err = adapter.TransformResponsesStreamControlled(provider, &out, "resp_test", "model", 84, nil, nil, nil, control)
+				} else {
+					_, err = adapter.TransformStreamCaptureControlled(provider, &out, "test", "model", true, nil, nil, control)
+				}
+				if err != nil || heartbeats != 2 || terminal.TRFinishReason != want {
+					t.Fatalf("%v after %d heartbeats, ended for %q, want %q: %s", err, heartbeats, terminal.TRFinishReason, want, out.String())
+				}
+			}))
+		}
 	}
 }
 

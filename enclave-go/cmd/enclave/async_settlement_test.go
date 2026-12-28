@@ -524,6 +524,9 @@ func cutStreamUsage(t *testing.T, tc cutStreamCase) (usage, submitted map[string
 		}
 		time.Sleep(stageDHeartbeatInterval + time.Second)
 		_, err := io.WriteString(out, piece("text_delta", "text"))
+		if err == nil {
+			t.Error("a provider that waits could still write after the refusal, so one that never writes again keeps the client waiting")
+		}
 		return err
 	}}
 	ctx := t.Context()
@@ -548,9 +551,17 @@ func cutStreamUsage(t *testing.T, tc cutStreamCase) (usage, submitted map[string
 	type streamEnd struct{ told, reason string }
 	var ends []streamEnd // what the client is told of why the text ends, in the event that ends it
 	var settled []any    // the cost in each settlement event of a Responses stream
-	for _, line := range strings.Split(string(wire), "\n") {
-		data, found := strings.CutPrefix(line, "data: ")
-		if !found || data == "[DONE]" {
+	for len(wire) > 0 {
+		raw, rest, whole := nextSSEEvent(wire)
+		if !whole {
+			t.Fatalf("not a whole event: %q", wire)
+		}
+		wire = rest
+		name, data, done, valid := receiptSSEEvent(raw)
+		if !valid {
+			t.Fatalf("not an event: %q", raw)
+		}
+		if done {
 			continue
 		}
 		var event struct {
@@ -568,8 +579,11 @@ func cutStreamUsage(t *testing.T, tc cutStreamCase) (usage, submitted map[string
 				FinishReason string `json:"finish_reason"`
 			} `json:"choices"`
 		}
-		if err := json.Unmarshal([]byte(data), &event); err != nil {
+		if err := json.Unmarshal(data, &event); err != nil {
 			t.Fatalf("%v: %s", err, data)
+		}
+		if string(name) != event.Type {
+			t.Errorf("an event named %q says that it is %q", name, event.Type)
 		}
 		for _, choice := range event.Choices {
 			if choice.FinishReason != "" {

@@ -273,7 +273,7 @@ func TestReportedSettlementUsesServedCandidateAndCacheConvention(t *testing.T) {
 // A stream that was cut off at its limit has an estimated cost up to that limit. Usage
 // over it comes from a heartbeat that was refused, and its cost is not known.
 func TestACutStreamsEstimatedCostIsWithinItsLimit(t *testing.T) {
-	usage := trustedrouter.Usage{RouteType: "responses", SelectedEndpoint: "served", SelectedModel: "test-model", InputTokens: 20, OutputTokens: 4}
+	usage := trustedrouter.Usage{RouteType: "responses", SelectedEndpoint: "served", SelectedModel: "test-model", InputTokens: 20, OutputTokens: 4, Streamed: true}
 	auth := costReportingAuthorization()
 	uncut := reportedSettlement(nil, auth, usage, nil)
 	if !uncut.HasCost() || uncut.CostMicrodollars < 2 {
@@ -281,10 +281,18 @@ func TestACutStreamsEstimatedCostIsWithinItsLimit(t *testing.T) {
 	}
 	cost := uncut.CostMicrodollars
 	usage.FinishReason = "cap_reached"
-	for limit, known := range map[int]bool{0: true, 1: false, cost - 1: false, cost: true, cost + 1: true, 1000 * cost: true} {
-		auth.CapMicro = int64(limit)
-		if got := reportedSettlement(nil, auth, usage, nil); got.HasCost() != known || known && got.CostMicrodollars != cost {
-			t.Errorf("limit %d: %+v, want the cost %d: %t", limit, got, cost, known)
+	for limit, known := range map[int]bool{0: false, 1: false, cost - 1: false, cost: true, cost + 1: true, 1000 * cost: true} {
+		for _, usage.UsageEstimated = range []bool{false, true} { // by the provider's count, by the meter's
+			for _, settleErr := range []error{nil, context.DeadlineExceeded, &trustedrouter.ControlPlaneError{StatusCode: 503}} {
+				auth.CapMicro = int64(limit)
+				got := reportedSettlement(nil, auth, usage, settleErr)
+				if got.HasCost() != known || known && got.CostMicrodollars != cost {
+					t.Errorf("limit %d, estimated %t, %v: %+v, want the cost %d: %t", limit, usage.UsageEstimated, settleErr, got, cost, known)
+				}
+				if retried := costForRetry(got); (retried != nil) != known || known && *retried != cost {
+					t.Errorf("limit %d, estimated %t, %v: the retry has a cost: %t, want %t", limit, usage.UsageEstimated, settleErr, retried != nil, known)
+				}
+			}
 		}
 	}
 }
