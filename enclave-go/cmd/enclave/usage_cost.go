@@ -6,6 +6,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/billingv1"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 )
 
@@ -84,9 +85,10 @@ func candidateSettlement(settlement *trustedrouter.SettleResult, auth *trustedro
 	if input < 0 {
 		return settlement
 	}
-	// Match normalized_prompt_accounting: only Anthropic's prompt count is
-	// exclusive of cache reads/writes. Other providers include the cache.
-	if provider != "anthropic" {
+	// Match normalized_prompt_accounting: a prompt count in Anthropic's own
+	// format is exclusive of cache reads/writes, also where another provider
+	// sells the model. Other counts include the cache.
+	if billingv1.PromptConvention(provider, model) != "excludes_cache" {
 		input -= min(input, usage.CacheReadInputTokens)
 		input -= min(input, usage.CacheCreationInputTokens)
 	}
