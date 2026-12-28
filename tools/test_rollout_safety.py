@@ -1722,18 +1722,53 @@ esac
     def test_sao_paulo_is_not_managed_as_a_cold_dns_alias(self) -> None:
         terraform = (ROOT / "tools" / "dns" / "main.tf").read_text(encoding="utf-8")
         repair = (ROOT / "tools" / "fix-quillrouter-dns.sh").read_text(encoding="utf-8")
-        aliases = terraform[
-            terraform.index("  quill_cold_region_aliases = [") : terraform.index(
-                "  ]", terraform.index("  quill_cold_region_aliases = [")
-            )
-        ]
-        self.assertNotIn("southamerica-east1", aliases)
+        self.assertIn("setsubtract([", terraform)
+        self.assertNotIn("southamerica-east1", terraform)
         cold_loop = repair[
             repair.index("for region in us-central1") : repair.index(
                 "done", repair.index("for region in us-central1")
             )
         ]
         self.assertNotIn("southamerica-east1", cold_loop)
+
+    def dns_terraform(self) -> str:
+        """All of tools/dns without its comments; tools/dns/tests checks the planned values."""
+        files = sorted((ROOT / "tools" / "dns").glob("*.tf"))
+        text = "\n".join(path.read_text(encoding="utf-8") for path in files)
+        text = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
+        return re.sub(r"^\s*(//|#).*$", "", text, flags=re.MULTILINE)
+
+    def test_dns_terraform_leaves_the_api_records_to_the_reconciler(self) -> None:
+        terraform = self.dns_terraform()
+        blocks = dict(
+            re.findall(
+                r'^resource "google_dns_record_set" "(\w+)" {(.*?)^}', terraform, re.MULTILINE | re.DOTALL
+            )
+        )
+        self.assertEqual(terraform.count('resource "google_dns_record_set"'), len(blocks))
+        names = {label: re.findall(r'^\s*name\s*=\s*"([^"]+)"', body, re.MULTILINE) for label, body in blocks.items()}
+        self.assertEqual(["api-${each.key}.quillrouter.com."], names.pop("quill_api_cold_alias"))
+        for label, found in names.items():
+            with self.subTest(label=label):
+                self.assertEqual(1, len(found))
+                # The reconciler's names: api.*, api-<region>.*, and the
+                # _gateway-vms, _rollout-drain and _acme-challenge names below them.
+                self.assertNotRegex(found[0].lower(), r"(^|\.)api[.-]|^_|\$")
+
+    def test_dns_terraform_forgets_the_api_records_without_deleting_them(self) -> None:
+        terraform = self.dns_terraform()
+        for name in (
+            "trustedrouter_api_cname",
+            "quill_api_a",
+            "quill_api_eu_a",
+            "quill_api_us_east4_a",
+        ):
+            with self.subTest(name=name):
+                self.assertRegex(
+                    terraform,
+                    rf"removed\s*{{\s*from\s*=\s*google_dns_record_set\.{name}\s+"
+                    r"lifecycle\s*{\s*destroy\s*=\s*false\s*}\s*}",
+                )
 
     def test_rollout_holds_old_generation_until_replacements_can_attest(self) -> None:
         deploy = (ROOT / "tools" / "deploy-gcp-mig.sh").read_text(encoding="utf-8")

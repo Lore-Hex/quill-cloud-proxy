@@ -1,0 +1,2 @@
+us-central1:quill-enclave-mig-us
+europe-west2:quill-enclave-mig-london

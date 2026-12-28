@@ -575,6 +575,20 @@ jobs:
           terraform init -backend=false -input=false -lockfile=readonly
           terraform validate -no-color
           terraform test -no-color
+      - name: Validate the hand-applied DNS records with a mocked Google provider
+        if: matrix.part == 'rollout'
+        working-directory: tools/dns
+        timeout-minutes: 5
+        env:
+          TF_IN_AUTOMATION: "true"
+        run: |
+          # The step above installed Terraform.
+          export PATH="$RUNNER_TEMP/terraform-bin:$PATH"
+          export TF_DATA_DIR="$RUNNER_TEMP/dns-records-data"
+          terraform fmt -check -recursive
+          terraform init -backend=false -input=false -lockfile=readonly
+          terraform validate -no-color
+          terraform test -no-color
       - name: Test rollout hold, secondary wave and Azure ACI contracts
         if: matrix.part == 'rollout'
         id: rollout-contracts

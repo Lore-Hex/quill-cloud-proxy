@@ -53,11 +53,11 @@ the fleet by it**, and do not delete any `tr-gateway-*` resource.
 - **4 GCP regions:** `quill-enclave-mig-us` (us-central1),
   `quill-enclave-mig-useast4` (us-east4), `quill-enclave-mig-eu`
   (europe-west4), and `quill-enclave-mig-uswest1` (us-west1), all Intel TDX on
-  `c3-standard-4`. us-west1 is the newest: while it is listed in
-  `tools/gcp-enclave-migs-pending.txt` rather than `tools/gcp-enclave-migs.txt`
-  it is being bootstrapped, and the reconciler publishes
-  `api-us-west1.quillrouter.com` but never adds the region to the canonical
-  answer (see [Adding a gateway region](#adding-a-gateway-region)). São Paulo
+  `c3-standard-4`. A region that is still being bootstrapped is listed in
+  `tools/gcp-enclave-migs-pending.txt` rather than `tools/gcp-enclave-migs.txt`:
+  the reconciler publishes its `api-<gcp-region>.quillrouter.com` but does not
+  add it to the canonical answer (see
+  [Adding a gateway region](#adding-a-gateway-region)). São Paulo
   (`quill-enclave-mig-sa`, southamerica-east1, AMD SEV because TDX is not
   available there) is retired. The MIGs have **no
   autohealing** (the reconciler is the health authority); `deploy-gcp-mig.sh`
@@ -216,10 +216,11 @@ lists pinned in `tools/test_rollout_safety.py`
 (`test_gcp_rollout_inventory_matches_deployed_regions`). That commit redeploys
 the scheduled reconciler and runs a full deploy; from then on the reconciler
 also publishes the region's VMs in `api.trustedrouter.com`, and
-`tools/check-public-tls.py` watches its certificate. `tools/dns/main.tf` still
-lists the region under `quill_cold_region_aliases` (as it does us-central1); no
-pipeline applies that module, but drop the region from the list before applying
-it by hand, or Terraform will try to put the cold CNAME back.
+`tools/check-public-tls.py` watches its certificate. `tools/dns` reads the
+same inventory, so from this commit it no longer declares the region's cold
+CNAME. Do not apply that module between the region's first rollout and this
+commit: Terraform would try to create the CNAME again, and Cloud DNS refuses
+that beside the reconciler's A record, so the apply fails.
 
 ## Catalog
 
