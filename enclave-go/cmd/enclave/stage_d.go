@@ -405,23 +405,32 @@ func (c *stageDController) promptOverrunMicroLocked() int64 {
 	return max(delivered-authorized, 0)
 }
 
+// feeRoundingMicro is more than the rounding of fees can add up to. A receipt
+// rounds a charge up, twice if there is another fee beside it, and an app's
+// markup rounds down, so each of the four charges that the ceiling compares
+// (the cap, the stream, its prompt and the prompt estimate) is off by less than
+// two micro-dollars before the markup. A price below one is charged as one.
+const feeRoundingMicro = 7
+
 // reservedOutputTokensLocked is how much output is within the reserved amount
 // whatever the prompt turned out to be and whatever is charged beside the
 // prices that the meter knows. The cap has the prompt estimate and the whole
 // output budget at the dearest candidate's prices, with the fees of a receipt or
 // an app, and what the prompt cost above its estimate is allowed on top. The
 // meter can let more pass: it knows no fees and no one-hour cache writes, and
-// lends to the output what the prompt or the endpoint did not need. If the
-// prompt has reached a tier with dearer output than its estimate, the budget
-// buys less of it.
+// lends to the output what the prompt or the endpoint did not need. The output
+// of a prompt that has reached a dearer tier than its estimate is less.
 func (c *stageDController) reservedOutputTokensLocked(req *types.OpenAIChatRequest) int {
 	budget := trustedrouter.OutputTokenEstimate(req)
-	reserved := c.price.RatesForPrompt(c.authorizedPromptTokens).OutputMicroPerMillion
-	charged := c.price.RatesForPrompt(c.meter.promptTokens).OutputMicroPerMillion
-	if charged <= reserved {
+	reserved := halfUpPerMillion(budget, c.price.RatesForPrompt(c.authorizedPromptTokens).OutputMicroPerMillion) - feeRoundingMicro
+	rate := c.price.RatesForPrompt(c.meter.promptTokens).OutputMicroPerMillion
+	if rate <= 0 {
 		return budget
 	}
-	return int(int64(budget) * reserved / charged)
+	if reserved < 0 {
+		return 0
+	}
+	return min(budget, int((reserved*1_000_000+499_999)/rate)) // the most that rounds to it
 }
 
 func stageDUsageMicro(price trustedrouter.CandidatePrice, rates trustedrouter.PriceRates, input, output, cached, cacheCreation int) int64 {
@@ -469,7 +478,7 @@ func (c *stageDController) terminalUsage(terminal adapter.StreamTerminal, reques
 		// tokens to it, and the meter's count has them already.
 		providerExact, estimated = false, true
 		input, inputReported = reportedInputTokens(reported, meteredInput)
-		output = min(max(reported.OutputTokens, meteredOutput), reservedOutput)
+		output = max(reported.OutputTokens, min(meteredOutput, reservedOutput))
 		meteredReasoning = min(meteredReasoning, output)
 	}
 	finishReason := terminal.FinishReason

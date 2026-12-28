@@ -69,6 +69,11 @@ data: {"type":"message_stop"}
 // may be settled asynchronously. Its ticket is signed with the key of the test.
 func asyncStreamAuthorization(t *testing.T, route string) map[string]any {
 	t.Helper()
+	return asyncStreamAuthorizationOf(t, route, "openai", "openai/billing-v1")
+}
+
+func asyncStreamAuthorizationOf(t *testing.T, route, provider, model string) map[string]any {
+	t.Helper()
 	raw, err := os.ReadFile("../../internal/trustedrouter/testdata/async_settlement/authorize_v1_builder.json")
 	if err != nil {
 		t.Fatal(err)
@@ -83,6 +88,20 @@ func asyncStreamAuthorization(t *testing.T, route string) map[string]any {
 		t.Fatal(err)
 	}
 	f.Claims["streamed"], f.Claims["route_type"] = true, route
+	endpoint, frozen := model+"@"+provider+"/prepaid", f.Response.Data["billing_snapshot"].(map[string]any)
+	for k, v := range map[string]any{"endpoint_id": endpoint, "provider": provider, "model_id": model, "prompt_convention": billingv1.PromptConvention(provider, model)} {
+		frozen["candidates"].([]any)[0].(map[string]any)[k] = v
+	}
+	raw, _ = json.Marshal(frozen)
+	snapshot, err := billingv1.ParseSnapshot(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hash, err := billingv1.CanonicalHash(snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Claims["snapshot_hash"], f.Response.Data["billing_snapshot_hash"] = hash, hash
 	now := time.Now().Unix()
 	f.Claims["iat"], f.Claims["exp"] = now-1, now+299
 	claims, _ := json.Marshal(f.Claims)
@@ -90,7 +109,7 @@ func asyncStreamAuthorization(t *testing.T, route string) map[string]any {
 	signed := header + "." + base64.RawURLEncoding.EncodeToString(claims)
 	signature := ed25519.Sign(ed25519.NewKeyFromSeed(bytes.Repeat([]byte{1}, 32)), []byte(signed))
 	f.Response.Data["settlement_ticket"] = signed + "." + base64.RawURLEncoding.EncodeToString(signature)
-	for k, v := range map[string]any{"credit_reservation_id": "res-v1", "workspace_id": "ws-v1", "api_key_hash": "key-v1", "invocation_nonce": "nonce-v1", "usage_type": "Credits", "model": "openai/billing-v1", "provider": "openai", "endpoint_id": "openai/billing-v1@openai/prepaid"} {
+	for k, v := range map[string]any{"credit_reservation_id": "res-v1", "workspace_id": "ws-v1", "api_key_hash": "key-v1", "invocation_nonce": "nonce-v1", "usage_type": "Credits", "model": model, "provider": provider, "endpoint_id": endpoint} {
 		f.Response.Data[k] = v
 	}
 	return f.Response.Data
@@ -324,7 +343,7 @@ func TestCutStreamReportsTheUsageOfItsSettlement(t *testing.T) {
 		{name: "Claude", route: "responses", reason: "cap_reached", settlement: settled, started: `{"input_tokens":20,"output_tokens":4}`,
 			want: cutStreamCounts{input: 20, output: 128, reasoning: 64, estimated: true}, wantCost: 99},
 		{name: "Claude, chat", route: "chat.completions", reason: "heartbeat_lost", settlement: settled, started: `{"input_tokens":20,"output_tokens":4}`,
-			want: cutStreamCounts{input: 20, output: 512, reasoning: 64, estimated: true}, wantCost: 99},
+			want: cutStreamCounts{input: 20, output: 505, reasoning: 64, estimated: true}, wantCost: 99},
 		{name: "Claude, cached prompt", route: "responses", reason: "cap_reached", settlement: settled,
 			started:   `{"input_tokens":2,"cache_read_input_tokens":30,"cache_creation_input_tokens":5,"output_tokens":4}`,
 			submitted: &cutStreamCounts{input: 2, cached: 30, created: 5, output: 128, reasoning: 64, estimated: true},
@@ -334,10 +353,10 @@ func TestCutStreamReportsTheUsageOfItsSettlement(t *testing.T) {
 			submitted: &cutStreamCounts{cached: 30, output: 128, reasoning: 64, estimated: true},
 			want:      cutStreamCounts{input: 30, cached: 30, output: 128, reasoning: 64, estimated: true}},
 		{name: "Claude, output limit", route: "chat.completions", reason: "cap_reached", limit: 50, settlement: settled, started: `{"input_tokens":20,"output_tokens":4}`,
-			want: cutStreamCounts{input: 20, output: 50, reasoning: 50, estimated: true}, wantCost: 99},
+			want: cutStreamCounts{input: 20, output: 43, reasoning: 43, estimated: true}, wantCost: 99},
 		{name: "Claude, chat, first heartbeat was billed", route: "chat.completions", reason: "heartbeat_lost", started: `{"input_tokens":20,"output_tokens":4}`,
 			settlement: `{"data":{"settled":true,"already_settled":true,"disposition":"reaped_snapshot","cost_microdollars":24,"input_tokens":20,"output_tokens":4}}`,
-			submitted:  &cutStreamCounts{input: 20, output: 512, reasoning: 64, estimated: true}, want: cutStreamCounts{input: 20, output: 4, estimated: true}, wantCost: 24},
+			submitted:  &cutStreamCounts{input: 20, output: 505, reasoning: 64, estimated: true}, want: cutStreamCounts{input: 20, output: 4, estimated: true}, wantCost: 24},
 		{name: "Claude, no input count", route: "responses", reason: "cap_reached", settlement: settled, started: `{"input_tokens":0,"output_tokens":4}`, want: metered, wantCost: 99},
 		{name: "Claude, final count", route: "responses", reason: "cap_reached", settlement: settled, started: `{"input_tokens":20,"output_tokens":4}`,
 			reported: `{"output_tokens":70,"reasoning_tokens":60}`, want: cutStreamCounts{input: 20, output: 70, reasoning: 60}, wantCost: 99},
@@ -393,10 +412,11 @@ func cutStreamUsage(t *testing.T, tc cutStreamCase) (usage, submitted map[string
 	t.Setenv("TR_ASYNC_SETTLE_TICKET_PUBLIC_KEYS", `{"test":"router-fixture~`+base64.RawURLEncoding.EncodeToString(public)+`"}`)
 	t.Setenv("QUILL_USAGE_HEARTBEAT", "on")
 	t.Setenv("QUILL_TERMINATE_AT_CAP", "on")
-	authorized := asyncStreamAuthorization(t, tc.route)
+	provider, model := "openai", "openai/billing-v1"
 	if tc.started != "" {
-		authorized["model"], authorized["provider"], authorized["endpoint_id"] = "anthropic/claude-v1", "amazon-bedrock", "anthropic/claude-v1@amazon-bedrock/prepaid"
+		provider, model = "amazon-bedrock", "anthropic/claude-v1"
 	}
+	authorized := asyncStreamAuthorizationOf(t, tc.route, provider, model)
 	authorized["stage_d"] = map[string]any{"eligible": true}
 	authorized["cap_micro"] = 150 // a token costs a micro-dollar: two pieces, not three
 	if tc.reason == "heartbeat_lost" {
@@ -442,7 +462,7 @@ func cutStreamUsage(t *testing.T, tc cutStreamCase) (usage, submitted map[string
 		t.Fatal(err)
 	}
 	gateway.ConfigureStageDBoot(signer)
-	req := &types.OpenAIChatRequest{Model: "openai/billing-v1", Stream: true, IdempotencyKey: "cut", StreamOptions: &types.ChatStreamOptions{IncludeUsage: true}}
+	req := &types.OpenAIChatRequest{Model: model, Stream: true, IdempotencyKey: "cut", StreamOptions: &types.ChatStreamOptions{IncludeUsage: true}}
 	if tc.limit > 0 {
 		req.MaxTokens = &tc.limit
 	}
@@ -453,7 +473,7 @@ func cutStreamUsage(t *testing.T, tc cutStreamCase) (usage, submitted map[string
 	if async := os.Getenv("TR_ASYNC_SETTLE_NEGOTIATE") == "on"; gateway.AsyncSettlementNegotiated(auth) != async {
 		t.Fatalf("asynchronous settlement: %t", !async)
 	}
-	provider := &scriptedProviderStreamClient{invoke: func(_ llm.InvokeOptions, out io.Writer) error {
+	client := &scriptedProviderStreamClient{invoke: func(_ llm.InvokeOptions, out io.Writer) error {
 		piece := func(kind, field string) string { // 64 tokens
 			return fmt.Sprintf("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":%q,%q:%q}}\n\n", kind, field, strings.Repeat("x", 256))
 		}
@@ -473,7 +493,7 @@ func cutStreamUsage(t *testing.T, tc cutStreamCase) (usage, submitted map[string
 		ctx = context.WithValue(ctx, polyphemusContextKey{}, tc.selector)
 	}
 	var out asyncOutput
-	serveStreaming(ctx, &out, provider, req, &types.AnthropicMessagesRequest{}, []llm.InvokeOptions{{Model: auth.Model, Provider: auth.Provider, EndpointID: auth.EndpointID}}, gateway, auth, nil, time.Now(), nil, tc.route, "cut-stream", auth.Model)
+	serveStreaming(ctx, &out, client, req, &types.AnthropicMessagesRequest{}, []llm.InvokeOptions{{Model: auth.Model, Provider: auth.Provider, EndpointID: auth.EndpointID}}, gateway, auth, nil, time.Now(), nil, tc.route, "cut-stream", auth.Model)
 	wire := out.String()
 	if settlements != 1 || !strings.Contains(wire, `"tr_finish_reason":"`+tc.reason+`"`) {
 		t.Fatalf("%d settlements: %s", settlements, wire)

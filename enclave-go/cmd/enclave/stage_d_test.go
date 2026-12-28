@@ -235,7 +235,8 @@ func TestCutClaudeStreamCostsNoMoreThanItsReserve(t *testing.T) {
 	tiered := price(flat(105_500, 527_500), trustedrouter.PriceTier{MaxPromptTokens: &boundary, Rates: flat(105_500, 527_500)}, trustedrouter.PriceTier{Rates: flat(527_500, 2_637_500)})
 	noFee := func(cost int) int { return cost }
 	receipt := func(cost int) int { return (cost*11_200 + 10_549) / 10_550 }
-	markup := func(cost int) int { return cost + (cost*2_000+9_999)/10_000 }
+	markup := func(cost int) int { return cost + cost*2_000/10_000 }
+	both := func(cost int) int { return markup(receipt(cost)) }
 	for _, tc := range []struct {
 		name             string
 		limit, estimate  int // max_tokens, and the prompt estimate
@@ -244,15 +245,16 @@ func TestCutClaudeStreamCostsNoMoreThanItsReserve(t *testing.T) {
 		started          adapter.StreamUsage
 		output, admitted int // tokens: charged, and at least so many passed the meter
 	}{
-		{"exact prices", 0, 10, haiku, haiku, noFee, adapter.StreamUsage{InputTokens: 10}, 512, 512},
-		{"receipt", 0, 10, haiku, haiku, receipt, adapter.StreamUsage{InputTokens: 10}, 512, 540},
-		{"app markup", 0, 10, haiku, haiku, markup, adapter.StreamUsage{InputTokens: 10}, 512, 600},
-		{"one-hour cache writes", 64, 42_410, haiku, haiku, noFee, adapter.StreamUsage{InputTokens: 10, CacheReadInputTokens: 10_000, CacheCreationInputTokens: 32_400, CacheCreation1hInputTokens: 1_200}, 64, 240},
-		{"one-hour cache writes below the estimate", 64, 70_000, haiku, haiku, receipt, adapter.StreamUsage{InputTokens: 10, CacheCreationInputTokens: 34_000, CacheCreation1hInputTokens: 34_000}, 64, 900},
-		{"cheaper fallback", 0, 10, haiku, sonnet, noFee, adapter.StreamUsage{InputTokens: 10}, 512, 1_500},
-		{"longer prompt", 100, 10, haiku, haiku, receipt, adapter.StreamUsage{InputTokens: 9_000}, 100, 105},
-		{"longer prompt in a dearer tier", 1_000, 90_000, tiered, tiered, receipt, adapter.StreamUsage{InputTokens: 110_000}, 200, 210},
-		{"shorter prompt in a cheaper tier", 1_000, 110_000, tiered, tiered, receipt, adapter.StreamUsage{InputTokens: 90_000}, 1_000, 1_000},
+		{"no fee", 0, 10, haiku, haiku, noFee, adapter.StreamUsage{InputTokens: 10}, 510, 512},
+		{"receipt", 0, 10, haiku, haiku, receipt, adapter.StreamUsage{InputTokens: 10}, 510, 540},
+		{"app markup", 0, 10, haiku, haiku, markup, adapter.StreamUsage{InputTokens: 10}, 510, 600},
+		{"both, and the prompt is twice its estimate", 0, 5, haiku, haiku, both, adapter.StreamUsage{InputTokens: 10}, 510, 600},
+		{"one-hour cache writes", 64, 42_410, haiku, haiku, noFee, adapter.StreamUsage{InputTokens: 10, CacheReadInputTokens: 10_000, CacheCreationInputTokens: 32_400, CacheCreation1hInputTokens: 1_200}, 62, 240},
+		{"one-hour cache writes below the estimate", 64, 70_000, haiku, haiku, receipt, adapter.StreamUsage{InputTokens: 10, CacheCreationInputTokens: 34_000, CacheCreation1hInputTokens: 34_000}, 62, 900},
+		{"cheaper fallback", 0, 10, haiku, sonnet, noFee, adapter.StreamUsage{InputTokens: 10}, 510, 1_500},
+		{"longer prompt", 100, 10, haiku, haiku, receipt, adapter.StreamUsage{InputTokens: 9_000}, 98, 105},
+		{"longer prompt in a dearer tier", 1_000, 90_000, tiered, tiered, receipt, adapter.StreamUsage{InputTokens: 110_000}, 197, 210},
+		{"shorter prompt in a cheaper tier", 1_000, 110_000, tiered, tiered, receipt, adapter.StreamUsage{InputTokens: 90_000}, 997, 1_000},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			charge := func(price trustedrouter.CandidatePrice, input, output, cached, created, created1h int) int {
@@ -287,10 +289,48 @@ func TestCutClaudeStreamCostsNoMoreThanItsReserve(t *testing.T) {
 			cached, created, created1h := usage.CacheReadInputTokens, usage.CacheCreationInputTokens, usage.CacheCreation1hInputTokens
 			prompt := charge(tc.served, usage.InputTokens, 0, cached, created, created1h)
 			allowed := reserve + max(prompt-charge(tc.served, tc.estimate, 0, 0, 0, 0), 0)
-			if cost := charge(tc.served, usage.InputTokens, usage.OutputTokens, cached, created, created1h); cost > allowed+1 { // rounding
+			if cost := charge(tc.served, usage.InputTokens, usage.OutputTokens, cached, created, created1h); cost > allowed {
 				t.Errorf("costs %d, and %d is allowed", cost, allowed)
 			}
 		})
+	}
+}
+
+// Fees are rounded for each charge, so the difference of two charges is not the
+// charge for the difference. Small prompts and budgets meet every case of that.
+func TestReservedOutputStaysWithinTheCeilingAfterRounding(t *testing.T) {
+	receipt := func(cost int64) int64 { return (cost*11_200 + 10_549) / 10_550 }
+	for name, fee := range map[string]func(int64) int64{
+		"none": func(cost int64) int64 { return cost }, "receipt": receipt,
+		"markup":             func(cost int64) int64 { return cost + cost*2_000/10_000 },
+		"receipt and markup": func(cost int64) int64 { return receipt(cost) + receipt(cost)*2_000/10_000 },
+		"receipt, scan and markup": func(cost int64) int64 {
+			cost = receipt(cost) + (cost*600+9_999)/10_000
+			return cost + cost*10_000/10_000
+		},
+	} {
+		for _, rate := range []int64{105_500, 527_500, 1_055_000, 4_220_000} {
+			boundary := int64(20)
+			rates := func(times int64) trustedrouter.PriceRates {
+				return trustedrouter.PriceRates{InputMicroPerMillion: rate * times, OutputMicroPerMillion: 5 * rate * times}
+			}
+			price := trustedrouter.CandidatePrice{Tiers: []trustedrouter.PriceTier{{MaxPromptTokens: &boundary, Rates: rates(1)}, {Rates: rates(5)}}}
+			charge := func(input, output int) int64 {
+				return fee(stageDUsageMicro(price, price.RatesForPrompt(input), input, output, 0, 0))
+			}
+			for estimate := 1; estimate <= 24; estimate++ {
+				for prompt := 1; prompt <= 48; prompt++ {
+					for _, budget := range []int{1, 9, 64, 512} {
+						c := &stageDController{price: price, authorizedPromptTokens: estimate, meter: stageDMeter{promptTokens: max(prompt, estimate)}}
+						output := c.reservedOutputTokensLocked(&types.OpenAIChatRequest{MaxTokens: &budget})
+						ceiling := charge(estimate, budget) + max(charge(prompt, 0)-charge(estimate, 0), 0)
+						if cost := charge(prompt, output); output > budget || cost > ceiling {
+							t.Fatalf("%s, rate %d, estimate %d, prompt %d: %d of %d tokens cost %d, and %d is allowed", name, rate, estimate, prompt, output, budget, cost, ceiling)
+						}
+					}
+				}
+			}
+		}
 	}
 }
 
