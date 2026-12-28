@@ -7,6 +7,12 @@
 int main() {
     for (const char *marker : {"<|", "<think>", "</think>", "<tool_call>",
                                "</tool_call>", "<tool_response>", "</tool_response>"}) {
+        WalnutText plain;
+        plain.commit("ordinary visible answer", 23);
+        assert(plain.allows(" more text", 10));
+        std::string embedded("plain\0", 6);
+        embedded += marker;
+        assert(!plain.allows(embedded.data(), embedded.size()));
         for (size_t split = 0; split < strlen(marker); ++split) {
             WalnutText text;
             text.commit("ordinary visible answer", 23);

@@ -61,7 +61,7 @@ func repeatShape(ctx context.Context, body map[string]any) ([32]byte, bool) {
 	for _, name := range []string{"invocation_nonce", "idempotency_key", "gateway_request_id", "peanut_open_ms"} {
 		delete(fields, name)
 	}
-	// Implicit text affinity only ranks candidates. Peanut has exactly one.
+	// Implicit text affinity only ranks candidates. Each local model has exactly one.
 	if fields["cache_affinity_explicit"] == false {
 		delete(fields, "cache_affinity_key")
 	}
@@ -117,7 +117,8 @@ func (c *Client) ConfirmPeanutRepeat(ctx context.Context, a *Authorization, paid
 	o := a.peanutOpen
 	proof := o.proof
 	if proof == nil || proof.RepeatWindowMS != repeatLifetime.Milliseconds() || o.repeatShape == ([32]byte{}) ||
-		a.Model != PeanutModel || a.EndpointID != PeanutEndpoint || a.InvocationNonce != proof.Nonce ||
+		a.EndpointID == "" || a.EndpointID != LocalEndpoint(a.Model) || a.EndpointID != proof.Endpoint ||
+		a.EndpointID != o.offer.SelectedEndpointID || a.InvocationNonce != proof.Nonce ||
 		a.AuthorizationID != proof.AuthorizationID || a.Region != c.region || !validLocalAuthorization(a) ||
 		!o.repeatIssued.CompareAndSwap(false, true) {
 		return

@@ -9,13 +9,14 @@ weights in the signed, independently rebuilt GCP image. No runtime download.
 | `hixtube/peanut@trustedrouter/prepaid` | `vertex-0.6-15m-instruct-q4-0` | [VertexResearch](../../enclave-go/peanut/NOTICE.vertex) |
 | `hixtube/walnut@trustedrouter/prepaid` | `nkthebass/tinybrainbot-53m-a9m-hybrid-instruct-pure-q4-0` | [TinyBrainBot](../../enclave-go/peanut/NOTICE.walnut) |
 
-## Walnut scope, 2026-12-27
+## Walnut scope, 2026-12-28
 
 The GCP operator and physical boundary below are unchanged. Walnut uses the
 same single-use worker, UID, CPU pair, pipes and one shared admission slot.
 Only a matching managed authorization may select the fixed `walnut` argument.
-It never takes a preloaded Peanut worker, speculative output, or a combined
-Peanut opening. Text ChatML only, thinking off, no tools, no remote model
+Each model preloads its own worker. Neither can use the other's speculative
+output, opening, delivery approval or reservation. Text ChatML only, thinking
+off, no tools, no remote model
 or fallback. Reject a mixed model/native/endpoint tuple. The 2,048-token
 context includes output (maximum 1,024). The default Q4_0 conversion is
 not equivalent to the reviewed `--pure Q4_0` weights.
@@ -81,7 +82,7 @@ Walnut alone if its eligibility or serving proof fails.
 ## One-use workers and stream opening
 
 Ship the control plane first. On the payment-first path the gateway offers a first heartbeat in the
-boot-signed authorization for direct Peanut streams. Only a matching committed
+boot-signed authorization for direct Peanut and Walnut streams. Only a matching committed
 typed reservation can acknowledge it. A missing acknowledgement keeps the
 ordinary heartbeat; a mismatched one fails before headers. Leased holds keep
 their owner checks. The control-plane log `peanut.opening path=combined`
@@ -99,12 +100,12 @@ reap the process; never reassign it. On a lost authorize reply the provisional
 opening is not evidence of delivery. Verify the ordinary cap, continuation,
 settlement and refund checks as well as TTFT.
 
-For direct Peanut Chat Completions streams only, the gateway can offer
+For direct Peanut and Walnut Chat Completions streams only, the gateway can offer
 `peanut_delivery_v1` in the signed authorization. A delivery grant must
 match the request digest, invocation nonce, exact local Credits tuple and
 region. This permits text, not a charge. An old control plane or an ineligible
 key returns ordinary authorization instead. Explicit idempotency keys,
-spending caps, strict budgets, signed receipts and Walnut stay payment-first.
+spending caps, strict budgets and signed receipts stay payment-first.
 An initial refusal never grants delivery, including a 402.
 
 Check for `peanut.delivery path=before_reserve` at the control plane. The
@@ -143,7 +144,10 @@ path checks the current policy and cannot renew on refusal. Disable issuance
 by rolling back the control-plane change; outstanding permissions expire
 locally without contacting the issuer.
 
-Check one cold request separately from sequential, same-socket warm calls.
+For each model, check one cold request separately from sequential, same-socket
+warm calls. Switching models consumes the permission but requires fresh
+approval. A mixed-model benchmark with a one-second pause cannot measure
+the repeat optimization.
 Measure first non-whitespace content, not response headers, and verify each
 terminal receipt, charge and no-fallback identity. A local hit removes the
 blocking authorize call, not the signed payment call. A failed payment or

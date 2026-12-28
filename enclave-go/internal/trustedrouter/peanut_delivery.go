@@ -66,17 +66,21 @@ type peanutGrant struct {
 func (c *Client) bindPeanutDelivery(o *opening, raw json.RawMessage, body map[string]any, signed []byte, nonce string, authority int) (*Authorization, error) {
 	var grant peanutGrant
 	h := sha256.Sum256(signed)
-	if json.Unmarshal(raw, &grant) != nil || o == nil || o.offer.SelectedEndpointID != PeanutEndpoint ||
+	if json.Unmarshal(raw, &grant) != nil ||
 		authority < 0 || len(nonce) != 32 || grant.Digest != hex.EncodeToString(h[:]) || grant.Nonce != nonce ||
 		grant.Key == "" || grant.Workspace == "" || grant.Region == "" || grant.Region != c.region ||
-		grant.Model != PeanutModel || !LocalIdentity(grant.Provider, grant.Model, grant.Native, grant.Endpoint, grant.Usage) ||
-		grant.Estimate <= 0 || grant.Estimate > 32 || time.Since(o.start) > 5*time.Second {
+		grant.Estimate <= 0 || grant.Estimate > 32 || o == nil || time.Since(o.start) > 5*time.Second {
 		return nil, errOpening
 	}
 	return c.peanutPayment(o, grant, body, nonce, authority)
 }
 
 func (c *Client) peanutPayment(o *opening, grant peanutGrant, body map[string]any, nonce string, authority int) (*Authorization, error) {
+	// Both a fresh grant and a one-use repeat must name this exact worker.
+	if o == nil || body["model"] != grant.Model || o.offer.SelectedEndpointID != grant.Endpoint ||
+		!LocalIdentity(grant.Provider, grant.Model, grant.Native, grant.Endpoint, grant.Usage) {
+		return nil, errOpening
+	}
 	// Freeze the ordinary payment request before returning control to the
 	// handler. Do not retain the user's bearer or any mutable request state.
 	delete(body, "peanut_delivery_v1")
@@ -103,7 +107,7 @@ func (c *Client) peanutPayment(o *opening, grant peanutGrant, body map[string]an
 		a := &reply.Data
 		if err != nil || a.AuthorizationID == "" || a.CreditReservationID == "" || a.IdempotentReplay ||
 			a.InvocationNonce != nonce || a.WorkspaceID != grant.Workspace || a.APIKeyHash != grant.Key ||
-			a.Model != PeanutModel || a.EndpointID != PeanutEndpoint || a.Region != grant.Region || !validLocalAuthorization(a) {
+			a.Model != grant.Model || a.EndpointID != grant.Endpoint || a.Region != grant.Region || !validLocalAuthorization(a) {
 			// An indeterminate hold has no delivery heartbeat; the ordinary
 			// reaper refunds it. Never send a terminal for an unrelated ID.
 			return nil
@@ -120,22 +124,24 @@ func (c *Client) peanutPayment(o *opening, grant peanutGrant, body map[string]an
 		return a
 	}
 	return &Authorization{delivery: d, InvocationNonce: nonce, WorkspaceID: grant.Workspace, APIKeyHash: grant.Key,
-		Model: PeanutModel, RequestedModel: PeanutModel, Provider: grant.Provider, ProviderName: "Hixtube",
-		UpstreamModel: PeanutNative, EndpointID: PeanutEndpoint, UsageType: grant.Usage, LimitUsageType: grant.Usage,
+		Model: grant.Model, RequestedModel: grant.Model, Provider: grant.Provider, ProviderName: "Hixtube",
+		UpstreamModel: grant.Native, EndpointID: grant.Endpoint, UsageType: grant.Usage, LimitUsageType: grant.Usage,
 		Region: grant.Region, GatewayRegion: c.region, RouteType: "chat.completions"}, nil
 }
 
 // Never debit an estimate, an overrun or an unapproved route. The caller
 // closes any unused hold and reports zero only before attempting settlement.
 func (a *Authorization) CoversPeanutUsage(u Usage) bool {
-	if a == nil || !a.HoldUnclosed() || a.peanutOpen == nil || a.Model != PeanutModel ||
-		u.SelectedEndpoint != PeanutEndpoint || u.SelectedModel != PeanutModel || u.UsageEstimated ||
+	if a == nil || !a.HoldUnclosed() || a.peanutOpen == nil ||
+		!LocalIdentity(a.Provider, a.Model, a.UpstreamModel, a.EndpointID, a.UsageType) ||
+		a.peanutOpen.offer.SelectedEndpointID != a.EndpointID ||
+		u.SelectedEndpoint != a.EndpointID || u.SelectedModel != a.Model || u.UsageEstimated ||
 		u.InputTokens <= 0 || u.InputTokens > 2048 || u.OutputTokens <= 0 || u.OutputTokens > 1024 ||
 		u.AdditionalCostMicrodollars != 0 || u.CacheReadInputTokens != 0 || u.CacheCreationInputTokens != 0 ||
 		u.CacheCreation1hInputTokens != 0 || u.PriceTierInputTokens != 0 {
 		return false
 	}
-	price, ok := a.CandidatePrice(PeanutEndpoint)
+	price, ok := a.CandidatePrice(a.EndpointID)
 	if !ok {
 		return false
 	}
