@@ -84,7 +84,7 @@ type storeListEvent struct {
 }
 
 // virtualClock reads synctest's time.Now() plus an adjustable offset so tests
-// that exercise multi-day epoch lifetimes (6-day rotation, 42-day expiry) can
+// that exercise multi-day epoch lifetimes (3-day rotation, 42-day expiry) can
 // fast-forward idle days without simulating hundreds of thousands of 5s polls.
 type virtualClock struct {
 	offsetNs atomic.Int64

@@ -634,11 +634,11 @@ func TestNeedsEpochAndNeedsRotation(t *testing.T) {
 	}
 	fleet.clock.Set(record.SealNotAfter - rotationMarginSeconds - 1)
 	if a.keyring.NeedsRotation() {
-		t.Fatalf("rotation is due with more than 24 hours of seal window left")
+		t.Fatalf("rotation is due with more than 4 days of seal window left")
 	}
 	fleet.clock.Set(record.SealNotAfter - rotationMarginSeconds)
 	if !a.keyring.NeedsRotation() || a.keyring.NeedsEpoch() {
-		t.Fatalf("rotation must be due with exactly 24 hours left, and an epoch is still held")
+		t.Fatalf("rotation must be due with exactly 4 days left, and an epoch is still held")
 	}
 	fleet.clock.Set(record.SealNotAfter - 1)
 	if a.keyring.NeedsEpoch() {
@@ -647,6 +647,46 @@ func TestNeedsEpochAndNeedsRotation(t *testing.T) {
 	fleet.clock.Set(record.SealNotAfter)
 	if !a.keyring.NeedsEpoch() {
 		t.Fatalf("no epoch is needed although none is inside its seal window")
+	}
+}
+
+// An epoch can be sealed to for 7 days, and the next one is due after 3. Kept
+// to for two months, that gives clients two or three epochs to seal to at any
+// time from the second one on, the newest of them with more than 4 days left,
+// and an instance never holds more than 14.
+func TestClientsAlwaysHaveTwoEpochsToSealTo(t *testing.T) {
+	const days = 24 * 60 * 60
+	fleet, a := soloInstance(t)
+	made := []EpochRecord{a.mustCreate()}
+	most := 0
+	for at := int64(testStart + 60*60); at <= testStart+60*days; at += 60 * 60 {
+		fleet.clock.Set(at)
+		if due := (at-testStart)%(3*days) == 0; a.keyring.NeedsRotation() != due {
+			t.Fatalf("%d hours after the first epoch the next one is due: %t, want %t", (at-testStart)/3600, !due, due)
+		} else if due {
+			a.mustAccept(fleet.publish(testDigest("a"))) // A list is good for 14 days.
+			made = append(made, a.mustCreate())
+		}
+		a.keyring.Sweep()
+		most = max(most, len(a.epochIDs()))
+
+		var sealable int
+		var longest int64
+		for _, record := range a.keyring.Records() {
+			if at < record.SealNotAfter {
+				sealable++
+				longest = max(longest, record.SealNotAfter-at)
+			}
+		}
+		if len(made) > 1 && (sealable < 2 || sealable > 3) {
+			t.Fatalf("%d hours after the first epoch clients have %d epochs to seal to, want 2 or 3", (at-testStart)/3600, sealable)
+		}
+		if longest <= 4*days {
+			t.Fatalf("%d hours after the first epoch the newest one has %d hours of seal window left, want more than 96", (at-testStart)/3600, longest/3600)
+		}
+	}
+	if len(made) != 21 || most != 14 {
+		t.Fatalf("made %d epochs in 60 days and held at most %d, want 21 and 14", len(made), most)
 	}
 }
 
