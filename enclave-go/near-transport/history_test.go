@@ -14,7 +14,7 @@ import (
 	near "github.com/nearai/inference-sdk/go"
 )
 
-func reviewDay() time.Time { return time.Date(2026, 12, 24, 20, 0, 0, 0, time.UTC) }
+func reviewDay() time.Time { return time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC) }
 
 // The dedicated worker's compose-manager report as attested on that day.
 func attestedActions(t *testing.T, day string, count int) []near.ComposeManagerAction {
@@ -31,7 +31,7 @@ func attestedActions(t *testing.T, day string, count int) []near.ComposeManagerA
 }
 
 func reviewedActions(t *testing.T) []near.ComposeManagerAction {
-	return attestedActions(t, "2026-12-24", 115)
+	return attestedActions(t, "2026-12-28", 117)
 }
 
 func reviewedDeployment(actions []near.ComposeManagerAction) near.MeasuredDeployment {
@@ -93,21 +93,25 @@ func TestReviewedHistoryAgesOut(t *testing.T) {
 		"prod/GLM-5.3-Flash-SGL-TP4.yaml":        0,
 		"prod/rotate-compose-manager-token.yaml": 90,
 		"prod/util-renew-certificate.yaml":       93,
-		"prod/glm-5.3-flash-vllm-pd2x2.yaml":     112,
 	}
-	for _, a := range actions {
-		at, _ := time.Parse(time.RFC3339Nano, a["timestamp"].(string))
-		for _, cutoff := range []time.Time{at, at.Add(time.Nanosecond)} {
-			state := pruned(actions, cutoff, anchors)
-			if digest := historyDigest(t, withoutReviewedStages(state)); !slices.Contains(want, digest) {
-				want = append(want, digest)
-			}
-			if err := dedicated(reviewDay)(t.Context(), model, reviewedDeployment(state)); err != nil {
-				t.Fatalf("a state of %d actions refused", len(state))
-			}
-			// A stage repeated since the review is still there when older entries have gone.
-			if err := dedicated(reviewDay)(t.Context(), model, reviewedDeployment(append(slices.Clone(state), repeatedStage()))); err != nil {
-				t.Fatalf("a state of %d actions and a repeated stage refused", len(state))
+	// Two possibilities for the pair file's record: the last up of 12-28, or, if
+	// that did not replace it, the last up of 12-23.
+	for _, pair := range []int{116, 110} {
+		anchors["prod/glm-5.3-flash-vllm-pd2x2.yaml"] = pair
+		for _, a := range actions {
+			at, _ := time.Parse(time.RFC3339Nano, a["timestamp"].(string))
+			for _, cutoff := range []time.Time{at, at.Add(time.Nanosecond)} {
+				state := pruned(actions, cutoff, anchors)
+				if digest := historyDigest(t, withoutReviewedStages(state)); !slices.Contains(want, digest) {
+					want = append(want, digest)
+				}
+				if err := dedicated(reviewDay)(t.Context(), model, reviewedDeployment(state)); err != nil {
+					t.Errorf("anchor %d, from %s: a state of %d actions refused, digest %s of %d", pair, cutoff.AddDate(0, 0, 7), len(state), historyDigest(t, withoutReviewedStages(state)), len(withoutReviewedStages(state)))
+				}
+				// A stage repeated since the review is still there when older entries have gone.
+				if err := dedicated(reviewDay)(t.Context(), model, reviewedDeployment(append(slices.Clone(state), repeatedStage()))); err != nil {
+					t.Errorf("a state of %d actions and a repeated stage refused", len(state))
+				}
 			}
 		}
 	}
@@ -137,9 +141,9 @@ func repeatedStage() near.ComposeManagerAction {
 func TestOnlyAReviewedStageMayBeRepeated(t *testing.T) {
 	actions := reviewedActions(t)
 	repeat := repeatedStage()
-	repeat["timestamp"] = actions[114]["timestamp"]
-	if historyDigest(t, []near.ComposeManagerAction{repeat}) != historyDigest(t, actions[114:]) {
-		t.Fatalf("not a repeat of the last reviewed entry: %v", actions[114])
+	repeat["timestamp"] = actions[112]["timestamp"]
+	if historyDigest(t, []near.ComposeManagerAction{repeat}) != historyDigest(t, actions[112:113]) || historyDigest(t, []near.ComposeManagerAction{repeatedStage()}) != historyDigest(t, actions[113:114]) {
+		t.Fatalf("not a repeat of the stage before it: %v", actions[112:114])
 	}
 	if want := []string{
 		"41e6a743c1632eedd51f509f64cd35d84079bf77468f5662bb7fff5d80548869",
@@ -159,7 +163,7 @@ func TestOnlyAReviewedStageMayBeRepeated(t *testing.T) {
 			mixed = append(mixed, repeatedStage())
 		}
 	}
-	if len(others) != 105 || historyDigest(t, withoutReviewedStages(mixed)) != historyDigest(t, others) {
+	if len(others) != 107 || historyDigest(t, withoutReviewedStages(mixed)) != historyDigest(t, others) {
 		t.Fatalf("%d other entries, not what the filter leaves", len(others))
 	}
 	accepts := func(change func(near.ComposeManagerAction)) bool {
@@ -190,7 +194,7 @@ func TestOnlyAReviewedStageMayBeRepeated(t *testing.T) {
 	}
 	// The report itself is left as it was for the checks after this one.
 	manager := reviewedDeployment(append(slices.Clone(actions), repeatedStage()))
-	if err := dedicated(reviewDay)(t.Context(), model, manager); err != nil || len(manager.ComposeManager.Actions) != 116 || historyDigest(t, manager.ComposeManager.Actions[:115]) != "bbe6047e68e18b5d8559db2fd0d16d92583edec8c84c4306d6d303bd94340040" {
+	if err := dedicated(reviewDay)(t.Context(), model, manager); err != nil || len(manager.ComposeManager.Actions) != 118 || historyDigest(t, manager.ComposeManager.Actions[:117]) != attestedDigest {
 		t.Fatalf("report changed: %v, %d actions", err, len(manager.ComposeManager.Actions))
 	}
 }
@@ -206,16 +210,16 @@ func TestUnreviewedHistoryRefused(t *testing.T) {
 	if dedicated(reviewDay)(t.Context(), "z-ai/other", reviewedDeployment(actions)) == nil {
 		t.Fatal("another model accepted")
 	}
-	next := near.ComposeManagerAction{"action": "compose_up", "timestamp": "2026-12-24T12:00:00+00:00", "tag": "v0.0.749",
+	next := near.ComposeManagerAction{"action": "compose_up", "timestamp": "2026-12-28T12:00:00+00:00", "tag": "v0.0.749",
 		"commit": "b79a959588d118d9e8b7408b06543f12d8ab5ae5", "file": "prod/glm-5.3-flash-vllm-pd2x2.yaml",
 		"file_sha256": "46d1111caae772f042f7a4dd21690c93d736b8d866547ca2f22e056a2b266145", "services": []string{"model-vllm-glm53-a-decode0"}}
 	for _, bad := range [][]near.ComposeManagerAction{
 		append(slices.Clone(actions), next),            // a new action needs review
-		slices.Delete(slices.Clone(actions), 112, 113), // the assumed anchor at index 112 is retained in every listed state
+		slices.Delete(slices.Clone(actions), 116, 117), // pair A's restart is retained in every listed state
 		slices.Delete(slices.Clone(actions), 0, 1),     // nor an older anchored entry
-		slices.Delete(slices.Clone(actions), 100, 101), // nor out of timestamp order
-		actions[:112], // truncation
-		append(slices.Clone(actions[:105]), actions[106:]...), // a gap
+		slices.Delete(slices.Clone(actions), 98, 99),   // nor out of timestamp order
+		actions[:114], // truncation: the report before the restart
+		append(slices.Clone(actions[:103]), actions[104:]...), // a gap
 	} {
 		if accepts(reviewedDeployment(bad)) {
 			t.Fatal("unreviewed history accepted")
@@ -269,36 +273,42 @@ func TestReviewExpires(t *testing.T) {
 			t.Fatalf("catalog at %s: want accepted=%v, asked=%v", at, pass, asked)
 		}
 	}
-	captured := time.Date(2026, 12, 24, 19, 35, 0, 0, time.UTC) // Last live read.
+	captured := time.Date(2026, 12, 28, 10, 59, 0, 0, time.UTC) // Last live read.
 	if margin := captured.Add(7 * 24 * time.Hour).Sub(reviewedUntil); margin < 30*time.Minute {
 		t.Fatalf("the review ends %s before an entry made since can age out", margin)
 	}
 }
 
-// The report of December 24 is that of December 23 without the four entries
-// that had aged out, plus seven new ones. Together they show the last recorded
-// compose_up of each pair's engines.
+// The digest the December 28 quote binds.
+const attestedDigest = "a0fa388fa5fa9cf458a755878fdd1cb221f3b2be914da7fd7633b004485a6503"
+
+// The report of December 28 is that of December 24 without the two entries
+// that had aged out, plus four new ones. It shows the last recorded compose_up
+// of each pair's engines.
 func TestReviewsOverlap(t *testing.T) {
-	before, after := attestedActions(t, "2026-12-23", 112), reviewedActions(t)
-	if got := historyDigest(t, before); got != "0d8c2d1e184de1103e18481a0edf4b04a10de1536ee7b56a1e4ae85569218df0" {
-		t.Fatalf("attested digest of December 23: %s", got)
+	before, after := attestedActions(t, "2026-12-24", 115), reviewedActions(t)
+	if got := historyDigest(t, before); got != "bbe6047e68e18b5d8559db2fd0d16d92583edec8c84c4306d6d303bd94340040" {
+		t.Fatalf("attested digest of December 24: %s", got)
+	}
+	if got := historyDigest(t, after); got != attestedDigest {
+		t.Fatalf("attested digest of December 28: %s", got)
 	}
 	kept := slices.DeleteFunc(slices.Clone(before), func(a near.ComposeManagerAction) bool {
-		return a["timestamp"].(string) >= "2026-12-16" && a["timestamp"].(string) < "2026-12-17"
+		return a["timestamp"].(string) >= "2026-12-18" && a["timestamp"].(string) < "2026-12-19"
 	})
-	if len(kept) != 108 || historyDigest(t, kept) != historyDigest(t, after[:108]) {
-		t.Fatalf("%d entries kept from December 23", len(kept))
+	if len(kept) != 113 || historyDigest(t, kept) != historyDigest(t, after[:113]) {
+		t.Fatalf("%d entries kept from December 24", len(kept))
 	}
 	ups := func(a near.ComposeManagerAction, service string) bool {
 		services, _ := a["services"].([]string)
 		return a["action"] == "compose_up" && slices.Contains(services, service)
 	}
 	for service, want := range map[string]string{
-		"model-vllm-glm53-a-prefill0": "49391737", "model-vllm-glm53-a-decode0": "49391737",
+		"model-vllm-glm53-a-prefill0": "46d1111c", "model-vllm-glm53-a-decode0": "46d1111c",
 		"model-vllm-glm53-b-prefill0": "0baa3380", "model-vllm-glm53-b-decode0": "0baa3380",
 	} {
 		file := ""
-		for _, a := range append(slices.Clone(before), after[108:]...) {
+		for _, a := range after {
 			if ups(a, service) {
 				file = a["file_sha256"].(string)
 			}
@@ -328,7 +338,7 @@ func TestEveryOfferedWorkerIsChecked(t *testing.T) {
 		},
 		"compose": func(w *near.VerifiedAttestation) { w.Deployment.RuntimeMeasurements.ComposeHash = "13c4fa81" },
 		"history": func(w *near.VerifiedAttestation) {
-			w.Deployment.ComposeManager.Actions = w.Deployment.ComposeManager.Actions[:112]
+			w.Deployment.ComposeManager.Actions = w.Deployment.ComposeManager.Actions[:114]
 		},
 	}
 	var seen []string
