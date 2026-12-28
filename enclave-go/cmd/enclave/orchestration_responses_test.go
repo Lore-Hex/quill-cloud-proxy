@@ -596,7 +596,8 @@ func TestRunsDoNotSayWhoRejectsTheInput(t *testing.T) {
 }
 
 // When the time for an answer with advice is up, the stream says so, as the whole
-// reply does. That is no secret of a hidden model.
+// reply does. That is no secret of a hidden model. The holds are given back before
+// that, and the comments go on meanwhile.
 func TestRunsSayOnResponsesThatTheirTimeIsUp(t *testing.T) {
 	limit := advisorRequestTimeout
 	advisorRequestTimeout = time.Minute
@@ -604,7 +605,12 @@ func TestRunsSayOnResponsesThatTheirTimeIsUp(t *testing.T) {
 	for _, request := range []string{runAdvised, runHidden, runPartner} {
 		t.Run(requestedModelOf(request), onTestClock(func(t *testing.T) {
 			for _, stream := range []bool{false, true} {
-				got := readResponses(t, runRequests(t, &runPlane{}, &runProvider{runScript: runScript{pause: time.Hour}}, "/v1/responses", responsesBody(request, stream)))
+				began := time.Now()
+				raw := runRequests(t, &runPlane{runTerms: runTerms{refunds: 9 * time.Second}}, &runProvider{runScript: runScript{pause: time.Hour}}, "/v1/responses", responsesBody(request, stream))
+				got, open := readResponses(t, raw), time.Since(began)
+				if want := int(open / sseKeepaliveEvery); stream && got.comments != want {
+					t.Errorf("%d comments in %s, want %d", got.comments, open, want)
+				}
 				if got.fault["status"] != 504.0 || got.fault["message"] != "advisor request deadline exceeded" || got.fault["source"] != "router" {
 					t.Errorf("stream=%t: the answer %d is %v", stream, got.status, got.fault)
 				}

@@ -91,7 +91,9 @@ func newOrchestrationStream(ctx context.Context, conn io.Writer, req *types.Open
 		return client
 	}
 	s := &responsesOrchestrationStream{client: client, id: requestID, model: req.Model, encoded: make(chan struct{})}
-	s.out, s.stopComments = startSSEKeepalive(ctx, client, sseKeepaliveEvery, func(error) {})
+	// The end of ctx is not the end of the stream: the holds of a run whose time is up
+	// are given back first. Close always stops the comments.
+	s.out, s.stopComments = startSSEKeepalive(context.WithoutCancel(ctx), client, sseKeepaliveEvery, func(error) {})
 	chat, chatW := io.Pipe()
 	events, eventsW := io.Pipe()
 	s.chat = chatW

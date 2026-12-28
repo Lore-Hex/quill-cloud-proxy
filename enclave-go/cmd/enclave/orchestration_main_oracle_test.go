@@ -33,15 +33,16 @@ func withoutIDs(text string) string {
 
 // runTerms are the terms of a control plane.
 type runTerms struct {
-	poor    string // the route type that there are no credits for, or "all"
-	closed  string // the route type whose model it does not offer, or "all"
-	bars    string // the route type whose model it keeps from this workspace, or "all"
-	busy    string // the route type whose model has no room at its provider, or "all"
-	unpaid  string // the route type whose bill it does not take, or "all"
-	drops   string // what it gives no reply to: "authorize" or "settle", with a route type if not for all
-	mute    bool   // it does not say why
-	again   bool   // it has seen every call before
-	private string // the model whose route does not say what serves it
+	poor    string        // the route type that there are no credits for, or "all"
+	closed  string        // the route type whose model it does not offer, or "all"
+	bars    string        // the route type whose model it keeps from this workspace, or "all"
+	busy    string        // the route type whose model has no room at its provider, or "all"
+	unpaid  string        // the route type whose bill it does not take, or "all"
+	drops   string        // what it gives no reply to: "authorize" or "settle", with a route type if not for all
+	mute    bool          // it does not say why
+	again   bool          // it has seen every call before
+	private string        // the model whose route does not say what serves it
+	refunds time.Duration // how long it takes to give a hold back
 }
 
 // runPlane is a control plane for answers that take several model calls. It puts
@@ -110,6 +111,7 @@ func (p *runPlane) RoundTrip(r *http.Request) (*http.Response, error) {
 		output, _ := body["actual_output_tokens"].(float64)
 		reply = map[string]any{"settled": true, "generation_id": "gen", "cost_microdollars": input + output, "model": body["selected_model"], "provider": "public-provider"}
 	case "/internal/gateway/refund":
+		time.Sleep(p.refunds)
 		reply = map[string]any{"refunded": true}
 	}
 	asked, err := json.Marshal(body)
