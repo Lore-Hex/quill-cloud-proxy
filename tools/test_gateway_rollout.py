@@ -509,6 +509,7 @@ class RecordOnlyTests(unittest.TestCase):
             where.setdefault(part[1], []).append(step["name"])
         self.assertEqual(where, {
             "rollout": ["Validate import and signer policies with mocked AWS",
+                        "Validate the hand-applied DNS records with a mocked Google provider",
                         "Test rollout hold, secondary wave and Azure ACI contracts"],
             "reconciler": ["Test the DNS reconciler and the balancer's tooling"],
             "helpers": ["Test deploy gate helpers"],

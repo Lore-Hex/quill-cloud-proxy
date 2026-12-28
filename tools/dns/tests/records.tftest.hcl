@@ -24,14 +24,14 @@ run "records" {
     error_message = "The TXT values belong to the name trustedrouter.com itself."
   }
 
-  // Read from the real inventory here too, so that a list frozen in main.tf fails
-  // when a region is promoted.
+  // Subtracted here from the real inventory too, so that a list frozen or cut short
+  // in main.tf fails.
   assert {
-    condition = length(setintersection(
-      keys(google_dns_record_set.quill_api_cold_alias),
+    condition = toset(keys(google_dns_record_set.quill_api_cold_alias)) == setsubtract(
+      ["asia-northeast1", "asia-southeast1", "australia-southeast1", "europe-west2", "northamerica-northeast1"],
       [for line in split("\n", file("../gcp-enclave-migs.txt")) : split(":", line)[0]],
-    )) == 0
-    error_message = "A region with gateways belongs to the reconciler and must have no alias here."
+    )
+    error_message = "Every region without gateways has an alias; one with gateways belongs to the reconciler."
   }
 
   assert {

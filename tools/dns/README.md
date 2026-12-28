@@ -11,9 +11,9 @@ Do not add or import these here. Two owners of one record undo each other.
 
 | Records | Owner |
 |---|---|
-| `api.trustedrouter.com`, `api.quillrouter.com`, and `api-<region>.quillrouter.com` of every region with gateways | `tools/reconcile-enclave-dns.py`, every few minutes, from the gateways that are healthy |
-| `_gateway-vms` and `_rollout-drain` names | The gateway rollout and the reconciler |
-| `_acme-challenge` names of the API | The gateways, while they renew their certificates |
+| Every API name: `api`, `api.confidential`, `api.trusted`, and `api-<region>` of a region with gateways | `tools/reconcile-enclave-dns.py`, every few minutes, from the gateways that are healthy |
+| `_gateway-vms` and `_rollout-drain` names | The reconciler and the gateway rollout |
+| `_acme-challenge` names of the API | The reconciler writes the CNAMEs; the gateways write the TXT values while they renew certificates |
 | Mail records of the subdomains | `ses-records.json` (see "SES authentication records" below), and `infra/ses_auth.tf` and `infra/ses_notices.tf` in quill-router |
 | `_acme-challenge.trustedrouter.com` | `infra/control_lb_certificates.tf` in quill-router |
 
@@ -33,18 +33,19 @@ reconciler's A record.
    `quill-cloud-proxy`: `gcloud auth application-default login`. For a plan,
    `roles/dns.reader` is enough.
 3. Go to `tools/dns`. If your copy has a `terraform.tfstate`, run
-   `terraform state list`. If that shows `cloudflare_record` entries, drop them
-   before `terraform init`, which would otherwise fetch the Cloudflare provider
-   for them. This changes no DNS record.
+   `grep cloudflare_record terraform.tfstate`. If that finds anything, drop those
+   entries before `terraform init`, which would otherwise fetch the Cloudflare
+   provider for them. This changes no DNS record.
 
    ```bash
    terraform state rm cloudflare_record.quill_api_cold_alias \
      cloudflare_record.quill_api_eu_a cloudflare_record.quill_api_us_east4_a
    ```
 
-4. Run `terraform init`. If you have no state file, import the live records (last
-   section) before the first apply.
+4. Run `terraform init`.
 5. Run `terraform plan`. It should report 0 to add, 0 to change, 0 to destroy.
+   A record "to add" that already exists is missing from your state file: import it
+   (last section) before you apply.
    An older state file also holds API records that Terraform "will no longer
    manage"; that is intended and leaves them alone. Anything else is drift: find
    out who changed the live record before you apply.
@@ -102,7 +103,8 @@ authentication records.
 
 ## Import the live records
 
-Only for a copy without a state file. `<name>./<type>` names a record:
+For the records that your state file lacks: all of them if you have no state file.
+`<name>./<type>` names a record:
 
 ```bash
 zone=projects/quill-cloud-proxy/managedZones/trustedrouter-com/rrsets
