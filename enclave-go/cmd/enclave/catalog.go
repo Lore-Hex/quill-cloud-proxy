@@ -152,7 +152,14 @@ func publicModelsQueryHas(rawTarget, param, want string) bool {
 	return false
 }
 
+// filterPublicModelsByOutputModalities follows OpenRouter's output_modalities
+// filter: a row matches if it produces any requested modality, and "all"
+// disables filtering. A match on "image" counts only when the model has a
+// route that can serve it.
 func filterPublicModelsByOutputModalities(body []byte, rawTarget string) ([]byte, error) {
+	if publicModelsQueryHas(rawTarget, "output_modalities", "all") {
+		return body, nil
+	}
 	target, err := url.ParseRequestURI(rawTarget)
 	if err != nil {
 		return nil, fmt.Errorf("invalid catalog request target: %w", err)
@@ -182,23 +189,24 @@ func filterPublicModelsByOutputModalities(body []byte, rawTarget string) ([]byte
 			Architecture struct {
 				OutputModalities []string `json:"output_modalities"`
 			} `json:"architecture"`
+			TrustedRouter struct {
+				PrepaidAvailable *bool `json:"prepaid_available"`
+				BYOKAvailable    *bool `json:"byok_available"`
+			} `json:"trustedrouter"`
 		}
 		if err := json.Unmarshal(row, &shape); err != nil {
 			return nil, fmt.Errorf("decode model row: %w", err)
 		}
-		available := map[string]struct{}{}
 		for _, modality := range shape.Architecture.OutputModalities {
-			available[strings.ToLower(modality)] = struct{}{}
-		}
-		matches := true
-		for modality := range requested {
-			if _, ok := available[modality]; !ok {
-				matches = false
-				break
+			normalized := strings.ToLower(modality)
+			if _, ok := requested[normalized]; !ok {
+				continue
 			}
-		}
-		if matches {
+			if normalized == "image" && !publicModelHasRoute(shape.TrustedRouter.PrepaidAvailable, shape.TrustedRouter.BYOKAvailable) {
+				continue
+			}
 			filtered = append(filtered, row)
+			break
 		}
 	}
 	envelope["data"], err = json.Marshal(filtered)
@@ -206,6 +214,15 @@ func filterPublicModelsByOutputModalities(body []byte, rawTarget string) ([]byte
 		return nil, fmt.Errorf("encode model rows: %w", err)
 	}
 	return json.Marshal(envelope)
+}
+
+// publicModelHasRoute reports whether a model row still has a route that can
+// serve it. A retired model stays listed without a route (both flags present
+// and false), so its "image" output modality should not match; when either
+// flag is absent (an older control plane) or true, it
+// still counts as routable.
+func publicModelHasRoute(prepaid, byok *bool) bool {
+	return prepaid == nil || byok == nil || *prepaid || *byok
 }
 
 // writePublicModelsResponse serves catalog metadata. The body is gzip-encoded
