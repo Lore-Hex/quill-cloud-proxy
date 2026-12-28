@@ -94,8 +94,8 @@ func TestReviewedHistoryAgesOut(t *testing.T) {
 		"prod/rotate-compose-manager-token.yaml": 90,
 		"prod/util-renew-certificate.yaml":       93,
 	}
-	// The pair file's record names pair A's restart of 12-28, or still pair B's
-	// up of 12-23 if the manager saw the restart fail. The report does not say.
+	// Two possibilities for the pair file's record: the last up of 12-28, or, if
+	// that did not replace it, the last up of 12-23.
 	for _, pair := range []int{116, 110} {
 		anchors["prod/glm-5.3-flash-vllm-pd2x2.yaml"] = pair
 		for _, a := range actions {

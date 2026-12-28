@@ -22,10 +22,10 @@ plus four (`TestReviewsOverlap`, both reports in `testdata`):
 | 12-28 05:57:50 | up | pair A's registrar | `46d1111c...` |
 
 The three of 12-28 name `v0.0.749`, commit `b79a9595`. File `46d1111c...` at that
-commit was reviewed on December 24, with every image it pins. It is the file that
-pair A's proxy and registrar were last started from, on 12-23. Pair A's engines
-were last started from `49391737...`; the December 24 review found their
-definitions equal in both files.
+commit was reviewed on December 24, with every image it pins. Before
+this, the last recorded up of pair A's proxy and registrar, on 12-23, named the
+same file, and that of its engines `49391737...`. The December 24 review found the
+engines' definitions equal in both files.
 
 The entries record requested operations, not their outcomes.
 
@@ -38,9 +38,10 @@ instance ID, boot measurements and TCB status, and the gateway's compose hash
 The policy pins this report plus the states it is expected to age into. As before,
 `history_test.go` derives them with a model of the manager's `prune_actions`. The
 manager keeps the last up that matches its record of what is deployed. That record
-is not in the report. It names the new up if the manager saw it succeed, and pair
-B's up of 12-23 if not, so the test derives the states of both cases. Each holds
-reviewed entries only.
+is not in the report. The test models two possibilities, that it names the last up
+of 12-28 or the last up of 12-23, and derives the states of both. Another record
+could give other states, which are refused. Each accepted state holds reviewed
+entries only.
 
 `reviewedUntil` moves from 2026-12-31 19:00Z to **2027-01-04 10:15Z**, 44 minutes
 before an entry made since 10:59Z could age out. **The route stops then unless it
