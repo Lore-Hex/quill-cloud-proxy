@@ -58,8 +58,11 @@ type hiddenOrchGateway struct {
 	// bare hides the route without a public name of its own: no
 	// response_model and no requested_model.
 	bare bool
-	// refuseRescue refuses the backing model, naming its route.
-	refuseRescue bool
+	// refuse is the type of the refusal that a request for the backing model
+	// gets. It names the route, as does that of the settlement of a call to
+	// that model with refuseSettle.
+	refuse       string
+	refuseSettle bool
 }
 
 // newHiddenOrchGateway authorizes hiddenOrchModel onto the internal route.
@@ -82,12 +85,10 @@ func newHiddenOrchGateway(t *testing.T, hide bool) (*trustedrouter.Client, *hidd
 			recorder.mu.Lock()
 			recorder.authorize = append(recorder.authorize, payload)
 			authID := len(recorder.authorize)
-			refuse := recorder.refuseRescue && model == hiddenOrchBacking
+			refuse := recorder.refuse
 			recorder.mu.Unlock()
-			if refuse {
-				w.WriteHeader(http.StatusForbidden)
-				_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"type": "forbidden",
-					"message": fmt.Sprintf("%s is not open on %s of %s", model, hiddenOrchEndpoint, hiddenOrchProvider)}})
+			if refuse != "" && model == hiddenOrchBacking {
+				refuseHiddenOrch(w, refuse)
 				return
 			}
 			data := map[string]any{
@@ -132,6 +133,7 @@ func newHiddenOrchGateway(t *testing.T, hide bool) (*trustedrouter.Client, *hidd
 			recorder.settle = append(recorder.settle, payload)
 			settleID := len(recorder.settle)
 			drop := recorder.dropSettle && model == hiddenOrchBacking
+			refuse := recorder.refuseSettle && model == hiddenOrchBacking
 			if drop {
 				id, _ := payload["authorization_id"].(string)
 				recorder.dropped[id]++
@@ -141,6 +143,10 @@ func newHiddenOrchGateway(t *testing.T, hide bool) (*trustedrouter.Client, *hidd
 				if conn, _, err := w.(http.Hijacker).Hijack(); err == nil {
 					_ = conn.Close()
 				}
+				return
+			}
+			if refuse {
+				refuseHiddenOrch(w, "forbidden")
 				return
 			}
 			provider := "public-provider"
@@ -164,6 +170,17 @@ func newHiddenOrchGateway(t *testing.T, hide bool) (*trustedrouter.Client, *hidd
 		}
 	}))
 	return trustedrouter.New(server.URL, "internal-token", routerPaths(t, server.Client())), recorder, server.Close
+}
+
+// refuseHiddenOrch refuses what is asked for the backing model, and names its route.
+func refuseHiddenOrch(w http.ResponseWriter, kind string) {
+	status := http.StatusForbidden
+	if kind == "idempotency_replay" {
+		status = http.StatusConflict
+	}
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"type": kind,
+		"message": fmt.Sprintf("%s is not open on %s of %s", hiddenOrchBacking, hiddenOrchEndpoint, hiddenOrchProvider)}})
 }
 
 // normalizedSettles drops per-run values (IDs, timing) and sorts, so two runs
@@ -361,8 +378,14 @@ type hiddenOrchCase struct {
 	// bare hides the step's route without a public name of its own.
 	bare bool
 	// overthink makes the hidden step overthink, so it is rescued;
-	// failRescue then fails the rescue, and refuseRescue its authorization.
-	overthink, failRescue, refuseRescue bool
+	// failRescue then fails the rescue.
+	overthink, failRescue bool
+	// refuse refuses the call that continues a hidden step (a rescue, the
+	// answer after a web search) with an error of this type; refuseSettle
+	// refuses the settlement of the hidden steps, which the enclave then
+	// tries again in the background.
+	refuse       string
+	refuseSettle bool
 	// publicClass is an error class that names the provider: published on
 	// the public run, never on the hidden one.
 	publicClass string
@@ -439,7 +462,7 @@ func hiddenOrchCases() []hiddenOrchCase {
 		return subagentWith(stream, hiddenOrchModel, "model/b")
 	}
 
-	return []hiddenOrchCase{
+	cases := []hiddenOrchCase{
 		{name: "selector/json", serve: httpCase("/v1/chat/completions", selector), publicMember: "model/b@public-provider/prepaid"},
 		{name: "selector/caller-json", serve: httpCase("/v1/chat/completions", chatOrchestrationBody(caller, "trustedrouter:selector", selectorParams, false)), publicMember: "model/b@public-provider/prepaid"},
 		{name: "selector/caller-stream", serve: httpCase("/v1/chat/completions", chatOrchestrationBody(caller, "trustedrouter:selector", selectorParams, true)), publicMember: "model/b@public-provider/prepaid"},
@@ -485,11 +508,34 @@ func hiddenOrchCases() []hiddenOrchCase {
 		{name: "synth-code/json-overthinking-rescue", overthink: true, serve: httpCase("/v1/chat/completions", chatOrchestrationBody(trustedRouterSynthCodeModel, "trustedrouter:synth", synthParams, false)), publicMember: "model/b@public-provider/prepaid"},
 		{name: "synth-code/stream-overthinking-rescue", overthink: true, serve: httpCase("/v1/chat/completions", chatOrchestrationBody(trustedRouterSynthCodeModel, "trustedrouter:synth", synthParams, true)), publicMember: "model/b@public-provider/prepaid"},
 		{name: "synth-code/stream-overthinking-rescue-error", overthink: true, failRescue: true, serve: httpCase("/v1/chat/completions", chatOrchestrationBody(trustedRouterSynthCodeModel, "trustedrouter:synth", synthParams, true)), failed: true},
-		{name: "synth-code/json-overthinking-rescue-refused", overthink: true, refuseRescue: true, serve: httpCase("/v1/chat/completions", chatOrchestrationBody(trustedRouterSynthCodeModel, "trustedrouter:synth", synthParams, false)), failed: true},
-		{name: "synth-code/stream-overthinking-rescue-refused", overthink: true, refuseRescue: true, serve: httpCase("/v1/chat/completions", chatOrchestrationBody(trustedRouterSynthCodeModel, "trustedrouter:synth", synthParams, true)), failed: true},
-		{name: "synth-code/responses-json-overthinking-rescue-refused", overthink: true, refuseRescue: true, serve: httpCase("/v1/responses", responsesSynthCode(false)), failed: true},
-		{name: "synth-code/responses-stream-overthinking-rescue-refused", overthink: true, refuseRescue: true, serve: httpCase("/v1/responses", responsesSynthCode(true)), failed: true},
 	}
+	// The control plane refuses the rest of a hidden step, or its bill, and names
+	// the route.
+	chatSynth := func(model, params string) func(bool) string {
+		return func(stream bool) string { return chatOrchestrationBody(model, "trustedrouter:synth", params, stream) }
+	}
+	for _, refused := range []struct {
+		name, path string
+		body       func(stream bool) string
+		run        hiddenOrchCase
+	}{
+		{"synth-code/rescue", "/v1/chat/completions", chatSynth(trustedRouterSynthCodeModel, synthParams), hiddenOrchCase{overthink: true, refuse: "forbidden"}},
+		{"synth-code/rescue-on-responses", "/v1/responses", responsesSynthCode, hiddenOrchCase{overthink: true, refuse: "forbidden"}},
+		{"synth-code/rescue-repeated", "/v1/chat/completions", chatSynth(trustedRouterSynthCodeModel, synthParams), hiddenOrchCase{overthink: true, refuse: "idempotency_replay"}},
+		{"synth-code/first-rescue-repeated", "/v1/chat/completions", chatSynth(trustedRouterSynthCodeModel, strings.Replace(synthParams, `,"model/b"`, "", 1)), hiddenOrchCase{overthink: true, refuse: "idempotency_replay"}},
+		{"synth/bill", "/v1/chat/completions", chatSynth(trustedRouterSynthModel, synthParams), hiddenOrchCase{refuseSettle: true}},
+		{"chat-web-search/answer", "/v1/chat/completions", chatSearch, hiddenOrchCase{webSearch: true, refuse: "forbidden"}},
+		{"chat-web-search/bill", "/v1/chat/completions", chatSearch, hiddenOrchCase{webSearch: true, refuseSettle: true}},
+		{"responses-web-search/answer", "/v1/responses", responsesSearch, hiddenOrchCase{webSearch: true, refuse: "forbidden"}},
+		{"responses-web-search/bill", "/v1/responses", responsesSearch, hiddenOrchCase{webSearch: true, refuseSettle: true}},
+	} {
+		for _, stream := range []bool{false, true} {
+			run := refused.run
+			run.name, run.serve, run.failed = fmt.Sprintf("%s-refused/stream=%t", refused.name, stream), httpCase(refused.path, refused.body(stream)), true
+			cases = append(cases, run)
+		}
+	}
+	return cases
 }
 
 func runHiddenOrchCase(t *testing.T, tc hiddenOrchCase, hide, noUsage bool) ([]byte, *hiddenOrchLLM, *hiddenOrchGateway) {
@@ -510,7 +556,7 @@ func runHiddenOrchCase(t *testing.T, tc hiddenOrchCase, hide, noUsage bool) ([]b
 	recorder.dropSettle = tc.dropSettle > 0
 	recorder.byokMissingKey = tc.byokMissingKey
 	recorder.bare = tc.bare
-	recorder.refuseRescue = tc.refuseRescue
+	recorder.refuse, recorder.refuseSettle = tc.refuse, tc.refuseSettle
 	t.Cleanup(closeGateway)
 	provider := newHiddenOrchLLM(tc.fail)
 	provider.webSearch = tc.webSearch
@@ -564,7 +610,7 @@ func hiddenOrchPrompts(provider *hiddenOrchLLM) string {
 // settlement bills: the prompts and the settle bodies match the public run.
 func assertHiddenOrchSameWork(t *testing.T, tc hiddenOrchCase, hiddenLLM, publicLLM *hiddenOrchLLM, hiddenGateway, publicGateway *hiddenOrchGateway) {
 	t.Helper()
-	if tc.dropSettle == 0 {
+	if tc.dropSettle == 0 && !tc.refuseSettle {
 		hiddenSettles, publicSettles := hiddenGateway.normalizedSettles(t), publicGateway.normalizedSettles(t)
 		if strings.Join(hiddenSettles, "\n") != strings.Join(publicSettles, "\n") {
 			t.Fatalf("settle bodies differ with hiding:\nhidden=%s\npublic=%s", hiddenSettles, publicSettles)

@@ -1149,7 +1149,7 @@ func writeGatewayAuthorizationError(w io.Writer, err error) {
 	observeBillingAuthorizationError(w, err, messageFromControlPlaneError(err, "gateway authorization failed"))
 	if controlErr, ok := idempotencyReplayError(err); ok {
 		writeOpenAIError(
-			w, http.StatusConflict, controlErr.Message,
+			w, http.StatusConflict, messageFromControlPlaneError(err, controlErr.Message),
 			"idempotency_replay", "idempotency_replay", "",
 		)
 		return

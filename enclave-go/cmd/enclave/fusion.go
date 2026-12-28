@@ -1832,9 +1832,15 @@ func runFusionPanelObserved(
 					Result: adapter.StreamResult{
 						Text:         fmt.Sprintf("[panel member %d, model %s failed before producing an answer: %s]", i+1, model, err.Error()),
 						FinishReason: "error",
+						Usage:        result.Result.Usage,
 					},
 					PublicText: fmt.Sprintf("[panel member %d, model %s failed before producing an answer: %s]", i+1, model, publicOrchestrationErrorText(err)),
 					Model:      model,
+					// What it was charged for, if it broke off after it had begun.
+					InputTokens:      result.InputTokens,
+					OutputTokens:     result.OutputTokens,
+					UsageEstimated:   result.UsageEstimated,
+					SettlementResult: result.SettlementResult,
 				}
 				emit(map[string]any{
 					"event": "panel.failed",
@@ -2390,14 +2396,20 @@ func runAuthorizedFusionCallAttempt(
 			clientContext: trustedrouter.ClientContextFromContext(ctx),
 		})
 		if providerErr != nil {
-			err = markHiddenUpstreamError(errors.Join(providerErr, err), authz)
+			err = errors.Join(providerErr, err)
 		}
-		return fusionCallResult{}, &settlementAttemptedError{err}
+		return fusionCallResult{}, &settlementAttemptedError{markHiddenUpstreamError(err, authz)}
 	}
 	if providerErr != nil {
 		// The metered partial generation was billed, so never reclassify it as
 		// a model fallback: the next model would bill the same work again.
-		return fusionCallResult{}, newOrchestrationCallError(providerErr, routeType, req, authz, selectedRoute, options)
+		return fusionCallResult{
+			Result:           adapter.StreamResult{Usage: result.Usage},
+			InputTokens:      inputTokens,
+			OutputTokens:     outputTokens,
+			UsageEstimated:   usageEstimated,
+			SettlementResult: settleResult,
+		}, newOrchestrationCallError(providerErr, routeType, req, authz, selectedRoute, options)
 	}
 	elapsedMS := time.Since(requestStarted).Milliseconds()
 	if selectedModel == "" && authz != nil {
@@ -3994,7 +4006,7 @@ func writeFusionErrorSpent(ctx context.Context, conn io.Writer, trGateway *trust
 	}
 	if controlErr, ok := idempotencyReplayError(err); ok {
 		if spent {
-			writeOpenAIErrorWithHeaders(conn, http.StatusConflict, controlErr.Message, "idempotency_replay", "idempotency_replay", "", spentHeaders)
+			writeOpenAIErrorWithHeaders(conn, http.StatusConflict, messageFromControlPlaneError(err, controlErr.Message), "idempotency_replay", "idempotency_replay", "", spentHeaders)
 			return
 		}
 		writeGatewayAuthorizationError(conn, err)
@@ -4013,8 +4025,7 @@ func writeFusionErrorSpent(ctx context.Context, conn io.Writer, trGateway *trust
 		}
 		headers[shouldRetryHeader] = "false"
 	}
-	message := publicOrchestrationErrorMessage(messageFromControlPlaneError(err, "fusion failed"), err)
-	writeErrorWithSourceHeaders(conn, statusFromControlPlaneError(err), message, "router", headers)
+	writeErrorWithSourceHeaders(conn, statusFromControlPlaneError(err), messageFromControlPlaneError(err, "fusion failed"), "router", headers)
 }
 
 func resolveFusionModelID(model string) string {

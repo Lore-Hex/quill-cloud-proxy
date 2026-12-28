@@ -33,6 +33,7 @@ func withoutIDs(text string) string {
 // runTerms are the terms of a control plane.
 type runTerms struct {
 	poor    string // the route type that there are no credits for, or "all"
+	closed  string // the route type whose model it does not offer, or "all"
 	unpaid  string // the route type whose bill it does not take, or "all"
 	mute    bool   // it does not say why
 	again   bool   // it has seen every call before
@@ -66,6 +67,10 @@ func (p *runPlane) RoundTrip(r *http.Request) (*http.Response, error) {
 		}
 		if p.poor == "all" || p.poor != "" && p.poor == body["route_type"] {
 			status = http.StatusPaymentRequired
+			break
+		}
+		if p.closed == "all" || p.closed != "" && p.closed == body["route_type"] {
+			status, refusal = http.StatusBadRequest, map[string]any{"message": model + " is not offered", "type": "model_not_supported"}
 			break
 		}
 		if p.again {
@@ -125,6 +130,7 @@ func (p *runPlane) bill() string {
 type runScript struct {
 	thinks   bool          // before it answers
 	calls    bool          // the function lookup twice at once, in a step that has it
+	advice   bool          // a worker asks for it before it answers
 	text     string        // of the answer, if not the usual one, or before the call
 	cites    bool          // two pages, whose numbers or addresses are in the text
 	stop     string        // the reason, if the answer or the call does not end by itself
@@ -165,14 +171,24 @@ func (p *runProvider) InvokeStreaming(ctx context.Context, req *types.OpenAIChat
 	default:
 		tools, _ := json.Marshal(req.Tools)
 		calls = p.calls && strings.Contains(string(tools), `"lookup"`)
+		if p.advice && strings.Contains(string(tools), advisorAdviceToolName) && !strings.Contains(string(messages), `"role":"tool"`) {
+			_, err := io.WriteString(out, sseEvents(
+				`{"type":"message_start","message":{"id":"msg_up","type":"message","role":"assistant","content":[],"model":"up","stop_reason":null,"usage":{"input_tokens":20,"output_tokens":0,"cache_read_input_tokens":5}}}`,
+				`{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"call_advice","name":"`+advisorAdviceToolName+`","input":{}}}`,
+				`{"type":"content_block_stop","index":0}`,
+				`{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":70,"reasoning_tokens":60}}`, `{"type":"message_stop"}`))
+			return err
+		}
 	}
 	if p.declines != "" && p.declines == req.Model {
 		text, calls = "I can't help with that.", false
 	}
-	select {
-	case <-time.After(p.pause):
-	case <-ctx.Done():
-		return ctx.Err()
+	if p.pause > 0 { // several waits of zero at once make Go's race detector crash
+		select {
+		case <-time.After(p.pause):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
 	var failure error = &upstreamerror.Error{Status: 429, Body: `{"error":{"message":"slow down","type":"rate_limit_error","code":"busy"}}`}
 	if p.hangup {

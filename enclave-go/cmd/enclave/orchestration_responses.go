@@ -190,9 +190,8 @@ func failOrchestration(stream orchestrationStream, err error, hide bool) bool {
 // orchestrationFailureBody is the error of a response.failed. The failure of a
 // provider reads as it does for one model. The router's own errors and the
 // control plane's refusals read as they do without streaming: it is no fault of a
-// provider that a workspace has no credits. But the refusal of a call to a hidden
-// route may name what serves that. hide is for the models that don't say what
-// serves them. They give no reason, as in a chat stream.
+// provider that a workspace has no credits. hide is for the models that don't say
+// what serves them. They give no reason, as in a chat stream.
 func orchestrationFailureBody(err error, hide bool) map[string]any {
 	status, message := statusFromControlPlaneError(err), messageFromControlPlaneError(err, "fusion failed")
 	var routerErr *adapter.AdapterError
@@ -203,7 +202,6 @@ func orchestrationFailureBody(err error, hide bool) map[string]any {
 		_, body := providerErrorBody(err, nil)
 		return body
 	}
-	message = publicOrchestrationErrorMessage(message, err)
 	if hide {
 		message = "model request failed"
 	}

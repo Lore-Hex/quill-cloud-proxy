@@ -1039,7 +1039,9 @@ func collectAnthropicText(r io.Reader, observer StreamObserver, requireTerminal,
 			return StreamResult{Text: captured.String(), FinishReason: finishReason, ToolCalls: orderedToolCalls(toolCallsByIndex, toolOrder), Thinking: orderedThinking(thinkingByIndex, thinkingOrder), Usage: usage, Citations: citations, SearchResults: searchResults, Decision: decision}, nil
 		}
 	}
-	if err := scanner.Err(); err != nil && !errors.Is(err, io.EOF) {
+	// The scanner reports no end of input: an io.EOF in its error is a provider's
+	// that closed the connection. What had come by then is not a whole answer.
+	if err := scanner.Err(); err != nil && (!errors.Is(err, io.EOF) || retainUsageOnError && sawUpstreamBytes) {
 		if retainUsageOnError {
 			// Metered usage for partial billing, never an interrupted answer.
 			return StreamResult{Usage: usage}, err

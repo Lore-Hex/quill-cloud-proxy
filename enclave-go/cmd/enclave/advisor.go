@@ -765,7 +765,11 @@ func serveAdvisorNonStreaming(
 				}
 				headers[shouldRetryHeader] = "false"
 			}
-			writeErrorWithSourceHeaders(conn, statusFromControlPlaneError(err), messageFromControlPlaneError(err, "model request failed"), "router", headers)
+			message := messageFromControlPlaneError(err, "model request failed")
+			if fusionCanTryNextModel(err) {
+				message = "model request failed" // the refusal of a model may name it
+			}
+			writeErrorWithSourceHeaders(conn, statusFromControlPlaneError(err), message, "router", headers)
 			return
 		}
 		writeFusionError(ctx, conn, trGateway, advisorRequestError(ctx, err))
@@ -812,7 +816,7 @@ func serveAdvisorNonStreaming(
 		adapter.VisibleThinking(req, final.Result.Thinking),
 		totalIn,
 		totalOut,
-		advisorPublicStreamUsage(partnerSettlement, totalIn, totalOut, workerAttempts, advisorAttempts),
+		advisorPublicStreamUsage(partnerSettlement, final, totalIn, totalOut, workerAttempts, advisorAttempts),
 		time.Now().Unix(),
 		details,
 	); err != nil {
@@ -983,7 +987,7 @@ func serveAdvisorStreaming(
 		usage := final
 		usage.InputTokens = totalIn
 		usage.OutputTokens = totalOut
-		usage.Result.Usage = advisorPublicStreamUsage(partnerSettlement, totalIn, totalOut, workerAttempts, advisorAttempts)
+		usage.Result.Usage = advisorPublicStreamUsage(partnerSettlement, final, totalIn, totalOut, workerAttempts, advisorAttempts)
 		details := advisorResponseDetails(config, workerAttempts, advisorAttempts, responseModel, selectedModel, adviceCalls, budgetExhausted)
 		applyPartnerSettlementDetails(details, partnerSettlement)
 		providerUsage := advisorPublicProviderUsage(details)
@@ -2164,17 +2168,19 @@ func advisorTotalCostMicrodollars(groups ...[]fusionCallResult) int {
 	return fusionTotalCostMicrodollars(groups...)
 }
 
-// advisorPublicStreamUsage is what the calls say about the tokens. The input of an
-// answer that is billed as a partner's is the request alone, and none of that came
-// from a cache: what its calls read from one is not part of it.
-func advisorPublicStreamUsage(partner *trustedrouter.SettleResult, inputTokens int, outputTokens int, groups ...[]fusionCallResult) *adapter.StreamUsage {
-	usage := fusionAggregateStreamUsage(inputTokens, outputTokens, groups...)
-	if partner != nil && usage != nil {
-		usage.CacheReadInputTokens = 0
-		usage.CacheCreationInputTokens = 0
-		usage.CacheCreation1hInputTokens = 0
+// advisorPublicStreamUsage is what the calls say about the tokens. An answer that is
+// billed as a partner's has the request for its input and the last call's output for
+// its own (partnerPublicUsageTotals). Of the calls' details only the thinking of that
+// last one is part of it, and nothing that they read from a cache.
+func advisorPublicStreamUsage(partner *trustedrouter.SettleResult, final fusionCallResult, inputTokens int, outputTokens int, groups ...[]fusionCallResult) *adapter.StreamUsage {
+	if partner != nil {
+		var last adapter.StreamUsage
+		if final.Result.Usage != nil {
+			last.ReasoningTokens = final.Result.Usage.ReasoningTokens
+		}
+		groups = [][]fusionCallResult{{{Result: adapter.StreamResult{Usage: &last}}}}
 	}
-	return usage
+	return fusionAggregateStreamUsage(inputTokens, outputTokens, groups...)
 }
 
 func advisorHidePublicMetadata(details map[string]any) bool {
