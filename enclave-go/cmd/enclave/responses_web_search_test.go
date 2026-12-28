@@ -748,3 +748,74 @@ func TestChatWebSearchStreamingCompletesWithCitationsAndUsage(t *testing.T) {
 		t.Fatalf("stream completion count is wrong:\n%s", stream)
 	}
 }
+
+// A stream says why a web search is refused, with the status and the words of the
+// reply that is not streamed. A provider that fails reads as it did.
+func TestWebSearchStreamsSayWhyTheyAreRefused(t *testing.T) {
+	previous := enclaveWebSearchClient
+	enclaveWebSearchClient = &fakeResponsesWebSearcher{}
+	t.Cleanup(func() { enclaveWebSearchClient = previous })
+	type failure struct {
+		Status  int
+		Message string
+	}
+	for path, body := range map[string]string{
+		"/v1/chat/completions": `{"model":"model/plain","tools":[{"type":"web_search"}],"stream":%t,"messages":[{"role":"user","content":"What changed?"}]}`,
+		"/v1/responses":        `{"model":"model/plain","tools":[{"type":"web_search"}],"stream":%t,"input":"What changed?"}`,
+	} {
+		for _, tc := range []struct {
+			name     string
+			plane    runTerms
+			provider runScript
+			streamed failure
+			plain    failure
+		}{
+			{"no credits", runTerms{poor: "all"}, runScript{}, failure{402, "Insufficient credits"}, failure{402, "Insufficient credits"}},
+			{"no reason", runTerms{poor: "all", mute: true}, runScript{}, failure{402, "web search failed"}, failure{402, "web search failed"}},
+			{"the provider fails", runTerms{}, runScript{fails: "all"}, failure{429, "slow down"}, failure{429, "web search failed"}},
+		} {
+			t.Run(strings.Trim(path, "/")+"/"+tc.name, func(t *testing.T) {
+				ask := func(stream bool) (*http.Response, string) {
+					raw := runRequests(t, &runPlane{runTerms: tc.plane}, &runProvider{runScript: tc.provider}, path, fmt.Sprintf(body, stream))
+					response, err := http.ReadResponse(bufio.NewReader(strings.NewReader(raw)), nil)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer response.Body.Close()
+					reply, err := io.ReadAll(response.Body)
+					if err != nil {
+						t.Fatal(err)
+					}
+					return response, string(reply)
+				}
+				response, reply := ask(true)
+				if response.StatusCode != http.StatusOK || !strings.HasSuffix(reply, "\n\ndata: [DONE]\n\n") || strings.Count(reply, "[DONE]") != 1 {
+					t.Fatalf("status %d: %s", response.StatusCode, reply)
+				}
+				events := strings.Split(strings.TrimSuffix(reply, "\n\ndata: [DONE]\n\n"), "\n\n")
+				_, last, _ := strings.Cut(events[len(events)-1], "data: ")
+				var event struct {
+					Error    failure
+					Response struct{ Error failure }
+				}
+				if err := json.Unmarshal([]byte(last), &event); err != nil {
+					t.Fatalf("%v: %s", err, last)
+				}
+				if got := event.Error; path == "/v1/chat/completions" && got != tc.streamed {
+					t.Errorf("the stream ends with %+v, want %+v", got, tc.streamed)
+				}
+				if got := event.Response.Error; path == "/v1/responses" && got != tc.streamed {
+					t.Errorf("the stream ends with %+v, want %+v", got, tc.streamed)
+				}
+				response, reply = ask(false)
+				var whole struct{ Error failure }
+				if err := json.Unmarshal([]byte(reply), &whole); err != nil {
+					t.Fatalf("%v: %s", err, reply)
+				}
+				if got := (failure{response.StatusCode, whole.Error.Message}); got != tc.plain {
+					t.Errorf("without streaming it is %+v, want %+v", got, tc.plain)
+				}
+			})
+		}
+	}
+}
