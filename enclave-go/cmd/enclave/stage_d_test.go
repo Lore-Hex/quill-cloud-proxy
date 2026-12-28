@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -586,8 +587,11 @@ func (r *atEnd) Read(p []byte) (int, error) {
 // A provider can end its stream without an event that says so, just as the cadence's
 // heartbeat is refused. The client is told of the refusal then too.
 func TestAStreamThatOnlyStopsEndsAsItsRefusedHeartbeatSays(t *testing.T) {
-	for refused, want := range map[string]string{"usage_exceeds_cap": "cap_reached", "stale_seq": "heartbeat_lost", "": ""} {
-		for _, route := range []string{"chat.completions", "responses"} {
+	for route, wants := range map[string]map[string]streamEnd{
+		"chat.completions": {"usage_exceeds_cap": {"length", "cap_reached"}, "stale_seq": {"stop", "heartbeat_lost"}, "": {"stop", ""}},
+		"responses":        {"usage_exceeds_cap": {"max_output_tokens", "cap_reached"}, "stale_seq": {"server_error", "heartbeat_lost"}, "": {"completed", ""}},
+	} {
+		for refused, want := range wants {
 			t.Run(route+"/"+refused, onTestClock(func(t *testing.T) {
 				heartbeats := 0
 				gateway := stageDStreamingGateway(t, func(request *http.Request) (*http.Response, error) {
@@ -619,8 +623,11 @@ func TestAStreamThatOnlyStopsEndsAsItsRefusedHeartbeatSays(t *testing.T) {
 				} else {
 					_, err = adapter.TransformStreamCaptureControlled(provider, &out, "test", "model", true, nil, nil, control)
 				}
-				if err != nil || heartbeats != 2 || terminal.TRFinishReason != want {
+				if err != nil || heartbeats != 2 || terminal.TRFinishReason != want.reason {
 					t.Fatalf("%v after %d heartbeats, ended for %q, want %q: %s", err, heartbeats, terminal.TRFinishReason, want, out.String())
+				}
+				if ends, _, _ := readStream(t, out.Bytes()); !slices.Equal(ends, []streamEnd{want}) {
+					t.Errorf("the client is told %q, want %q", ends, want)
 				}
 			}))
 		}

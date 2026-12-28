@@ -273,7 +273,22 @@ func TestReportedSettlementUsesServedCandidateAndCacheConvention(t *testing.T) {
 // A stream that was cut off at its limit has an estimated cost up to that limit. Usage
 // over it comes from a heartbeat that was refused, and its cost is not known.
 func TestACutStreamsEstimatedCostIsWithinItsLimit(t *testing.T) {
-	usage := trustedrouter.Usage{RouteType: "responses", SelectedEndpoint: "served", SelectedModel: "test-model", InputTokens: 20, OutputTokens: 4, Streamed: true}
+	for _, route := range []string{"chat.completions", "responses", "messages"} {
+		t.Run(route, func(t *testing.T) { aCutStreamsEstimatedCost(t, route) })
+	}
+	free := costReportingAuthorization()
+	free.CandidatePrices[0].RequestFeeMicro, free.CandidatePrices[0].Rates = 0, trustedrouter.PriceRates{}
+	usage := trustedrouter.Usage{RouteType: "responses", SelectedEndpoint: "served", SelectedModel: "test-model", InputTokens: 20, FinishReason: "cap_reached"}
+	for limit, known := range map[int64]bool{-1: false, 0: false, 1: true} {
+		free.CapMicro = limit
+		if got := reportedSettlement(nil, free, usage, context.DeadlineExceeded); got.HasCost() != known || known && got.CostMicrodollars != 0 {
+			t.Errorf("a free stream with the limit %d: %+v, want no cost of its own: %t", limit, got, known)
+		}
+	}
+}
+
+func aCutStreamsEstimatedCost(t *testing.T, route string) {
+	usage := trustedrouter.Usage{RouteType: route, SelectedEndpoint: "served", SelectedModel: "test-model", InputTokens: 20, OutputTokens: 4, Streamed: true}
 	auth := costReportingAuthorization()
 	uncut := reportedSettlement(nil, auth, usage, nil)
 	if !uncut.HasCost() || uncut.CostMicrodollars < 2 {
