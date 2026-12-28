@@ -99,12 +99,13 @@ func annotateEstimatedTokenUsage(fields map[string]any, usage trustedrouter.Usag
 	if !usage.UsageEstimated {
 		return
 	}
+	input := fullPromptTokens(usage)
 	if usage.RouteType == "chat.completions" {
-		fields["prompt_tokens"], fields["completion_tokens"] = usage.InputTokens, usage.OutputTokens
+		fields["prompt_tokens"], fields["completion_tokens"] = input, usage.OutputTokens
 	} else {
-		fields["input_tokens"], fields["output_tokens"] = usage.InputTokens, usage.OutputTokens
+		fields["input_tokens"], fields["output_tokens"] = input, usage.OutputTokens
 	}
 	if usage.RouteType != "messages" {
-		fields["total_tokens"] = usage.InputTokens + usage.OutputTokens
+		fields["total_tokens"] = input + usage.OutputTokens
 	}
 }

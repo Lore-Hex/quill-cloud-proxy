@@ -251,17 +251,17 @@ func finalCostUsage(t *testing.T, body []byte, route string, stream bool) map[st
 
 func TestReportedSettlementUsesServedCandidateAndCacheConvention(t *testing.T) {
 	for _, tc := range []struct {
-		provider string
-		cost     int
-	}{{"anthropic", 44}, {"openai", 36}} {
-		t.Run(tc.provider, func(t *testing.T) {
+		provider, model string
+		cost            int
+	}{{"anthropic", "fallback-model", 44}, {"openai", "fallback-model", 36}, {"amazon-bedrock", "anthropic/fallback-model", 44}, {"amazon-bedrock", "fallback-model", 36}} {
+		t.Run(tc.provider+" "+tc.model, func(t *testing.T) {
 			auth := costReportingAuthorization()
-			auth.RouteCandidates = []trustedrouter.RouteCandidate{{EndpointID: "fallback", Model: "fallback-model", Provider: tc.provider, UsageType: "Credits"}}
+			auth.RouteCandidates = []trustedrouter.RouteCandidate{{EndpointID: "fallback", Model: tc.model, Provider: tc.provider, UsageType: "Credits"}}
 			price := auth.CandidatePrices[0]
 			price.EndpointID = "fallback"
 			auth.CandidatePrices = append(auth.CandidatePrices, price)
 			auth.CandidatePrices[0].RequestFeeMicro = 9999
-			usage := trustedrouter.Usage{RouteType: "responses", SelectedEndpoint: "fallback", SelectedModel: "fallback-model", InputTokens: 20, OutputTokens: 4, CacheReadInputTokens: 5, CacheCreationInputTokens: 3}
+			usage := trustedrouter.Usage{RouteType: "responses", SelectedEndpoint: "fallback", SelectedModel: tc.model, InputTokens: 20, OutputTokens: 4, CacheReadInputTokens: 5, CacheCreationInputTokens: 3}
 			result := reportedSettlement(nil, auth, usage, nil)
 			if !result.HasCost() || result.CostMicrodollars != tc.cost {
 				t.Fatalf("cost = %+v, want %d", result, tc.cost)

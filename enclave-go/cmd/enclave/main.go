@@ -2753,7 +2753,7 @@ func serveStreaming(
 					annotateStreamUsageCost(terminal.UsageFields, settlement)
 					annotateEstimatedTokenUsage(terminal.UsageFields, usage)
 					if terminal.TRFinishReason != "" {
-						annotateCutResponsesUsage(terminal.UsageFields, settlement, usage)
+						annotateCutUsage(terminal.UsageFields, settlement, usage)
 					}
 				} else {
 					annotateChatTerminalUsage(terminal, settlement, usage)
@@ -3477,6 +3477,13 @@ func realOrEstimatedTokens(result adapter.StreamResult, estimatedInput, estimate
 	if result.Usage == nil || result.Usage.OutputTokens <= 0 {
 		return estimatedInput, estimatedOutput, true
 	}
+	input, reported := reportedInputTokens(result.Usage, estimatedInput)
+	return input, result.Usage.OutputTokens, !reported
+}
+
+// reportedInputTokens is the provider's input count, or the estimate and false
+// if the provider gave none.
+func reportedInputTokens(usage *adapter.StreamUsage, estimate int) (int, bool) {
 	// input_tokens == 0 is a REAL count only for an Anthropic full prompt-cache
 	// hit: the convention is exclusive-of-cache (InputExcludesCache) AND the
 	// prompt is actually accounted under cache_read/creation. In that case the
@@ -3486,11 +3493,11 @@ func realOrEstimatedTokens(result adapter.StreamResult, estimatedInput, estimate
 	// must fall back to the estimate: non-Anthropic providers report a
 	// cache-inclusive prompt (a zero there is missing), and even an Anthropic
 	// stream with no cache tokens leaves the prompt unaccounted.
-	hasCacheTokens := result.Usage.CacheReadInputTokens > 0 || result.Usage.CacheCreationInputTokens > 0
-	if result.Usage.InputTokens <= 0 && !(result.Usage.InputExcludesCache && hasCacheTokens) {
-		return estimatedInput, result.Usage.OutputTokens, true
+	hasCacheTokens := usage.CacheReadInputTokens > 0 || usage.CacheCreationInputTokens > 0
+	if usage.InputTokens <= 0 && !(usage.InputExcludesCache && hasCacheTokens) {
+		return estimate, false
 	}
-	return result.Usage.InputTokens, result.Usage.OutputTokens, false
+	return usage.InputTokens, true
 }
 
 func maybeStartAttestSidecar() {
