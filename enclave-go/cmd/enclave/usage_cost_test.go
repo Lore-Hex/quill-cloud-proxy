@@ -29,13 +29,13 @@ func costReportingAuthorization() *trustedrouter.Authorization {
 
 func TestUsageCostAcrossResponseFormats(t *testing.T) {
 	t.Setenv("QUILL_USAGE_HEARTBEAT", "off")
-	t.Setenv("QUILL_SETTLE_BEFORE_TERMINAL_MS", "5")
+	t.Setenv("QUILL_SETTLE_BEFORE_TERMINAL_MS", "2000")
 	originalQueue := settlementRetries
 	t.Cleanup(func() { settlementRetries = originalQueue })
 	for _, route := range []string{"chat.completions", "responses", "messages"} {
 		for _, stream := range []bool{false, true} {
 			for _, scenario := range []string{"settled", "mismatch", "zero", "late", "error", "no-promise-error", "rejected", "durable", "missing", "ineligible-missing", "ineligible-late", "snapshot-not-authoritative"} {
-				t.Run(fmt.Sprintf("%s/stream=%t/%s", route, stream, scenario), func(t *testing.T) {
+				t.Run(fmt.Sprintf("%s/stream=%t/%s", route, stream, scenario), onTestClock(func(t *testing.T) {
 					settlementRetries = &settlementRetryQueue{jobs: make(chan settlementRetryJob, 100)}
 					auth := costReportingAuthorization()
 					if strings.HasPrefix(scenario, "ineligible") {
@@ -72,13 +72,13 @@ func TestUsageCostAcrossResponseFormats(t *testing.T) {
 							if strings.HasSuffix(scenario, "late") {
 								if stream || scenario == "late" {
 									deadline, ok := r.Context().Deadline()
-									if !ok || time.Until(deadline) > 5*time.Millisecond {
+									if !ok || time.Until(deadline) > 2*time.Second {
 										t.Fatal("terminal settlement has no bounded wait")
 									}
 									<-r.Context().Done()
 									return nil, r.Context().Err()
 								}
-								time.Sleep(10 * time.Millisecond)
+								time.Sleep(4 * time.Second)
 							}
 							body = `{"data":{"cost_microdollars":15,"disposition":"finalized"}}`
 							switch scenario {
@@ -117,7 +117,7 @@ func TestUsageCostAcrossResponseFormats(t *testing.T) {
 					}
 					minSettles, maxSettles := 1, 1
 					if scenario == "error" || scenario == "no-promise-error" {
-						// Jitter may fit extra attempts within the 5 ms terminal deadline.
+						// The attempts' own waits are random, and the deadline ends them.
 						maxSettles = 3
 					}
 					if scenario == "no-promise-error" && !stream {
@@ -186,7 +186,7 @@ func TestUsageCostAcrossResponseFormats(t *testing.T) {
 							t.Fatalf("%s = %v (present %v), want %v; body=%s", key, value, present, want, body)
 						}
 					}
-				})
+				}))
 			}
 		}
 	}
@@ -278,7 +278,7 @@ func TestACutStreamsEstimatedCostIsWithinItsLimit(t *testing.T) {
 	}
 	free := costReportingAuthorization()
 	free.CandidatePrices[0].RequestFeeMicro, free.CandidatePrices[0].Rates = 0, trustedrouter.PriceRates{}
-	usage := trustedrouter.Usage{RouteType: "responses", SelectedEndpoint: "served", SelectedModel: "test-model", InputTokens: 20, FinishReason: "cap_reached"}
+	usage := trustedrouter.Usage{RouteType: "responses", SelectedEndpoint: "served", SelectedModel: "test-model", InputTokens: 20, FinishReason: "cap_reached", Streamed: true}
 	for limit, known := range map[int64]bool{-1: false, 0: false, 1: true} {
 		free.CapMicro = limit
 		if got := reportedSettlement(nil, free, usage, context.DeadlineExceeded); got.HasCost() != known || known && got.CostMicrodollars != 0 {
@@ -405,10 +405,13 @@ func TestStageDTerminalCostUsesSettlementOrExactCandidate(t *testing.T) {
 	}
 	t.Setenv("QUILL_USAGE_HEARTBEAT", "on")
 	t.Setenv("QUILL_TERMINATE_AT_CAP", "off")
-	t.Setenv("QUILL_SETTLE_BEFORE_TERMINAL_MS", "5")
+	t.Setenv("QUILL_SETTLE_BEFORE_TERMINAL_MS", "2000")
 	for _, route := range []string{"chat.completions", "responses"} {
 		for _, scenario := range []string{"settled", "late", "error", "durable", "reaped"} {
-			t.Run(route+"/"+scenario, func(t *testing.T) {
+			t.Run(route+"/"+scenario, onTestClock(func(t *testing.T) {
+				queue := settlementRetries
+				settlementRetries = &settlementRetryQueue{jobs: make(chan settlementRetryJob, 2)}
+				defer func() { settlementRetries = queue }()
 				auth := costReportingAuthorization()
 				settles := 0
 				gateway := stageDStreamingGateway(t, func(r *http.Request) (*http.Response, error) {
@@ -448,7 +451,7 @@ func TestStageDTerminalCostUsesSettlementOrExactCandidate(t *testing.T) {
 				serveStreaming(t.Context(), &out, &fakeStreamingLLM{}, &types.OpenAIChatRequest{Model: "test-model", Stream: true, StreamOptions: &types.ChatStreamOptions{IncludeUsage: true}}, &types.AnthropicMessagesRequest{}, []llm.InvokeOptions{{Model: "test-model", Provider: "anthropic", EndpointID: "served"}}, gateway, auth, nil, time.Now(), nil, route, "stage-d-cost", "test-model")
 				maxSettles := 1
 				if scenario == "error" {
-					// Retry jitter can fit extra HTTP attempts inside the 5 ms budget.
+					// The attempts' own waits are random, and the budget ends them.
 					maxSettles = 3
 				}
 				if settles < 1 || settles > maxSettles {
@@ -477,7 +480,7 @@ func TestStageDTerminalCostUsesSettlementOrExactCandidate(t *testing.T) {
 				if usage["cost_microdollars"] != want || usage["total_cost_microdollars"] != want {
 					t.Fatalf("usage = %+v; want cost %v", usage, want)
 				}
-			})
+			}))
 		}
 	}
 }

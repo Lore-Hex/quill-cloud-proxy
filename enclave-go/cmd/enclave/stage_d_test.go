@@ -626,7 +626,7 @@ func TestAStreamThatOnlyStopsEndsAsItsRefusedHeartbeatSays(t *testing.T) {
 				if err != nil || heartbeats != 2 || terminal.TRFinishReason != want.reason {
 					t.Fatalf("%v after %d heartbeats, ended for %q, want %q: %s", err, heartbeats, terminal.TRFinishReason, want, out.String())
 				}
-				if ends, _, _ := readStream(t, out.Bytes()); !slices.Equal(ends, []streamEnd{want}) {
+				if ends, _ := readStream(t, out.Bytes()); !slices.Equal(ends, []streamEnd{want}) {
 					t.Errorf("the client is told %q, want %q", ends, want)
 				}
 			}))
