@@ -1025,107 +1025,6 @@
   "file": "prod/util-renew-certificate.yaml"
  },
  {
-  "timestamp": "2026-12-16T19:38:08.028596610+00:00",
-  "action": "compose_stage",
-  "tag": "955b371a192d46352909002d64f8c75ea3be28c5",
-  "commit": "955b371a192d46352909002d64f8c75ea3be28c5",
-  "file": "prod/glm-5.3-flash-vllm-pd2x2.yaml",
-  "file_sha256": "49391737350cf825270d5fdb120aaa4319c67836bf5367d1d7c9661d2fbaea50",
-  "services": [
-   "model-vllm-glm53-a-decode0",
-   "model-vllm-glm53-a-prefill0",
-   "model-vllm-glm53-b-decode0",
-   "model-vllm-glm53-b-prefill0",
-   "pd-router-glm53-a",
-   "pd-router-glm53-b",
-   "model-proxy-registrar"
-  ]
- },
- {
-  "timestamp": "2026-12-16T19:42:18.175446910+00:00",
-  "action": "compose_stage",
-  "tag": "955b371a192d46352909002d64f8c75ea3be28c5",
-  "commit": "955b371a192d46352909002d64f8c75ea3be28c5",
-  "file": "prod/glm-5.3-flash-vllm-pd2x2.yaml",
-  "file_sha256": "49391737350cf825270d5fdb120aaa4319c67836bf5367d1d7c9661d2fbaea50",
-  "services": [
-   "model-downloader",
-   "nginx",
-   "model-proxy-registrar",
-   "proxy-glm53",
-   "sidecar-glm53-netns-a",
-   "model-vllm-glm53-a-prefill0",
-   "model-vllm-glm53-a-decode0",
-   "sidecar-glm53-netns-b",
-   "model-vllm-glm53-b-prefill0",
-   "model-vllm-glm53-b-decode0",
-   "pd-router-glm53-a",
-   "pd-router-glm53-b",
-   "dcgm-glm53",
-   "node-exporter-glm53",
-   "engine-egress-probe",
-   "otelcol-contrib"
-  ]
- },
- {
-  "timestamp": "2026-12-16T19:42:24.727695701+00:00",
-  "action": "compose_down",
-  "tag": "9a35b9fb514e09ecb3a39ec3820f11a8d447b4a1",
-  "commit": "9a35b9fb514e09ecb3a39ec3820f11a8d447b4a1",
-  "file": "prod/glm-5.3-flash-vllm-pd2x2.yaml",
-  "services": [
-   "model-proxy-registrar"
-  ]
- },
- {
-  "timestamp": "2026-12-16T19:43:41.723890996+00:00",
-  "action": "compose_up",
-  "tag": "955b371a192d46352909002d64f8c75ea3be28c5",
-  "commit": "955b371a192d46352909002d64f8c75ea3be28c5",
-  "file": "prod/glm-5.3-flash-vllm-pd2x2.yaml",
-  "file_sha256": "49391737350cf825270d5fdb120aaa4319c67836bf5367d1d7c9661d2fbaea50",
-  "services": [
-   "model-downloader",
-   "nginx",
-   "model-proxy-registrar",
-   "proxy-glm53",
-   "sidecar-glm53-netns-a",
-   "model-vllm-glm53-a-prefill0",
-   "model-vllm-glm53-a-decode0",
-   "sidecar-glm53-netns-b",
-   "model-vllm-glm53-b-prefill0",
-   "model-vllm-glm53-b-decode0",
-   "pd-router-glm53-a",
-   "pd-router-glm53-b",
-   "dcgm-glm53",
-   "node-exporter-glm53",
-   "engine-egress-probe",
-   "otelcol-contrib"
-  ]
- },
- {
-  "timestamp": "2026-12-18T19:37:45.350720274+00:00",
-  "action": "compose_stage",
-  "tag": "4995487837a54772d915aa66263f9c49c5773a8f",
-  "commit": "4995487837a54772d915aa66263f9c49c5773a8f",
-  "file": "prod/glm-5.3-flash-vllm-pd2x2.yaml",
-  "file_sha256": "41e6a743c1632eedd51f509f64cd35d84079bf77468f5662bb7fff5d80548869",
-  "services": [
-   "proxy-glm53"
-  ]
- },
- {
-  "timestamp": "2026-12-18T19:40:21.875218575+00:00",
-  "action": "compose_up",
-  "tag": "4995487837a54772d915aa66263f9c49c5773a8f",
-  "commit": "4995487837a54772d915aa66263f9c49c5773a8f",
-  "file": "prod/glm-5.3-flash-vllm-pd2x2.yaml",
-  "file_sha256": "41e6a743c1632eedd51f509f64cd35d84079bf77468f5662bb7fff5d80548869",
-  "services": [
-   "proxy-glm53"
-  ]
- },
- {
   "timestamp": "2026-12-23T05:41:11.462825640+00:00",
   "action": "compose_stage",
   "tag": "b79a959588d118d9e8b7408b06543f12d8ab5ae5",
@@ -1274,6 +1173,158 @@
    "pd-router-glm53-b",
    "proxy-glm53-b",
    "model-proxy-registrar-b"
+  ]
+ },
+ {
+  "timestamp": "2026-12-23T18:23:58.449290048+00:00",
+  "action": "compose_stage",
+  "tag": "v0.0.749",
+  "commit": "b79a959588d118d9e8b7408b06543f12d8ab5ae5",
+  "file": "prod/glm-5.3-flash-vllm-pd2x2.yaml",
+  "file_sha256": "46d1111caae772f042f7a4dd21690c93d736b8d866547ca2f22e056a2b266145",
+  "services": [
+   "sidecar-glm53-netns-a",
+   "model-vllm-glm53-a-prefill0",
+   "model-vllm-glm53-a-decode0",
+   "pd-router-glm53-a",
+   "proxy-glm53-a",
+   "model-proxy-registrar-a"
+  ]
+ },
+ {
+  "timestamp": "2026-12-23T18:26:21.883945413+00:00",
+  "action": "compose_stage",
+  "tag": "v0.0.756",
+  "commit": "5a6e910af719473f4d2b3170defe9dd81fa1c6f7",
+  "file": "prod/glm-5.3-flash-vllm-pd2x2.yaml",
+  "file_sha256": "0baa338087f3b6b0c17fc015c756cdd6f38b66b721f67ca916121a52efb3a23c",
+  "services": [
+   "sidecar-glm53-netns-b",
+   "model-vllm-glm53-b-prefill0",
+   "model-vllm-glm53-b-decode0",
+   "pd-router-glm53-b",
+   "proxy-glm53-b",
+   "model-proxy-registrar-b"
+  ]
+ },
+ {
+  "timestamp": "2026-12-23T18:26:28.446893416+00:00",
+  "action": "compose_down",
+  "tag": "v0.0.756",
+  "commit": "5a6e910af719473f4d2b3170defe9dd81fa1c6f7",
+  "file": "prod/glm-5.3-flash-vllm-pd2x2.yaml",
+  "services": [
+   "model-proxy-registrar-b"
+  ]
+ },
+ {
+  "timestamp": "2026-12-23T18:32:04.311080372+00:00",
+  "action": "compose_up",
+  "tag": "v0.0.756",
+  "commit": "5a6e910af719473f4d2b3170defe9dd81fa1c6f7",
+  "file": "prod/glm-5.3-flash-vllm-pd2x2.yaml",
+  "file_sha256": "0baa338087f3b6b0c17fc015c756cdd6f38b66b721f67ca916121a52efb3a23c",
+  "services": [
+   "sidecar-glm53-netns-b",
+   "model-vllm-glm53-b-prefill0",
+   "model-vllm-glm53-b-decode0",
+   "pd-router-glm53-b",
+   "proxy-glm53-b"
+  ]
+ },
+ {
+  "timestamp": "2026-12-23T18:42:05.949638809+00:00",
+  "action": "compose_up",
+  "tag": "v0.0.756",
+  "commit": "5a6e910af719473f4d2b3170defe9dd81fa1c6f7",
+  "file": "prod/glm-5.3-flash-vllm-pd2x2.yaml",
+  "file_sha256": "0baa338087f3b6b0c17fc015c756cdd6f38b66b721f67ca916121a52efb3a23c",
+  "services": [
+   "model-proxy-registrar-b"
+  ]
+ },
+ {
+  "timestamp": "2026-12-23T19:40:59.997733932+00:00",
+  "action": "compose_stage",
+  "tag": "v0.0.749",
+  "commit": "b79a959588d118d9e8b7408b06543f12d8ab5ae5",
+  "file": "prod/glm-5.3-flash-vllm-pd2x2.yaml",
+  "file_sha256": "46d1111caae772f042f7a4dd21690c93d736b8d866547ca2f22e056a2b266145",
+  "services": [
+   "sidecar-glm53-netns-a",
+   "model-vllm-glm53-a-prefill0",
+   "model-vllm-glm53-a-decode0",
+   "pd-router-glm53-a",
+   "proxy-glm53-a",
+   "model-proxy-registrar-a"
+  ]
+ },
+ {
+  "timestamp": "2026-12-23T19:43:20.090083582+00:00",
+  "action": "compose_stage",
+  "tag": "v0.0.756",
+  "commit": "5a6e910af719473f4d2b3170defe9dd81fa1c6f7",
+  "file": "prod/glm-5.3-flash-vllm-pd2x2.yaml",
+  "file_sha256": "0baa338087f3b6b0c17fc015c756cdd6f38b66b721f67ca916121a52efb3a23c",
+  "services": [
+   "sidecar-glm53-netns-b",
+   "model-vllm-glm53-b-prefill0",
+   "model-vllm-glm53-b-decode0",
+   "pd-router-glm53-b",
+   "proxy-glm53-b",
+   "model-proxy-registrar-b"
+  ]
+ },
+ {
+  "timestamp": "2026-12-25T04:25:45.797319495+00:00",
+  "action": "compose_stage",
+  "tag": "v0.0.756",
+  "commit": "5a6e910af719473f4d2b3170defe9dd81fa1c6f7",
+  "file": "prod/glm-5.3-flash-vllm-pd2x2.yaml",
+  "file_sha256": "0baa338087f3b6b0c17fc015c756cdd6f38b66b721f67ca916121a52efb3a23c",
+  "services": [
+   "sidecar-glm53-netns-b",
+   "model-vllm-glm53-b-prefill0",
+   "model-vllm-glm53-b-decode0",
+   "pd-router-glm53-b",
+   "proxy-glm53-b",
+   "model-proxy-registrar-b"
+  ]
+ },
+ {
+  "timestamp": "2026-12-28T05:42:35.337171093+00:00",
+  "action": "compose_down",
+  "tag": "v0.0.749",
+  "commit": "b79a959588d118d9e8b7408b06543f12d8ab5ae5",
+  "file": "prod/glm-5.3-flash-vllm-pd2x2.yaml",
+  "services": [
+   "model-proxy-registrar-a"
+  ]
+ },
+ {
+  "timestamp": "2026-12-28T05:48:11.047760621+00:00",
+  "action": "compose_up",
+  "tag": "v0.0.749",
+  "commit": "b79a959588d118d9e8b7408b06543f12d8ab5ae5",
+  "file": "prod/glm-5.3-flash-vllm-pd2x2.yaml",
+  "file_sha256": "46d1111caae772f042f7a4dd21690c93d736b8d866547ca2f22e056a2b266145",
+  "services": [
+   "sidecar-glm53-netns-a",
+   "model-vllm-glm53-a-prefill0",
+   "model-vllm-glm53-a-decode0",
+   "pd-router-glm53-a",
+   "proxy-glm53-a"
+  ]
+ },
+ {
+  "timestamp": "2026-12-28T05:57:50.143461921+00:00",
+  "action": "compose_up",
+  "tag": "v0.0.749",
+  "commit": "b79a959588d118d9e8b7408b06543f12d8ab5ae5",
+  "file": "prod/glm-5.3-flash-vllm-pd2x2.yaml",
+  "file_sha256": "46d1111caae772f042f7a4dd21690c93d736b8d866547ca2f22e056a2b266145",
+  "services": [
+   "model-proxy-registrar-a"
   ]
  }
 ]
