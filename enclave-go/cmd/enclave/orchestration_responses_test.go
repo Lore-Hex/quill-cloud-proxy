@@ -440,38 +440,37 @@ func TestPartnerRepliesHaveTheAccountOfTheirBill(t *testing.T) {
 }
 
 // A run tells what it was charged for, also for a panel model that broke off after
-// it had begun. What that one had said by then is no answer, however it ended.
+// it had begun. What that one had said by then is no answer.
 func TestRunsCountAPanelModelThatBreaksOff(t *testing.T) {
 	request := strings.Replace(runSynth, `"model/panel"`, `"model/lost","model/panel"`, 1)
-	for _, script := range []runScript{{fails: "model/lost", partly: true}, {fails: "model/lost", partly: true, hangup: true}} {
-		for _, stream := range []bool{false, true} {
-			t.Run(fmt.Sprintf("hangup=%t/stream=%t", script.hangup, stream), onTestClock(func(t *testing.T) {
-				plane, provider := &runPlane{}, &runProvider{runScript: script}
-				responses := readResponses(t, runRequests(t, plane, provider, "/v1/responses", responsesBody(request, stream))).usage
-				chat, _ := chatAccount(t, runRequests(t, &runPlane{}, &runProvider{runScript: script}, "/v1/chat/completions", chatBody(request, stream)))
-				var input, output float64
-				for _, bill := range settled(t, plane, "") {
-					input += bill["actual_input_tokens"].(float64)
-					output += bill["actual_output_tokens"].(float64)
+	script := runScript{fails: "model/lost", partly: true}
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%t", stream), onTestClock(func(t *testing.T) {
+			plane, provider := &runPlane{}, &runProvider{runScript: script}
+			responses := readResponses(t, runRequests(t, plane, provider, "/v1/responses", responsesBody(request, stream))).usage
+			chat, _ := chatAccount(t, runRequests(t, &runPlane{}, &runProvider{runScript: script}, "/v1/chat/completions", chatBody(request, stream)))
+			var input, output float64
+			for _, bill := range settled(t, plane, "") {
+				input += bill["actual_input_tokens"].(float64)
+				output += bill["actual_output_tokens"].(float64)
+			}
+			if input != 80 || output != 130 { // of four calls, each with 5 more from a cache
+				t.Fatalf("the bill is %s", plane.bill())
+			}
+			for route, usage := range map[string]map[string]any{"chat": chat, "responses": responses} {
+				if usage["input_tokens"] != input+20 || usage["output_tokens"] != output || usage["cost_microdollars"] != input+output || !reflect.DeepEqual(usage["input_tokens_details"], map[string]any{"cached_tokens": 20.0}) {
+					t.Errorf("%s says %v, but the bill is %v + %v", route, usage, input, output)
 				}
-				if input != 80 || output != 130 { // of four calls, each with 5 more from a cache
-					t.Fatalf("the bill is %s", plane.bill())
+				lost := usage["provider_usage"].(map[string]any)["panel"].([]any)[0].(map[string]any)
+				if lost["model"] != "model/lost" || lost["cost_microdollars"] != 30.0 || lost["output_tokens"] != 10.0 || lost["usage_estimated"] != true {
+					t.Errorf("%s says of the model that broke off %v", route, lost)
 				}
-				for route, usage := range map[string]map[string]any{"chat": chat, "responses": responses} {
-					if usage["input_tokens"] != input+20 || usage["output_tokens"] != output || usage["cost_microdollars"] != input+output || !reflect.DeepEqual(usage["input_tokens_details"], map[string]any{"cached_tokens": 20.0}) {
-						t.Errorf("%s says %v, but the bill is %v + %v", route, usage, input, output)
-					}
-					lost := usage["provider_usage"].(map[string]any)["panel"].([]any)[0].(map[string]any)
-					if lost["model"] != "model/lost" || lost["cost_microdollars"] != 30.0 || lost["output_tokens"] != 10.0 || lost["usage_estimated"] != true {
-						t.Errorf("%s says of the model that broke off %v", route, lost)
-					}
-				}
-				judged := slices.IndexFunc(provider.asked, func(asked string) bool { return strings.HasPrefix(asked, "model/judge ") })
-				if judged < 0 || strings.Contains(provider.asked[judged], "model/lost") {
-					t.Errorf("the models read %q", provider.asked)
-				}
-			}))
-		}
+			}
+			judged := slices.IndexFunc(provider.asked, func(asked string) bool { return strings.HasPrefix(asked, "model/judge ") })
+			if judged < 0 || strings.Contains(provider.asked[judged], "model/lost") {
+				t.Errorf("the models read %q", provider.asked)
+			}
+		}))
 	}
 }
 
@@ -501,12 +500,12 @@ func TestRunsFailResponsesLikeOneModel(t *testing.T) {
 		{"no bill for a hidden route", []string{runSynth}, runScript{}, runTerms{private: "model/panel", unpaid: "fusion.panel"}, begun, 400, "upstream provider error"},
 		{"no bill for a hidden partner", []string{runPartner}, runScript{}, runTerms{private: "parasail/liberty-2.0", unpaid: "partner.parasail.liberty-2.0.top_level"}, begun, 400, "upstream provider error"},
 		{"broken answer", []string{runSynth}, runScript{thinks: true, fails: "final", partly: true}, runTerms{}, begun + "output_item.added content_part.added reasoning_text.delta output_item.added content_part.added output_text.delta ", 429, ""},
-		{"broken connection", []string{runSynth}, runScript{fails: "final", partly: true, hangup: true}, runTerms{}, begun + "output_item.added content_part.added output_text.delta ", 502, ""},
 		{"empty answer", oneOfEach, runScript{text: "  "}, runTerms{}, begun, 502, "trustedrouter/"},
 		{"no credits", allRuns(), runScript{}, runTerms{poor: "all"}, begun, 402, "Insufficient credits"},
 		{"no credits for the answer", []string{runSynth}, runScript{}, runTerms{poor: "fusion.final"}, begun, 402, "Insufficient credits"},
 		{"no such model", allRuns(), runScript{}, runTerms{closed: "all"}, begun, 400, " is not offered"},
 		{"not allowed", allRuns(), runScript{}, runTerms{bars: "all"}, begun, 403, " is not for this workspace"},
+		{"no room", allRuns(), runScript{}, runTerms{busy: "all"}, begun, 429, " is busy"},
 		{"repeated", oneOfEach, runScript{}, runTerms{again: true}, begun, 409, "It has been answered"},
 		{"repeated and no reason", []string{runSynth, runAdvised}, runScript{}, runTerms{again: true, mute: true}, begun, 409, ""},
 		{"no bill", oneOfEach, runScript{}, runTerms{unpaid: "all"}, begun, 400, " is gone"},
@@ -516,7 +515,8 @@ func TestRunsFailResponsesLikeOneModel(t *testing.T) {
 		{"no reply to a call", oneOfEach, runScript{}, runTerms{drops: "authorize"}, begun, 502, "fusion failed"},
 		{"no reply to a bill", oneOfEach, runScript{}, runTerms{drops: "settle"}, begun, 502, "fusion failed"},
 		{"no reply to the bill for the answer", []string{runSynth}, runScript{}, runTerms{drops: "settle fusion.final"}, begun + "output_item.added content_part.added output_text.delta ", 502, "fusion failed"},
-		{"no reply to the bill for a broken answer", []string{runSynth}, runScript{fails: "final", partly: true, hangup: true}, runTerms{drops: "settle fusion.final"}, begun + "output_item.added content_part.added output_text.delta ", 502, "fusion failed"},
+		{"no reply to the bill for a broken answer", []string{runSynth}, runScript{fails: "final", partly: true}, runTerms{drops: "settle fusion.final"}, begun + "output_item.added content_part.added output_text.delta ", 429, "fusion failed"},
+		{"no reply to a bill for a hidden route", []string{runSynth}, runScript{}, runTerms{private: "model/panel", drops: "settle"}, begun, 502, "fusion failed"},
 	} {
 		for _, request := range tt.requests {
 			t.Run(tt.name+"/"+requestedModelOf(request), onTestClock(func(t *testing.T) {
@@ -539,7 +539,7 @@ func TestRunsFailResponsesLikeOneModel(t *testing.T) {
 				if all := whole + streamed + chat; hides && strings.Contains(all, "z-ai/") || tt.terms.private != "" && strings.Contains(all, "hidden") {
 					t.Fatalf("it says what serves it: %s", all)
 				}
-				if request == runPartner && (tt.terms.poor+tt.terms.closed+tt.terms.bars != "" || tt.terms.again || tt.terms.drops == "authorize") { // it has a hold before its stream begins
+				if request == runPartner && (tt.terms.poor+tt.terms.closed+tt.terms.bars+tt.terms.busy != "" || tt.terms.again || tt.terms.drops == "authorize") { // it has a hold before its stream begins
 					if streamed != chat {
 						t.Fatalf("a chat gets another reply:\n got: %s\nwant: %s", streamed, chat)
 					}

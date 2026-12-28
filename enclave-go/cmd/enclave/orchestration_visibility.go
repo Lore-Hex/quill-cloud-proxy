@@ -126,17 +126,21 @@ func hiddenPresetFailure(err error) (status int, message string) {
 }
 
 // refusesCaller reports whether the control plane refused a call for the caller's
-// key, credits or workspace, whatever the model.
+// key, credits or workspace. The text of such a refusal names no model.
 func refusesCaller(refusal *trustedrouter.ControlPlaneError) bool {
 	switch refusal.StatusCode {
-	case http.StatusUnauthorized, http.StatusPaymentRequired, http.StatusTooManyRequests:
+	case http.StatusUnauthorized, http.StatusPaymentRequired:
+		return true
+	}
+	switch refusal.Type { // "provider_rate_limited" is about a provider
+	case "insufficient_scope", "key_window_limit_exceeded", "rate_limited":
 		return true
 	}
 	switch refusal.Message {
 	case "billing_paused", "Workspace billing is paused", "Workspace is unavailable", "API key is unavailable":
 		return true
 	}
-	return refusal.Type == "insufficient_scope"
+	return false
 }
 
 // providerFailed reports whether err is the failure of a provider in a run, or says

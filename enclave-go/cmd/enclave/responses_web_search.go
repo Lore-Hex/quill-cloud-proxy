@@ -939,12 +939,15 @@ func writeResponsesWebSearchError(conn io.Writer, err error) {
 // the client, such as missing credits. They read as they do without streaming, and
 // not as the failure of a provider.
 func webSearchStreamError(err error) (int, string) {
-	status, message := statusFromControlPlaneError(err), messageFromControlPlaneError(err, "web search failed")
+	var status int
+	var message string
 	var routerErr *adapter.AdapterError
 	if errors.As(err, &routerErr) {
 		status, message = routerErr.Status, routerErr.Message
 	} else if providerFailed(err) {
 		status, message = upstreamErrorResponse(err)
+	} else {
+		return statusFromControlPlaneError(err), messageFromControlPlaneError(err, "web search failed")
 	}
 	// A planner or final call on a hidden route may name what served it.
 	return status, publicOrchestrationErrorMessage(message, err)

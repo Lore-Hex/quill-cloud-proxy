@@ -36,6 +36,7 @@ type runTerms struct {
 	poor    string // the route type that there are no credits for, or "all"
 	closed  string // the route type whose model it does not offer, or "all"
 	bars    string // the route type whose model it keeps from this workspace, or "all"
+	busy    string // the route type whose model has no room at its provider, or "all"
 	unpaid  string // the route type whose bill it does not take, or "all"
 	drops   string // what it gives no reply to: "authorize" or "settle", with a route type if not for all
 	mute    bool   // it does not say why
@@ -78,6 +79,10 @@ func (p *runPlane) RoundTrip(r *http.Request) (*http.Response, error) {
 		}
 		if p.bars == "all" || p.bars != "" && p.bars == body["route_type"] {
 			status, refusal = http.StatusForbidden, map[string]any{"message": model + " is not for this workspace", "type": "forbidden"}
+			break
+		}
+		if p.busy == "all" || p.busy != "" && p.busy == body["route_type"] {
+			status, refusal = http.StatusTooManyRequests, map[string]any{"message": model + " is busy", "type": "provider_rate_limited"}
 			break
 		}
 		if p.again {
@@ -148,7 +153,7 @@ type runScript struct {
 	pause    time.Duration // before each step says anything
 	fails    string        // the step or the model that does not succeed, or "all"
 	partly   bool          // it fails after 10 tokens of its answer
-	hangup   bool          // it fails as its provider ends the connection
+	hangup   bool          // its provider ends the connection without a reply
 }
 
 type runProvider struct {
@@ -202,7 +207,7 @@ func (p *runProvider) InvokeStreaming(ctx context.Context, req *types.OpenAIChat
 	}
 	var failure error = &upstreamerror.Error{Status: 429, Body: `{"error":{"message":"slow down","type":"rate_limit_error","code":"busy"}}`}
 	if p.hangup {
-		failure = fmt.Errorf("read the answer: %w", io.EOF)
+		failure = fmt.Errorf("send the request: %w", io.EOF)
 	}
 	failing := strings.Fields(p.fails)
 	fails := slices.Contains(failing, step) || slices.Contains(failing, req.Model) || p.fails == "all"

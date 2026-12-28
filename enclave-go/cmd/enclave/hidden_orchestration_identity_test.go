@@ -1254,7 +1254,10 @@ func TestHiddenPresetsSayOnlyWhyTheirCallerIsRefused(t *testing.T) {
 	}{
 		{refuse(401, "invalid_api_key", "Invalid API key"), 401, "Invalid API key"},
 		{refuse(402, "insufficient_credits", "Insufficient credits"), 402, "Insufficient credits"},
+		{refuse(402, "", "API key spend limit exceeded"), 402, "API key spend limit exceeded"},
 		{refuse(429, "key_window_limit_exceeded", "API key daily spend limit exceeded"), 429, "API key daily spend limit exceeded"},
+		{refuse(429, "rate_limited", "Too many concurrent requests for this API key"), 429, "Too many concurrent requests for this API key"},
+		{refuse(429, "provider_rate_limited", "hidden/model is busy"), 429, "model request failed"},
 		{refuse(403, "insufficient_scope", "API key is missing required scope: inference"), 403, "API key is missing required scope: inference"},
 		{refuse(403, "forbidden", "billing_paused"), 403, "billing_paused"},
 		{refuse(503, "service_unavailable", "Workspace billing is paused"), 503, "Workspace billing is paused"},

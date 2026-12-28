@@ -773,7 +773,10 @@ func TestWebSearchStreamsSayWhyTheyAreRefused(t *testing.T) {
 			{"no credits", runTerms{poor: "all"}, runScript{}, failure{402, "Insufficient credits"}, failure{402, "Insufficient credits"}},
 			{"no reason", runTerms{poor: "all", mute: true}, runScript{}, failure{402, "web search failed"}, failure{402, "web search failed"}},
 			{"no reply to the bill", runTerms{drops: "settle"}, runScript{}, failure{502, "web search failed"}, failure{502, "web search failed"}},
+			{"no reply to the bill for a hidden route", runTerms{private: "model/plain", drops: "settle"}, runScript{}, failure{502, "web search failed"}, failure{502, "web search failed"}},
+			{"no bill for a hidden route", runTerms{private: "model/plain", unpaid: "all"}, runScript{}, failure{400, "upstream provider error"}, failure{400, "upstream provider error"}},
 			{"the provider fails", runTerms{}, runScript{fails: "all"}, failure{429, "slow down"}, failure{429, "web search failed"}},
+			{"the provider of a hidden route fails", runTerms{private: "model/plain"}, runScript{fails: "all"}, failure{429, "upstream provider error"}, failure{429, "web search failed"}},
 		} {
 			t.Run(strings.Trim(path, "/")+"/"+tc.name, func(t *testing.T) {
 				ask := func(stream bool) (*http.Response, string) {
