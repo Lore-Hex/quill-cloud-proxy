@@ -12,7 +12,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -587,9 +586,9 @@ func (r *atEnd) Read(p []byte) (int, error) {
 // A provider can end its stream without an event that says so, just as the cadence's
 // heartbeat is refused. The client is told of the refusal then too.
 func TestAStreamThatOnlyStopsEndsAsItsRefusedHeartbeatSays(t *testing.T) {
-	for route, wants := range map[string]map[string]streamEnd{
-		"chat.completions": {"usage_exceeds_cap": {"length", "cap_reached"}, "stale_seq": {"stop", "heartbeat_lost"}, "": {"stop", ""}},
-		"responses":        {"usage_exceeds_cap": {"max_output_tokens", "cap_reached"}, "stale_seq": {"server_error", "heartbeat_lost"}, "": {"completed", ""}},
+	for route, wants := range map[string]map[string][]string{
+		"chat.completions": {"usage_exceeds_cap": {"end length cap_reached"}, "stale_seq": {"end stop heartbeat_lost"}, "": {"end stop"}},
+		"responses":        {"usage_exceeds_cap": {"response.incomplete max_output_tokens cap_reached"}, "stale_seq": {"response.incomplete server_error heartbeat_lost"}, "": {"response.completed"}},
 	} {
 		for refused, want := range wants {
 			t.Run(route+"/"+refused, onTestClock(func(t *testing.T) {
@@ -610,12 +609,8 @@ func TestAStreamThatOnlyStopsEndsAsItsRefusedHeartbeatSays(t *testing.T) {
 					time.Sleep(stageDHeartbeatInterval)
 					synctest.Wait()
 				}}
-				var terminal adapter.StreamTerminal
 				control := &adapter.StreamControl{BeforeSlice: c.beforeSlice, AfterSlice: c.afterSlice, ObserveUsage: c.observeUsage,
-					Termination: c.termination, BeforeTerminal: func(s adapter.StreamTerminal) error {
-						terminal = s
-						return s.Emit()
-					}}
+					Termination: c.termination, BeforeTerminal: func(s adapter.StreamTerminal) error { return s.Emit() }}
 				var out bytes.Buffer
 				var err error
 				if route == "responses" {
@@ -623,12 +618,10 @@ func TestAStreamThatOnlyStopsEndsAsItsRefusedHeartbeatSays(t *testing.T) {
 				} else {
 					_, err = adapter.TransformStreamCaptureControlled(provider, &out, "test", "model", true, nil, nil, control)
 				}
-				if err != nil || heartbeats != 2 || terminal.TRFinishReason != want.reason {
-					t.Fatalf("%v after %d heartbeats, ended for %q, want %q: %s", err, heartbeats, terminal.TRFinishReason, want, out.String())
+				if err != nil || heartbeats != 2 {
+					t.Fatalf("%v after %d heartbeats: %s", err, heartbeats, out.String())
 				}
-				if ends, _ := readStream(t, out.Bytes()); !slices.Equal(ends, []streamEnd{want}) {
-					t.Errorf("the client is told %q, want %q", ends, want)
-				}
+				sayEvents(t, readStream(t, out.Bytes()), want...)
 			}))
 		}
 	}

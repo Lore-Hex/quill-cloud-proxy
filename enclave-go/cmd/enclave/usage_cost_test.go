@@ -72,13 +72,17 @@ func TestUsageCostAcrossResponseFormats(t *testing.T) {
 							if strings.HasSuffix(scenario, "late") {
 								if stream || scenario == "late" {
 									deadline, ok := r.Context().Deadline()
-									if !ok || time.Until(deadline) > 2*time.Second {
+									if !ok || time.Until(deadline) != 2*time.Second {
 										t.Fatal("terminal settlement has no bounded wait")
 									}
 									<-r.Context().Done()
 									return nil, r.Context().Err()
 								}
-								time.Sleep(4 * time.Second)
+								select {
+								case <-time.After(4 * time.Second):
+								case <-r.Context().Done():
+									return nil, r.Context().Err()
+								}
 							}
 							body = `{"data":{"cost_microdollars":15,"disposition":"finalized"}}`
 							switch scenario {
@@ -115,15 +119,11 @@ func TestUsageCostAcrossResponseFormats(t *testing.T) {
 					} else {
 						serveChatNonStreaming(context.Background(), &out, provider, req, &types.AnthropicMessagesRequest{}, options, gateway, auth, nil, time.Now(), nil, "cost-reporting", "test-model")
 					}
-					minSettles, maxSettles := 1, 1
+					wantSettles := 1
 					if scenario == "error" || scenario == "no-promise-error" {
-						// The attempts' own waits are random, and the deadline ends them.
-						maxSettles = 3
+						wantSettles = 3 // their waits are random and fit into the two seconds
 					}
-					if scenario == "no-promise-error" && !stream {
-						minSettles = 3
-					}
-					if settles < minSettles || settles > maxSettles || billed.InputTokens != 2 || billed.OutputTokens != 2 || billed.SelectedEndpoint != "served" || billed.RouteType != route {
+					if settles != wantSettles || billed.InputTokens != 2 || billed.OutputTokens != 2 || billed.SelectedEndpoint != "served" || billed.RouteType != route {
 						t.Fatalf("settlement changed: count=%d usage=%+v", settles, billed)
 					}
 					wantRetries := 0
@@ -426,6 +426,9 @@ func TestStageDTerminalCostUsesSettlementOrExactCandidate(t *testing.T) {
 							t.Errorf("settle %d was sent to %s", settles, r.URL.Path)
 						}
 						if scenario == "late" || scenario == "reaped" {
+							if deadline, ok := r.Context().Deadline(); !ok || time.Until(deadline) != 2*time.Second {
+								t.Errorf("a settlement before the last event may take until %v", deadline)
+							}
 							<-r.Context().Done()
 							return nil, r.Context().Err()
 						}
@@ -449,12 +452,11 @@ func TestStageDTerminalCostUsesSettlementOrExactCandidate(t *testing.T) {
 				})
 				var out bytes.Buffer
 				serveStreaming(t.Context(), &out, &fakeStreamingLLM{}, &types.OpenAIChatRequest{Model: "test-model", Stream: true, StreamOptions: &types.ChatStreamOptions{IncludeUsage: true}}, &types.AnthropicMessagesRequest{}, []llm.InvokeOptions{{Model: "test-model", Provider: "anthropic", EndpointID: "served"}}, gateway, auth, nil, time.Now(), nil, route, "stage-d-cost", "test-model")
-				maxSettles := 1
+				wantSettles := 1
 				if scenario == "error" {
-					// The attempts' own waits are random, and the budget ends them.
-					maxSettles = 3
+					wantSettles = 3 // their waits are random and fit into the two seconds
 				}
-				if settles < 1 || settles > maxSettles {
+				if settles != wantSettles {
 					t.Fatalf("settles = %d", settles)
 				}
 				response, err := http.ReadResponse(bufio.NewReader(&out), nil)
