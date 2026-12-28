@@ -10,9 +10,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
+	"path/filepath"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -398,7 +402,7 @@ func TestCutStreamReportsTheUsageOfItsSettlement(t *testing.T) {
 		for _, async := range []string{"on", "off"} {
 			t.Run(tc.name+"/async "+async, onTestClock(func(t *testing.T) {
 				t.Setenv("TR_ASYNC_SETTLE_NEGOTIATE", async)
-				events, requests := cutStreamUsage(t, tc)
+				wire, requests := cutStreamUsage(t, tc)
 				submitted := tc.want
 				if tc.submitted != nil {
 					submitted = *tc.submitted
@@ -419,65 +423,51 @@ func TestCutStreamReportsTheUsageOfItsSettlement(t *testing.T) {
 						}
 					}
 				}
+				cost := map[string]any{"cost_status": "unknown"}
+				if tc.wantCost != nil {
+					cost = map[string]any{"cost_status": "final", "cost_microdollars": tc.wantCost, "total_cost_microdollars": tc.wantCost}
+					if tc.settlement == "" {
+						cost["cost_status"] = "estimated"
+					}
+				}
+				provider, model := cutStreamModel(tc)
+				if tc.selector != nil {
+					model = "trustedrouter/polyphemus-1.0"
+					cost["provider_usage"] = map[string]any{
+						"router": "polyphemus", "cost_microdollars": 102, "total_cost_microdollars": 102, "generation_cost_microdollars": 99,
+						"selected_model": "", "selector_calls": 1, "selector_cost_microdollars": 3, "selector_elapsed_ms": 0,
+						"selector_generation_id": "", "selector_input_tokens": 0, "selector_pinned": false, "selector_provider": "telluvian",
+						"selector_session_supplied": false, "selector_token_basis": "serialized_context_utf8_bytes_div_4",
+						"selector_upstream_cost_known": false, "selector_usage_estimated": true,
+					}
+				}
 				input, output := "input_tokens", "output_tokens"
 				if tc.route == "chat.completions" {
 					input, output = "prompt_tokens", "completion_tokens"
 				}
-				want := map[string]any{
-					input: tc.want.input, output: tc.want.output, "total_tokens": tc.want.input + tc.want.output,
-					"usage_estimated": tc.want.estimated, "cost_microdollars": tc.wantCost, "total_cost_microdollars": tc.wantCost, "cost_status": "final",
+				usage := map[string]any{
+					input: tc.want.input, output: tc.want.output, "total_tokens": tc.want.input + tc.want.output, "usage_estimated": tc.want.estimated,
+					input + "_details":  map[string]any{"cached_tokens": tc.want.cached},
+					output + "_details": map[string]any{"reasoning_tokens": tc.want.reasoning},
 				}
-				if tc.wantCost == nil {
-					want["cost_status"] = "unknown"
-				} else if tc.settlement == "" {
-					want["cost_status"] = "estimated"
+				maps.Copy(usage, cost)
+				// An asynchronous settlement is told before the text ends: with the whole
+				// usage in a chat, with the cost alone in a response.
+				early := cost
+				if tc.route == "chat.completions" {
+					usage["provider_usage"] = map[string]any{
+						"router": "direct", "selected_model": model, "selected_provider": provider, "selected_endpoint": model + "@" + provider + "/prepaid",
+						"upstream_attempt_count": 1, "fallback_attempt_count": 0, "fallback_candidate_count": 1, "contains_prompt_or_completion": false,
+					}
+					early = usage
 				}
-				want[input+"_details"] = map[string]any{"cached_tokens": tc.want.cached}
-				want[output+"_details"] = map[string]any{"reasoning_tokens": tc.want.reasoning}
-				// An asynchronous settlement is told in an event of its own too, before the
-				// text ends: with the whole usage in a chat, with the cost in a response.
-				told := map[string][]string{
-					"chat.completions cap_reached":    {"usage", "end length cap_reached", "usage"},
-					"chat.completions heartbeat_lost": {"usage", "end stop heartbeat_lost", "usage"},
-					"responses cap_reached":           {"trusted_router.settlement", "response.incomplete max_output_tokens cap_reached"},
-					"responses heartbeat_lost":        {"trusted_router.settlement", "response.incomplete server_error heartbeat_lost"},
-				}[tc.route+" "+tc.reason]
 				if async == "off" {
-					told = told[1:]
+					early = nil
 				}
-				sayEvents(t, events, told...)
-				for _, event := range events {
-					if event.kind == "end" {
-						if event.usage != nil {
-							t.Errorf("a chat's end has the usage %v", event.usage)
-						}
-						continue
-					}
-					for name, value := range want {
-						if event.kind == "trusted_router.settlement" && !strings.Contains(name, "cost") {
-							continue
-						}
-						got, there := event.usage[name]
-						if there != (value != nil) || asJSON(t, got) != asJSON(t, value) {
-							t.Errorf("%s has %s = %v (%t), want %v", event, name, got, there, value)
-						}
-					}
-				}
+				holdStream(t, wire, tc.route+" "+tc.reason, model, early, usage)
 			}))
 		}
 	}
-}
-
-// streamEvent is an event of a stream that is more than a piece of its text.
-type streamEvent struct {
-	kind   string         // the event's type, or in a chat "end", "usage", "error" or "nothing"
-	told   string         // why the text ends
-	reason string         // the gateway's own word for that
-	usage  map[string]any // with the cost
-}
-
-func (e streamEvent) String() string {
-	return strings.TrimSpace(e.kind + " " + e.told + " " + e.reason)
 }
 
 func asJSON(t *testing.T, value any) string {
@@ -489,13 +479,20 @@ func asJSON(t *testing.T, value any) string {
 	return string(text)
 }
 
-// readStream reads a stream to its end, which is one [DONE] and nothing but comments
-// after it. It returns, in their order, the events that have a usage, end the text,
-// tell a failure or a settlement, and all that come after the text's end.
-func readStream(t *testing.T, wire []byte) (events []streamEvent) {
+var (
+	streamID   = regexp.MustCompile("[0-9a-f]{32}")
+	streamText = regexp.MustCompile(`"x+"`)
+)
+
+// readStream reads the stream that a client is told, to its one end, and returns each
+// event whole, as JSON whose names are sorted. Left out is only what differs with chance
+// or with the amount of text: the stream's one random ID is "ID", a text of nothing but
+// x is "x", pieces of text one after another are one, and a response's events lose their
+// numbers, which must have no gap.
+func readStream(t *testing.T, wire []byte) (events []string) {
 	t.Helper()
-	done, ended := false, false
-	for len(wire) > 0 {
+	done, id := false, ""
+	for number := 0; len(wire) > 0; {
 		raw, rest, whole := nextSSEEvent(wire)
 		if !whole {
 			t.Fatalf("not a whole event: %q", wire)
@@ -504,68 +501,39 @@ func readStream(t *testing.T, wire []byte) (events []streamEvent) {
 		if raw[0] == ':' && !bytes.Contains(bytes.TrimSpace(raw), []byte{'\n'}) {
 			continue // a comment, which keeps a quiet stream open
 		}
-		name, data, last, valid := receiptSSEEvent(raw)
-		if !valid || done {
-			t.Fatalf("not an event, or one after the end (%t): %q", done, raw)
+		if done {
+			t.Fatalf("an event after the end: %q", raw)
 		}
-		if last {
-			done = true
+		if done = string(raw) == "data: [DONE]\n\n"; done {
 			continue
 		}
-		var event struct {
-			Type     string         `json:"type"`
-			Usage    map[string]any `json:"usage"`
-			Reason   string         `json:"tr_finish_reason"`
-			Error    any            `json:"error"`
-			Response struct {
-				Status            string         `json:"status"`
-				Usage             map[string]any `json:"usage"`
-				Reason            string         `json:"tr_finish_reason"`
-				IncompleteDetails struct {
-					Reason string `json:"reason"`
-				} `json:"incomplete_details"`
-			} `json:"response"`
-			Choices []struct {
-				FinishReason string `json:"finish_reason"`
-			} `json:"choices"`
+		name, data, _, valid := receiptSSEEvent(raw)
+		var event map[string]any
+		decoder := json.NewDecoder(bytes.NewReader(data)) // a number stays as it is written
+		decoder.UseNumber()
+		if !valid || decoder.Decode(&event) != nil {
+			t.Fatalf("not an event: %q", raw)
 		}
-		if err := json.Unmarshal(data, &event); err != nil {
-			t.Fatalf("%v: %s", err, data)
+		if kind, _ := event["type"].(string); kind != string(name) {
+			t.Errorf("an event named %q says that it is %q", name, kind)
 		}
-		if string(name) != event.Type {
-			t.Errorf("an event named %q says that it is %q", name, event.Type)
+		if strings.HasPrefix(string(name), "response.") {
+			if number++; fmt.Sprint(event["sequence_number"]) != strconv.Itoa(number) {
+				t.Errorf("event %d of the response says %v", number, event["sequence_number"])
+			}
+			delete(event, "sequence_number")
 		}
-		read := streamEvent{kind: event.Type, reason: event.Reason, usage: event.Usage}
-		more := ended || event.Usage != nil || event.Error != nil || event.Type == "error" || event.Type == "trusted_router.settlement"
-		if event.Type == "" {
-			read.kind = "nothing"
-			if event.Usage != nil {
-				read.kind = "usage"
+		text := streamID.ReplaceAllStringFunc(asJSON(t, event), func(found string) string {
+			if id = cmp.Or(id, found); id != found {
+				t.Errorf("the stream has the IDs %s and %s", id, found)
 			}
-			if event.Error != nil {
-				read.kind = "error"
-			}
-			for _, choice := range event.Choices {
-				if choice.FinishReason != "" {
-					read.kind, read.told, more, ended = "end", choice.FinishReason, true, true
-				}
-			}
-		} else if strings.HasPrefix(event.Type, "response.") {
-			read.told, read.reason = event.Response.IncompleteDetails.Reason, event.Response.Reason
-			if event.Response.Usage != nil {
-				read.usage, more = event.Response.Usage, true
-			}
-			switch event.Type {
-			case "response.incomplete", "response.completed", "response.failed", "response.cancelled":
-				if event.Type != "response."+event.Response.Status {
-					t.Errorf("%s has the status %q", event.Type, event.Response.Status)
-				}
-				more, ended = true, true
-			}
+			return "ID"
+		})
+		text = streamText.ReplaceAllString(text, `"x"`)
+		if len(events) > 0 && events[len(events)-1] == text && strings.Contains(text, `"delta":`) && strings.Contains(text, `"x"`) {
+			continue
 		}
-		if more {
-			events = append(events, read)
-		}
+		events = append(events, text)
 	}
 	if !done {
 		t.Fatal("the stream has no end")
@@ -573,21 +541,43 @@ func readStream(t *testing.T, wire []byte) (events []streamEvent) {
 	return events
 }
 
-// sayEvents holds what a stream tells beside its text, in its order.
-func sayEvents(t *testing.T, events []streamEvent, want ...string) {
+// holdStream holds a whole stream against its sample, so that nothing in it can change
+// unseen. The sample says where the model stands and where usage is told: before the
+// text ends (EARLY; without one there is no such event) and with or after its end.
+func holdStream(t *testing.T, wire []byte, sample, model string, early, usage map[string]any) {
 	t.Helper()
-	var got []string
-	for _, event := range events {
-		got = append(got, event.String())
+	file, err := os.ReadFile(filepath.Join("testdata", "cut_streams.json"))
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !slices.Equal(got, want) {
-		t.Errorf("the stream tells %q, want %q", got, want)
+	var samples map[string][]map[string]any
+	if err := json.Unmarshal(file, &samples); err != nil {
+		t.Fatal(err)
 	}
+	var want []string
+	for _, event := range samples[sample] {
+		text := asJSON(t, event)
+		if early == nil && strings.Contains(text, `"EARLY"`) {
+			continue
+		}
+		want = append(want, strings.NewReplacer(`"MODEL"`, asJSON(t, model), `"EARLY"`, asJSON(t, early), `"USAGE"`, asJSON(t, usage)).Replace(text))
+	}
+	got := readStream(t, wire)
+	if len(want) == 0 || !slices.Equal(got, want) {
+		t.Errorf("the client is told\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+func cutStreamModel(tc cutStreamCase) (provider, model string) {
+	if tc.started != "" {
+		return "amazon-bedrock", "anthropic/claude-v1"
+	}
+	return "openai", "openai/billing-v1"
 }
 
 // cutStreamUsage serves a stream that the gateway cuts off, and returns what the
 // client is told and each settlement: those submitted, then the retry's.
-func cutStreamUsage(t *testing.T, tc cutStreamCase) (events []streamEvent, requests []map[string]any) {
+func cutStreamUsage(t *testing.T, tc cutStreamCase) (wire []byte, requests []map[string]any) {
 	t.Helper()
 	t.Setenv("QUILL_SETTLE_BEFORE_TERMINAL_MS", "2000")
 	t.Setenv("TR_ASYNC_SETTLE_SHADOW", "off")
@@ -595,10 +585,7 @@ func cutStreamUsage(t *testing.T, tc cutStreamCase) (events []streamEvent, reque
 	t.Setenv("TR_ASYNC_SETTLE_TICKET_PUBLIC_KEYS", `{"test":"router-fixture~`+base64.RawURLEncoding.EncodeToString(public)+`"}`)
 	t.Setenv("QUILL_USAGE_HEARTBEAT", "on")
 	t.Setenv("QUILL_TERMINATE_AT_CAP", "on")
-	provider, model := "openai", "openai/billing-v1"
-	if tc.started != "" {
-		provider, model = "amazon-bedrock", "anthropic/claude-v1"
-	}
+	provider, model := cutStreamModel(tc)
 	authorized := asyncStreamAuthorizationOf(t, tc.route, provider, model)
 	authorized["stage_d"] = map[string]any{"eligible": true}
 	authorized["cap_micro"] = 150 // a token costs a micro-dollar: two pieces, not three
@@ -732,8 +719,7 @@ func cutStreamUsage(t *testing.T, tc cutStreamCase) (events []streamEvent, reque
 		t.Fatal(err)
 	}
 	defer response.Body.Close()
-	wire, err := io.ReadAll(response.Body)
-	if err != nil {
+	if wire, err = io.ReadAll(response.Body); err != nil {
 		t.Fatal(err)
 	}
 	attempts := 1
@@ -760,7 +746,7 @@ func cutStreamUsage(t *testing.T, tc cutStreamCase) (events []streamEvent, reque
 	if tc.settlement == "" && !slices.Equal(retried, []any{tc.wantCost}) || tc.settlement != "" && len(retried) != 0 {
 		t.Errorf("retries with the costs %v, want %v once if the settlement fails", retried, tc.wantCost)
 	}
-	return readStream(t, wire), requests
+	return wire, requests
 }
 
 func TestAsyncPendingResponseMetadata(t *testing.T) {

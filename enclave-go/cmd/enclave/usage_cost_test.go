@@ -479,8 +479,10 @@ func TestStageDTerminalCostUsesSettlementOrExactCandidate(t *testing.T) {
 				if scenario == "reaped" {
 					want = nil
 				}
-				if usage["cost_microdollars"] != want || usage["total_cost_microdollars"] != want {
-					t.Fatalf("usage = %+v; want cost %v", usage, want)
+				for _, name := range []string{"cost_microdollars", "total_cost_microdollars"} {
+					if got, there := usage[name]; got != want || there != (want != nil) {
+						t.Fatalf("usage = %+v; want %s %v", usage, name, want)
+					}
 				}
 			}))
 		}

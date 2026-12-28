@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -586,11 +587,8 @@ func (r *atEnd) Read(p []byte) (int, error) {
 // A provider can end its stream without an event that says so, just as the cadence's
 // heartbeat is refused. The client is told of the refusal then too.
 func TestAStreamThatOnlyStopsEndsAsItsRefusedHeartbeatSays(t *testing.T) {
-	for route, wants := range map[string]map[string][]string{
-		"chat.completions": {"usage_exceeds_cap": {"end length cap_reached"}, "stale_seq": {"end stop heartbeat_lost"}, "": {"end stop"}},
-		"responses":        {"usage_exceeds_cap": {"response.incomplete max_output_tokens cap_reached"}, "stale_seq": {"response.incomplete server_error heartbeat_lost"}, "": {"response.completed"}},
-	} {
-		for refused, want := range wants {
+	for _, route := range []string{"chat.completions", "responses"} {
+		for refused, reason := range map[string]string{"usage_exceeds_cap": "cap_reached", "stale_seq": "heartbeat_lost", "": ""} {
 			t.Run(route+"/"+refused, onTestClock(func(t *testing.T) {
 				heartbeats := 0
 				gateway := stageDStreamingGateway(t, func(request *http.Request) (*http.Response, error) {
@@ -609,9 +607,14 @@ func TestAStreamThatOnlyStopsEndsAsItsRefusedHeartbeatSays(t *testing.T) {
 					time.Sleep(stageDHeartbeatInterval)
 					synctest.Wait()
 				}}
-				control := &adapter.StreamControl{BeforeSlice: c.beforeSlice, AfterSlice: c.afterSlice, ObserveUsage: c.observeUsage,
-					Termination: c.termination, BeforeTerminal: func(s adapter.StreamTerminal) error { return s.Emit() }}
 				var out bytes.Buffer
+				var settled []string // the reasons that a settlement is asked for, each with what the client is told by then
+				var before []byte
+				control := &adapter.StreamControl{BeforeSlice: c.beforeSlice, AfterSlice: c.afterSlice, ObserveUsage: c.observeUsage,
+					Termination: c.termination, BeforeTerminal: func(s adapter.StreamTerminal) error {
+						settled, before = append(settled, s.TRFinishReason), bytes.Clone(out.Bytes())
+						return s.Emit()
+					}}
 				var err error
 				if route == "responses" {
 					_, err = adapter.TransformResponsesStreamControlled(provider, &out, "resp_test", "model", 84, nil, nil, nil, control)
@@ -621,7 +624,11 @@ func TestAStreamThatOnlyStopsEndsAsItsRefusedHeartbeatSays(t *testing.T) {
 				if err != nil || heartbeats != 2 {
 					t.Fatalf("%v after %d heartbeats: %s", err, heartbeats, out.String())
 				}
-				sayEvents(t, readStream(t, out.Bytes()), want...)
+				if !slices.Equal(settled, []string{reason}) || strings.Contains(string(before), "[DONE]") || strings.Contains(string(before), `"finish_reason":"`) ||
+					strings.Contains(string(before), "response.incomplete") || strings.Contains(string(before), "response.completed") {
+					t.Errorf("settled for %q, want %q once, before the end: %s", settled, reason, before)
+				}
+				holdStream(t, out.Bytes(), strings.TrimSpace(route+" that only stops "+reason), "model", nil, nil)
 			}))
 		}
 	}
