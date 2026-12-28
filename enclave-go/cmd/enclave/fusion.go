@@ -1524,7 +1524,7 @@ func serveFusionNonStreaming(
 	requestLogID string,
 ) {
 	requestStarted := time.Now()
-	requestID := newRequestID()
+	requestID := newOrchestrationID(req)
 	panel, err := runFusionPanel(ctx, br, req, config, trGateway, secretCache, bearer, requestID, requestLogID)
 	if err != nil {
 		writeFusionErrorSpent(ctx, conn, trGateway, err, fusionCharged(panel))
@@ -1545,6 +1545,7 @@ func serveFusionNonStreaming(
 		var body bytes.Buffer
 		if err := writeFusionChatCompletionResponse(
 			&body,
+			req,
 			requestID,
 			responseModel,
 			selected.Result.Text,
@@ -1591,6 +1592,7 @@ func serveFusionNonStreaming(
 	var body bytes.Buffer
 	if err := writeFusionChatCompletionResponse(
 		&body,
+		req,
 		requestID,
 		responseModel,
 		final.Result.Text,
@@ -1627,12 +1629,12 @@ func serveFusionStreaming(
 	originalInput any,
 	requestLogID string,
 ) {
-	requestID := newRequestID()
+	requestID := newOrchestrationID(req)
 	created := time.Now().Unix()
 	if err := writeResponseHead(conn, 200, "text/event-stream"); err != nil {
 		return
 	}
-	chunkW := newChunkedWriter(conn)
+	chunkW := newOrchestrationStream(ctx, conn, req, requestID)
 	defer chunkW.Close()
 	statsW := newStreamStatsWriter(chunkW)
 	_ = writeFusionStreamEvent(statsW, requestID, req.Model, created, map[string]any{
@@ -1663,12 +1665,16 @@ func serveFusionStreaming(
 	}
 	panel, judge, err := runFusionPanelAndJudgeObserved(ctx, br, req, config, judgeModels, trGateway, secretCache, bearer, requestID, requestLogID, statsW, created, observer)
 	if err != nil {
-		_ = writeFusionStreamError(statsW, requestID, req.Model, created, err)
+		if !failOrchestration(chunkW, err, false) {
+			_ = writeFusionStreamError(statsW, requestID, req.Model, created, err)
+		}
 		return
 	}
 	err = serveFusionFinalStreamingObserved(ctx, statsW, br, req, config, finalModels, judge.Result.Text, panel, judge, trGateway, secretCache, bearer, requestID, requestLogID, originalInput, created, observer)
 	if err != nil {
-		_ = writeFusionStreamError(statsW, requestID, req.Model, created, err)
+		if !failOrchestration(chunkW, err, false) {
+			_ = writeFusionStreamError(statsW, requestID, req.Model, created, err)
+		}
 		return
 	}
 	_ = chunkW.Complete()
@@ -2626,7 +2632,7 @@ func serveFusionFinalStreamingObserved(
 		if err := writeFusionStreamDelta(streamW, requestID, responseModel, created, map[string]any{}, fusionFinishReason(final.Result)); err != nil {
 			return err
 		}
-		if chatIncludeUsage(req) {
+		if chatIncludeUsage(req) || answersResponses(req) {
 			details := fusionResponseDetails(config, panel, []fusionCallResult{judge}, []fusionCallResult{final}, responseModel, publicCallModel(final, final.Model))
 			totalIn, totalOut := fusionUsageTotals(panel, []fusionCallResult{judge}, final)
 			usageResult := final
@@ -2768,6 +2774,7 @@ func serveFusionFinalStreamingAttempt(
 
 func writeFusionChatCompletionResponse(
 	w io.Writer,
+	req *types.OpenAIChatRequest,
 	requestID string,
 	model string,
 	text string,
@@ -2781,8 +2788,9 @@ func writeFusionChatCompletionResponse(
 	details map[string]any,
 ) error {
 	var body bytes.Buffer
-	if err := adapter.WriteChatCompletionResponse(
+	if err := writeOrchestrationBody(
 		&body,
+		req,
 		requestID,
 		model,
 		text,

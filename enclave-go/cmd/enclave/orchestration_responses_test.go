@@ -1,0 +1,490 @@
+package main
+
+import (
+	"bufio"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+// allRuns begins a request for every model that makes an answer of several model
+// calls. Each goes on with its options and its question.
+func allRuns() []string {
+	requests := []string{runSynth, strings.Replace(runSynth, "/synth", "/synth-code", 1), runFirst, runSelector, runMapped, runPartner}
+	for _, model := range strings.Fields(`
+		iris iris-1.0 iris-2.0 iris-3.0 iris-code iris-code-1.0
+		prometheus prometheus-1.0 prometheus-1.0-1m prometheus-2.0 prometheus-3.0 prometheus-4.0 prometheus-code prometheus-code-1.0
+		zeus zeus-1.0 zeus-1.0-mini zeus-2.0 zeus-3.0 zeus-code zeus-code-1.0
+		liberty-1.0 liberty-1.0-1m liberty-2.0 liberty-3.0 liberty-4.0 liberty-4.1
+		fusion fusion-code openpatcher-s1 openpatcher-s2 openpatcher-s3
+		socrates socrates-1.0 socrates-1.1 socrates-2.0 socrates-3.0 socrates-pro socrates-pro-1.0 socrates-pro-plus socrates-pro-plus-1.0
+		aristotle aristotle-1.0 aristotle-1.1 aristotle-2.0
+		plato plato-1.0 plato-3.0 plato-4.0 plato-pro plato-pro-1.0 plato-pro-2.0
+		openpatcher-a1 openpatcher-fast1 openpatcher-g1 openpatcher-g2 openpatcher-g3
+		athena athena-1.0 athena-2.0`) {
+		requests = append(requests, `"model":"trustedrouter/`+model+`",`)
+	}
+	return requests
+}
+
+// oneOfEach has one request for each way to make an answer.
+var oneOfEach = []string{runSynth, runSelector, runMapped, runAdvised, runHidden, runPartner}
+
+// writesLive tells whether the answer to a request goes out as its last model
+// writes it, and so with that model's thoughts. The others go out when they are
+// whole, on every route.
+func writesLive(request string) bool {
+	model := requestedModelOf(request)
+	return isFusionModel(model) && request != runSelector && request != runMapped
+}
+
+func requestedModelOf(request string) string { return strings.Split(request, `"`)[3] }
+
+func responsesBody(request string, stream bool) string {
+	return fmt.Sprintf(`{%s"stream":%t,"input":"compare options"}`, request, stream)
+}
+
+func chatBody(request string, stream bool) string {
+	return fmt.Sprintf(`{%s"stream":%t,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"compare options"}]}`, request, stream)
+}
+
+// responsesReply is what a client reads in a reply of /v1/responses.
+type responsesReply struct {
+	status   int
+	comments int
+	// events are those of a stream, with the deltas of a text as one, or else the
+	// object. Their IDs and sequence numbers are checked and then taken out, and so
+	// are the model and the usage, which have to differ between models.
+	events  []map[string]any
+	model   string
+	usage   map[string]any
+	details any            // of the run, only without streaming
+	fault   map[string]any // the error of a response.failed or of an HTTP status
+}
+
+func (r responsesReply) kinds() string {
+	var kinds []string
+	for _, event := range r.events {
+		kinds = append(kinds, strings.TrimPrefix(fmt.Sprint(event["type"]), "response."))
+	}
+	return strings.Join(kinds, " ")
+}
+
+func readResponses(t *testing.T, raw string) responsesReply {
+	t.Helper()
+	return readNextResponses(t, bufio.NewReader(strings.NewReader(raw)))
+}
+
+func readNextResponses(t *testing.T, connection *bufio.Reader) responsesReply {
+	t.Helper()
+	response, err := http.ReadResponse(connection, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	read, err := io.ReadAll(response.Body)
+	if err != nil {
+		t.Fatalf("%v after %q", err, read)
+	}
+	body, reply := string(read), responsesReply{status: response.StatusCode}
+	if _, id, _ := strings.Cut(body, `"resp_`); len(id) > 32 {
+		body = strings.ReplaceAll(body, id[:32], "ID") // that of the message and the thoughts, too
+	}
+	take := func(object map[string]any) {
+		model := fmt.Sprint(object["model"])
+		if object["id"] != "resp_ID" || object["object"] != "response" || reply.model != "" && reply.model != model {
+			t.Fatalf("not the response of %q: %v", reply.model, object)
+		}
+		reply.model, reply.details = model, object["trustedrouter"]
+		reply.usage, _ = object["usage"].(map[string]any)
+		reply.fault, _ = object["error"].(map[string]any)
+		for _, key := range []string{"model", "usage", "error", "trustedrouter"} {
+			delete(object, key)
+		}
+	}
+	if !strings.HasPrefix(response.Header.Get("Content-Type"), "text/event-stream") {
+		var object map[string]any
+		if err := json.Unmarshal([]byte(body), &object); err != nil {
+			t.Fatal(err)
+		}
+		if reply.status != 200 {
+			reply.fault, _ = object["error"].(map[string]any)
+			return reply
+		}
+		take(object)
+		reply.events = []map[string]any{object}
+		return reply
+	}
+	events, ended := strings.CutSuffix(body, "data: [DONE]\n\n")
+	if !ended || strings.Contains(events, "[DONE]") {
+		t.Fatalf("the stream does not end with its only [DONE]: %.2000s", body)
+	}
+	for number, frame := range strings.Split(strings.TrimSuffix(events, "\n\n"), "\n\n") {
+		if frame == ": keepalive" {
+			reply.comments++
+			continue
+		}
+		name, data, _ := strings.Cut(strings.TrimPrefix(frame, "event: "), "\ndata: ")
+		var event map[string]any
+		if err := json.Unmarshal([]byte(data), &event); err != nil || event["type"] != name {
+			t.Fatalf("not an event of /v1/responses: %.2000s", frame)
+		}
+		// A response.failed has no number, for one model either.
+		if event["sequence_number"] != float64(number+1-reply.comments) && name != "response.failed" {
+			t.Fatalf("event %d has the number %v", number+1-reply.comments, event["sequence_number"])
+		}
+		delete(event, "sequence_number")
+		if object, ok := event["response"].(map[string]any); ok {
+			take(object)
+		}
+		if last := len(reply.events) - 1; last >= 0 && strings.HasSuffix(name, "text.delta") && reply.events[last]["type"] == name {
+			reply.events[last]["delta"] = reply.events[last]["delta"].(string) + event["delta"].(string)
+			continue
+		}
+		reply.events = append(reply.events, event)
+	}
+	return reply
+}
+
+// asChatBill is the bill of a run on /v1/responses with the route and the IDs of a
+// chat.
+func asChatBill(plane *runPlane) string {
+	asked := strings.NewReplacer("/v1/responses", "/v1/chat/completions", "resp_0", "chatcmpl-0").Replace(plane.bill())
+	return (&runPlane{asked: strings.Split(strings.TrimSuffix(asked, "\n"), "\n")}).bill()
+}
+
+// chatAccount is the usage in a reply of /v1/chat/completions, with the names that
+// /v1/responses has for the tokens, and what a reply without streaming says of its
+// run.
+func chatAccount(t *testing.T, raw string) (usage map[string]any, details any) {
+	t.Helper()
+	response, err := http.ReadResponse(bufio.NewReader(strings.NewReader(raw)), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(response.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for line := range strings.Lines(string(body)) {
+		var object map[string]any
+		if json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &object) != nil || object["usage"] == nil {
+			continue
+		}
+		usage = object["usage"].(map[string]any)
+		if object["object"] == "chat.completion" {
+			details = object["trustedrouter"]
+		}
+	}
+	for from, to := range map[string]string{"prompt_tokens": "input_tokens", "completion_tokens": "output_tokens"} {
+		usage[to] = usage[from]
+		delete(usage, from)
+	}
+	for from, to := range map[string][2]string{"prompt_tokens_details": {"input_tokens_details", "cached_tokens"}, "completion_tokens_details": {"output_tokens_details", "reasoning_tokens"}} {
+		count, _ := usage[from].(map[string]any)
+		tokens, _ := count[to[1]].(float64)
+		usage[to[0]] = map[string]any{to[1]: tokens}
+		delete(usage, from)
+	}
+	return usage, details
+}
+
+// On /v1/responses a model that makes its answer of several model calls gives the
+// events, or the object, that one model gives for the same answer. The calls and
+// their bills are those of a chat, and so are the usage and the cost it is told.
+func TestRunsAnswerResponsesLikeOneModel(t *testing.T) {
+	const functions = `"tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}],`
+	for _, tt := range []struct {
+		name       string
+		requests   []string
+		script     runScript
+		asks       string // besides the question
+		asksAsChat string // or - if a chat has no such option
+		stream     string // how it ends
+	}{
+		{"text", allRuns(), runScript{thinks: true}, "", "", "completed"},
+		{"function", allRuns(), runScript{thinks: true, calls: true}, functions, runTools, "completed"},
+		{"function after a text", []string{runSynth}, runScript{calls: true, text: "First {\"a\": 1}, then"}, functions + `"text":{"format":{"type":"json_object"}},`, runTools + `"response_format":{"type":"json_object"},`, "completed"},
+		{"function in a namespace", oneOfEach, runScript{calls: true}, `"tools":[{"type":"namespace","name":"crm","description":"Customers","tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}]}],"tool_choice":"required","parallel_tool_calls":false,`, "-", "completed"},
+		{"cut", oneOfEach, runScript{stop: "max_tokens"}, "", "", "incomplete"},
+		{"refused", oneOfEach, runScript{stop: "refusal"}, "", "", "completed"},
+		{"long", []string{runAdvised}, runScript{text: strings.Repeat("many ", 1<<18) + "words"}, "", "", "completed"},
+		{"JSON", oneOfEach, runScript{text: "Here it is:\n```json\n{\"a\": 1}\n```"}, `"text":{"format":{"type":"json_object"}},`, `"response_format":{"type":"json_object"},`, "completed"},
+		{"options", oneOfEach, runScript{thinks: true}, `"instructions":"Be brief.","max_output_tokens":900,"metadata":{"a":"b"},"temperature":0.5,"include":["reasoning.encrypted_content"],"reasoning":{"effort":"low","summary":"auto"},`, "-", "completed"},
+	} {
+		for _, stream := range []bool{false, true} {
+			for _, request := range tt.requests {
+				t.Run(fmt.Sprintf("%s/stream=%t/%s", tt.name, stream, requestedModelOf(request)), onTestClock(func(t *testing.T) {
+					plane, chatPlane := &runPlane{}, &runPlane{}
+					provider := &runProvider{runScript: tt.script}
+					got := readResponses(t, runRequests(t, plane, provider, "/v1/responses", responsesBody(request+tt.asks, stream)))
+					one := &runProvider{runScript: tt.script}
+					one.thinks = one.thinks && writesLive(request)
+					want := readResponses(t, runRequests(t, &runPlane{}, one, "/v1/responses", responsesBody(runModel+tt.asks, stream)))
+					if got.status != 200 || got.model != requestedModelOf(request) || !reflect.DeepEqual(got.events, want.events) {
+						t.Fatalf("the answer %d of %q differs from that of one model:\n got: %.3000v\nwant: %.3000v", got.status, got.model, got.events, want.events)
+					}
+					if stream && !strings.HasSuffix(got.kinds(), " "+tt.stream) {
+						t.Fatalf("the stream is %s", got.kinds())
+					}
+					if slices.Contains(provider.steps, "model") {
+						t.Fatalf("that was no run: %v", provider.steps)
+					}
+					if tt.asksAsChat == "-" {
+						return
+					}
+					chat := runRequests(t, chatPlane, &runProvider{runScript: tt.script}, "/v1/chat/completions", chatBody(request+tt.asksAsChat, stream))
+					if got, want := asChatBill(plane), chatPlane.bill(); got != want {
+						t.Fatalf("the calls differ from those of a chat:\n got: %s\nwant: %s", got, want)
+					}
+					usage, details := chatAccount(t, chat)
+					if usage["cost_microdollars"] == nil || !reflect.DeepEqual(got.usage, usage) || !reflect.DeepEqual(got.details, details) {
+						t.Fatalf("the account differs from that of a chat:\n got: %v %v\nwant: %v %v", got.usage, got.details, usage, details)
+					}
+				}))
+			}
+		}
+	}
+}
+
+// A run that fails ends its stream of /v1/responses with one response.failed and
+// one [DONE]. If a provider failed, the error is that of one model. What the router
+// itself or the control plane says reads as it does without streaming, where a
+// client gets what a chat gets. A hidden model gives no reason. The calls and their
+// bills are always those of a chat.
+func TestRunsFailResponsesLikeOneModel(t *testing.T) {
+	const begun = "created in_progress "
+	for _, tt := range []struct {
+		name     string
+		requests []string
+		script   runScript
+		terms    runTerms
+		events   string // before the failure
+		status   int
+		router   string // the router's text, or nothing if a provider failed
+	}{
+		{"no provider", allRuns(), runScript{fails: "all"}, runTerms{}, begun, 429, ""},
+		{"no judge", []string{runSynth}, runScript{fails: "judge"}, runTerms{}, begun, 429, ""},
+		{"no selector", []string{runSelector}, runScript{fails: "selector"}, runTerms{}, begun, 429, ""},
+		{"no sum", []string{runMapped}, runScript{fails: "mapreduce.reducer"}, runTerms{}, begun, 429, ""},
+		{"no connection", oneOfEach, runScript{fails: "all", hangup: true}, runTerms{}, begun, 502, ""},
+		{"hidden route", []string{runSynth}, runScript{fails: "all"}, runTerms{private: "model/panel"}, begun, 429, ""},
+		{"empty answer of a hidden route", []string{runSynth}, runScript{text: "  "}, runTerms{private: "model/panel"}, begun, 502, "trustedrouter/"},
+		{"no bill for a hidden route", []string{runSynth}, runScript{}, runTerms{private: "model/panel", unpaid: "fusion.panel"}, begun, 400, "The hold is gone"},
+		{"broken answer", []string{runSynth}, runScript{thinks: true, fails: "final", partly: true}, runTerms{}, begun + "output_item.added content_part.added reasoning_text.delta output_item.added content_part.added output_text.delta ", 429, ""},
+		{"empty answer", oneOfEach, runScript{text: "  "}, runTerms{}, begun, 502, "trustedrouter/"},
+		{"no credits", allRuns(), runScript{}, runTerms{poor: "all"}, begun, 402, "Insufficient credits"},
+		{"no credits for the answer", []string{runSynth}, runScript{}, runTerms{poor: "fusion.final"}, begun, 402, "Insufficient credits"},
+		{"repeated", oneOfEach, runScript{}, runTerms{again: true}, begun, 409, "It has been answered"},
+		{"no bill", oneOfEach, runScript{}, runTerms{unpaid: "all"}, begun, 400, "The hold is gone"},
+		{"no bill and no reason", []string{runSynth, runAdvised}, runScript{}, runTerms{unpaid: "all", mute: true}, begun, 400, "fusion failed"},
+		{"no bill for the answer", []string{runSynth}, runScript{}, runTerms{unpaid: "fusion.final"}, begun + "output_item.added content_part.added output_text.delta ", 400, "The hold is gone"},
+		{"no bill for the partner", []string{runPartner}, runScript{}, runTerms{unpaid: "partner.parasail.liberty-2.0.top_level"}, begun, 400, "The hold is gone"},
+	} {
+		for _, request := range tt.requests {
+			t.Run(tt.name+"/"+requestedModelOf(request), onTestClock(func(t *testing.T) {
+				ask := func(stream bool) (reply, chat string) {
+					plane, chatPlane := &runPlane{runTerms: tt.terms}, &runPlane{runTerms: tt.terms}
+					reply = runRequests(t, plane, &runProvider{runScript: tt.script}, "/v1/responses", responsesBody(request, stream))
+					chat = runRequests(t, chatPlane, &runProvider{runScript: tt.script}, "/v1/chat/completions", chatBody(request, stream))
+					if got, want := asChatBill(plane), chatPlane.bill(); got != want {
+						t.Fatalf("stream=%t: the calls differ from those of a chat:\n got: %s\nwant: %s", stream, got, want)
+					}
+					return withoutIDs(reply), withoutIDs(chat)
+				}
+				whole, chat := ask(false)
+				if whole != chat {
+					t.Fatalf("without streaming a chat gets another reply:\n got: %s\nwant: %s", whole, chat)
+				}
+				streamed, chat := ask(true)
+				got, want := readResponses(t, streamed), readResponses(t, whole)
+				if request == runPartner && (tt.terms.poor != "" || tt.terms.again) { // it has a hold before its stream begins
+					if streamed != chat {
+						t.Fatalf("a chat gets another reply:\n got: %s\nwant: %s", streamed, chat)
+					}
+					return
+				}
+				if got.kinds() != tt.events+"failed" || got.model != requestedModelOf(request) {
+					t.Fatalf("the stream of %q is %s", got.model, got.kinds())
+				}
+				text := tt.router
+				if strings.Contains(request, "/athena") {
+					text, want.fault["message"] = "model request failed", "model request failed"
+				} else if tt.terms.again { // the other reply has the form that it has for one model
+					want.fault = map[string]any{"status": 409.0, "code": "idempotency_replay", "message": want.fault["message"], "source": want.fault["source"]}
+				} else if text == "" {
+					one := &runPlane{}
+					if tt.terms.private != "" {
+						one.private = "model/plain"
+					}
+					want = readResponses(t, runRequests(t, one, &runProvider{runScript: runScript{fails: "all", hangup: tt.script.hangup}}, "/v1/responses", responsesBody(runModel, true)))
+					if metadata, _ := got.fault["metadata"].(map[string]any); metadata["provider_name"] != nil {
+						metadata["provider_name"] = "public-provider" // some runs have others
+					}
+				}
+				if got.fault["status"] != float64(tt.status) || !strings.Contains(fmt.Sprint(got.fault["message"]), text) || !reflect.DeepEqual(got.fault, want.fault) {
+					t.Fatalf("another error:\n got: %v\nwant: %v", got.fault, want.fault)
+				}
+			}))
+		}
+	}
+}
+
+// A model that fails does not end the stream of a run that goes on without it.
+func TestRunsAnswerResponsesWithoutOneOfTheirModels(t *testing.T) {
+	for lost, request := range map[string]string{
+		"model/lost": strings.Replace(runSynth, `"model/panel"`, `"model/lost","model/panel"`, 1), "model/b": runSelector, "cerebras/gpt-oss-120b": runAdvised,
+	} {
+		t.Run(requestedModelOf(request), onTestClock(func(t *testing.T) {
+			plane := &runPlane{}
+			raw := runRequests(t, plane, &runProvider{runScript: runScript{fails: lost}}, "/v1/responses", responsesBody(request, true))
+			if reply := readResponses(t, raw); !strings.HasSuffix(reply.kinds(), " completed") || !strings.Contains(plane.bill(), "refund") {
+				t.Fatalf("%s\n%s", raw, plane.bill())
+			}
+		}))
+	}
+}
+
+// The connection takes another request after a run, also after one that failed.
+func TestRunsLeaveTheConnectionOfResponsesOpen(t *testing.T) {
+	for _, script := range []runScript{{}, {fails: "all"}} {
+		for _, request := range oneOfEach {
+			t.Run(fmt.Sprintf("fails=%s/%s", script.fails, requestedModelOf(request)), onTestClock(func(t *testing.T) {
+				body := responsesBody(request, true)
+				connection := bufio.NewReader(strings.NewReader(runRequests(t, &runPlane{}, &runProvider{runScript: script}, "/v1/responses", body, body)))
+				first, second := readNextResponses(t, connection), readNextResponses(t, connection)
+				if !reflect.DeepEqual(first, second) {
+					t.Fatalf("two replies to one request:\n%v\n%v", first, second)
+				}
+			}))
+		}
+	}
+}
+
+// With a run switched on for a model of its own, a stream has the name that was
+// asked for in all events: its first one goes out before the run knows which model
+// will answer. The other reply names that one, as a chat does.
+func TestRunsNameTheModelOnResponses(t *testing.T) {
+	request := strings.Replace(runSynth, "trustedrouter/synth", "model/plain", 1)
+	for stream, want := range map[bool]string{false: "model/final", true: "model/plain"} {
+		onTestClock(func(t *testing.T) {
+			reply := readResponses(t, runRequests(t, &runPlane{}, &runProvider{}, "/v1/responses", responsesBody(request, stream)))
+			if reply.status != 200 || reply.model != want {
+				t.Errorf("stream=%t: %d %q, want %q", stream, reply.status, reply.model, want)
+			}
+		})(t)
+	}
+}
+
+// The first event goes out at once, and a comment whenever the models have said
+// nothing for 15 seconds. None follows the last event, however slowly the client
+// takes that.
+func TestRunsKeepResponsesStreamsAlive(t *testing.T) {
+	for _, script := range []runScript{{pause: 22 * time.Second}, {pause: 22 * time.Second, fails: "all"}, {pause: 40 * time.Second, fails: "final", partly: true}} {
+		for _, request := range oneOfEach {
+			t.Run(fmt.Sprintf("fails=%s/%s", script.fails, requestedModelOf(request)), onTestClock(func(t *testing.T) {
+				began, silent := time.Now(), time.Duration(0)
+				raw := runRequestsFor(t, func(p []byte) error {
+					if strings.Contains(string(p), "[DONE]") {
+						silent = time.Since(began)
+						time.Sleep(20 * time.Second)
+					}
+					return nil
+				}, &runPlane{}, &runProvider{runScript: script}, "/v1/responses", responsesBody(request, true))
+				reply := readResponses(t, raw)
+				if want := int(silent / (15 * time.Second)); want == 0 || reply.comments != want {
+					t.Fatalf("%d comments in %s: %s", reply.comments, silent, raw)
+				}
+				if strings.Index(raw, "response.in_progress") > strings.Index(raw, ": keepalive") {
+					t.Fatalf("the client waits for the beginning: %s", raw)
+				}
+			}))
+		}
+	}
+}
+
+// Whenever the client of a stream leaves, its run goes on as for a chat, to the
+// same bill. If only one write to it fails, nothing follows that on its connection,
+// not even the answer to its next request. Nothing of a run stays behind: this test
+// ends only with its goroutines.
+func TestRunsGoOnWhenTheClientOfResponsesLeaves(t *testing.T) {
+	for _, request := range oneOfEach {
+		for _, script := range []runScript{{thinks: true, pause: 22 * time.Second}, {fails: "all"}} {
+			t.Run(fmt.Sprintf("fails=%s/%s", script.fails, requestedModelOf(request)), func(t *testing.T) {
+				serve := func(path string, takes int, comesBack bool, bodies ...string) (reply, bill string) {
+					onTestClock(func(t *testing.T) {
+						plane := &runPlane{}
+						reply = runRequestsFor(t, func(p []byte) error {
+							if takes -= len(p); takes < 0 {
+								if comesBack {
+									takes = 1 << 30
+								}
+								return errors.New("write: broken pipe")
+							}
+							return nil
+						}, plane, &runProvider{runScript: script}, path, bodies...)
+						bill = asChatBill(plane)
+					})(t)
+					return withoutIDs(reply), bill
+				}
+				body := responsesBody(request, true)
+				_, chat := serve("/v1/chat/completions", 1<<30, false, chatBody(request, true))
+				whole, bill := serve("/v1/responses", 1<<30, false, body)
+				if bill != chat {
+					t.Fatalf("another bill than for a chat:\n got: %s\nwant: %s", bill, chat)
+				}
+				for takes := strings.Index(whole, "\r\n\r\n") + 4; takes < len(whole); takes += len(whole) / 20 {
+					for _, comesBack := range []bool{false, true} {
+						if reply, bill := serve("/v1/responses", takes, comesBack, body, body); bill != chat || !strings.HasPrefix(whole, reply) {
+							t.Fatalf("after %d bytes the bill is\n%sand not\n%sand the client has %s", takes, bill, chat, reply)
+						}
+					}
+				}
+			})
+		}
+	}
+}
+
+// The calls of an answer are paid. So one that lacks the JSON that was asked for
+// goes out as it is, as on the chat route.
+func TestRunsAnswerResponsesWithoutTheJSON(t *testing.T) {
+	for _, request := range oneOfEach {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("stream=%t/%s", stream, requestedModelOf(request)), onTestClock(func(t *testing.T) {
+				plane := &runPlane{}
+				raw := runRequests(t, plane, &runProvider{}, "/v1/responses", responsesBody(request+`"text":{"format":{"type":"json_object"}},`, stream))
+				if reply := readResponses(t, raw); reply.status != 200 || !strings.Contains(raw, `"text":"this is an answer"`) || strings.Contains(plane.bill(), "refund") {
+					t.Fatalf("%s\n%s", raw, plane.bill())
+				}
+			}))
+		}
+	}
+}
+
+// What /v1/responses refuses for one model it refuses here, before any call.
+func TestRunsRefuseWhatResponsesRefuses(t *testing.T) {
+	for _, option := range []string{
+		`"previous_response_id":"resp_1",`, `"conversation":"conv_1",`, `"prompt":{"id":"pmpt_1"},`, `"store":true,`, `"background":true,`,
+		`"truncation":"auto",`, `"top_logprobs":2,`, `"include":["message.output_text.logprobs"],`, `"max_tool_calls":1,`,
+		`"tools":[{"type":"custom","name":"lookup"}],`, `"tools":[{"type":"trustedrouter:synth"}],`,
+	} {
+		for _, stream := range []bool{false, true} {
+			for _, request := range oneOfEach {
+				t.Run(fmt.Sprintf("%s/stream=%t/%s", option, stream, requestedModelOf(request)), onTestClock(func(t *testing.T) {
+					provider := &runProvider{}
+					got := withoutIDs(runRequests(t, &runPlane{}, provider, "/v1/responses", responsesBody(request+option, stream)))
+					want := withoutIDs(runRequests(t, &runPlane{}, provider, "/v1/responses", responsesBody(runModel+option, stream)))
+					if status := readResponses(t, got).status; got != want || status < 400 || len(provider.steps) > 0 {
+						t.Fatalf("after %v:\n got: %s\nwant: %s", provider.steps, got, want)
+					}
+				}))
+			}
+		}
+	}
+}

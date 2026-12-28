@@ -733,7 +733,7 @@ func serveAdvisorNonStreaming(
 	requestLogID string,
 ) {
 	requestStarted := time.Now()
-	requestID := newRequestID()
+	requestID := newOrchestrationID(req)
 	partnerAuth, err := authorizePartnerTopLevel(
 		ctx,
 		req,
@@ -805,6 +805,7 @@ func serveAdvisorNonStreaming(
 	var body bytes.Buffer
 	if err := writeAdvisorChatCompletionResponse(
 		&body,
+		req,
 		requestID,
 		responseModel,
 		final.Result.Text,
@@ -840,7 +841,7 @@ func serveAdvisorStreaming(
 	requestLogID string,
 ) {
 	requestStarted := time.Now()
-	requestID := newRequestID()
+	requestID := newOrchestrationID(req)
 	created := time.Now().Unix()
 	partnerAuth, err := authorizePartnerTopLevel(
 		ctx,
@@ -865,7 +866,7 @@ func serveAdvisorStreaming(
 		)
 		return
 	}
-	chunkW := newChunkedWriter(conn)
+	chunkW := newOrchestrationStream(ctx, conn, req, requestID)
 	defer chunkW.Close()
 	statsW := newStreamStatsWriter(chunkW)
 	var streamW io.Writer = statsW
@@ -915,6 +916,9 @@ func serveAdvisorStreaming(
 			requestStarted,
 			req.Metadata,
 		)
+		if failOrchestration(chunkW, err, config.HidePublicMetadata) {
+			return
+		}
 		if config.HidePublicMetadata {
 			err = writeHiddenAdvisorStreamError(statsW, requestID, req.Model, created)
 		} else {
@@ -938,6 +942,9 @@ func serveAdvisorStreaming(
 	)
 	err = advisorRequestError(ctx, err)
 	if err != nil {
+		if failOrchestration(chunkW, err, config.HidePublicMetadata) {
+			return
+		}
 		if config.HidePublicMetadata {
 			err = writeHiddenAdvisorStreamError(statsW, requestID, req.Model, created)
 		} else {
@@ -969,7 +976,7 @@ func serveAdvisorStreaming(
 	if err := writeFusionStreamDelta(statsW, requestID, responseModel, created, map[string]any{}, fusionFinishReason(final.Result)); err != nil {
 		return
 	}
-	if chatIncludeUsage(req) {
+	if chatIncludeUsage(req) || answersResponses(req) {
 		totalIn, totalOut := advisorUsageTotals(workerAttempts, advisorAttempts)
 		totalIn, totalOut = partnerPublicUsageTotals(
 			req,
@@ -2173,6 +2180,7 @@ func advisorHidePublicMetadata(details map[string]any) bool {
 
 func writeAdvisorChatCompletionResponse(
 	w io.Writer,
+	req *types.OpenAIChatRequest,
 	requestID string,
 	model string,
 	text string,
@@ -2186,8 +2194,9 @@ func writeAdvisorChatCompletionResponse(
 	details map[string]any,
 ) error {
 	var body bytes.Buffer
-	if err := adapter.WriteChatCompletionResponse(
+	if err := writeOrchestrationBody(
 		&body,
+		req,
 		requestID,
 		model,
 		text,

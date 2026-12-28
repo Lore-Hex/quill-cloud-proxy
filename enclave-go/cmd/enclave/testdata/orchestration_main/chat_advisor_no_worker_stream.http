@@ -1,0 +1,88 @@
+HTTP/1.1 200 OK
+x-request-id: rlog_00000000000000000000000000000000
+request-id: rlog_00000000000000000000000000000000
+Access-Control-Allow-Origin: *
+Access-Control-Expose-Headers: X-Request-ID, Request-ID, Retry-After, X-Should-Retry, X-Inference-Receipt, X-TrustedRouter-Ignored-Parameters
+Transfer-Encoding: chunked
+Content-Type: text/event-stream
+Cache-Control: no-cache
+X-Accel-Buffering: no
+Connection: keep-alive
+
+6
+data: 
+fc
+{"choices":[],"created":946684800,"id":"chatcmpl-00000000000000000000000000000000","model":"trustedrouter/socrates-1.0","object":"chat.completion.chunk","trustedrouter":{"advisor":{"depth_initial":2,"event":"advisor.started","max_get_advice_calls":1}}}
+2
+
+
+
+6
+data: 
+10b
+{"choices":[],"created":946684800,"id":"chatcmpl-00000000000000000000000000000000","model":"trustedrouter/socrates-1.0","object":"chat.completion.chunk","trustedrouter":{"advisor":{"event":"worker.started","index":0,"model":"cerebras/gpt-oss-120b","stage":"worker"}}}
+2
+
+
+
+6
+data: 
+13b
+{"choices":[],"created":946684800,"id":"chatcmpl-00000000000000000000000000000000","model":"trustedrouter/socrates-1.0","object":"chat.completion.chunk","trustedrouter":{"advisor":{"error":"llm/upstream: http 429: provider error","event":"worker.failed","index":0,"model":"cerebras/gpt-oss-120b","stage":"worker"}}}
+2
+
+
+
+6
+data: 
+110
+{"choices":[],"created":946684800,"id":"chatcmpl-00000000000000000000000000000000","model":"trustedrouter/socrates-1.0","object":"chat.completion.chunk","trustedrouter":{"advisor":{"event":"worker.started","index":0,"model":"deepseek/deepseek-v4-flash","stage":"worker"}}}
+2
+
+
+
+6
+data: 
+140
+{"choices":[],"created":946684800,"id":"chatcmpl-00000000000000000000000000000000","model":"trustedrouter/socrates-1.0","object":"chat.completion.chunk","trustedrouter":{"advisor":{"error":"llm/upstream: http 429: provider error","event":"worker.failed","index":1,"model":"deepseek/deepseek-v4-flash","stage":"worker"}}}
+2
+
+
+
+6
+data: 
+122
+{"choices":[],"created":946684800,"id":"chatcmpl-00000000000000000000000000000000","model":"trustedrouter/socrates-1.0","object":"chat.completion.chunk","trustedrouter":{"advisor":{"event":"advisor_final.started","index":0,"model":"trustedrouter/socrates-pro-1.0","stage":"advisor_final"}}}
+2
+
+
+
+6
+data: 
+39d
+{"choices":[],"created":946684800,"id":"chatcmpl-00000000000000000000000000000000","model":"trustedrouter/socrates-1.0","object":"chat.completion.chunk","trustedrouter":{"advisor":{"attempted_model":"deepseek/deepseek-v4-flash","detail":{"endpoint":"deepseek/deepseek-v4-flash@public-provider/prepaid","input_tokens":417,"model":"deepseek/deepseek-v4-flash","output_tokens":0,"provider":"public-provider","provider_error_class":"rate_limited","provider_error_detail":"llm/upstream: http 429: provider error","usage_estimated":true},"endpoint":"deepseek/deepseek-v4-flash@public-provider/prepaid","error":"llm/upstream: http 429: provider error","event":"advisor.error","input_tokens":417,"model":"deepseek/deepseek-v4-flash","output_tokens":0,"provider":"public-provider","provider_error_class":"rate_limited","provider_error_detail":"llm/upstream: http 429: provider error","stage":"advisor.worker","usage_estimated":true}}}
+2
+
+
+
+e
+data: [DONE]
+
+
+0
+
+
+/internal/gateway/authorize 200 {"api_key_lookup_hash":"0000000000000000000000000000000000000000000000000000000000000000","estimated_input_tokens":417,"gateway_request_id":"rlog_00000000000000000000000000000000","idempotency_key":"chatcmpl-00000000000000000000000000000000:worker:0:0","invocation_nonce":"00000000000000000000000000000000","max_output_tokens":512,"max_tokens":null,"metadata":{"trustedrouter_advisor_model":"cerebras/gpt-oss-120b","trustedrouter_advisor_stage":"worker","trustedrouter_orchestration_depth":2,"trustedrouter_router":"trustedrouter/advisor"},"model":"cerebras/gpt-oss-120b","provider":{"sort":"throughput"},"region":"","route_type":"advisor.worker","stream":false}
+/internal/gateway/authorize 200 {"api_key_lookup_hash":"0000000000000000000000000000000000000000000000000000000000000000","estimated_input_tokens":417,"gateway_request_id":"rlog_00000000000000000000000000000000","idempotency_key":"chatcmpl-00000000000000000000000000000000:worker:1:0","invocation_nonce":"00000000000000000000000000000000","max_output_tokens":512,"max_tokens":null,"metadata":{"trustedrouter_advisor_model":"deepseek/deepseek-v4-flash","trustedrouter_advisor_stage":"worker","trustedrouter_orchestration_depth":2,"trustedrouter_router":"trustedrouter/advisor"},"model":"deepseek/deepseek-v4-flash","provider":{"sort":"throughput"},"region":"","route_type":"advisor.worker","stream":false}
+/internal/gateway/authorize 200 {"api_key_lookup_hash":"0000000000000000000000000000000000000000000000000000000000000000","estimated_input_tokens":474,"gateway_request_id":"rlog_00000000000000000000000000000000","idempotency_key":"chatcmpl-00000000000000000000000000000000:advisor-final:0:advisor:worker:0:0","invocation_nonce":"00000000000000000000000000000000","max_output_tokens":4096,"max_tokens":4096,"metadata":{"trustedrouter_advisor_model":"cerebras/zai-glm-4.7","trustedrouter_advisor_stage":"worker","trustedrouter_orchestration_depth":1,"trustedrouter_router":"trustedrouter/advisor"},"model":"cerebras/zai-glm-4.7","provider":{"sort":"throughput"},"region":"","route_type":"advisor.worker","stream":false}
+/internal/gateway/authorize 200 {"api_key_lookup_hash":"0000000000000000000000000000000000000000000000000000000000000000","estimated_input_tokens":531,"gateway_request_id":"rlog_00000000000000000000000000000000","idempotency_key":"chatcmpl-00000000000000000000000000000000:advisor-final:0:advisor:advisor-final:0:advisor:worker:0:0","invocation_nonce":"00000000000000000000000000000000","max_output_tokens":4096,"max_tokens":4096,"metadata":{"trustedrouter_advisor_model":"xiaomi/mimo-v2.5-pro-ultraspeed","trustedrouter_advisor_stage":"worker","trustedrouter_orchestration_depth":0,"trustedrouter_router":"trustedrouter/advisor"},"model":"xiaomi/mimo-v2.5-pro-ultraspeed","provider":{"sort":"throughput"},"region":"","route_type":"advisor.worker","stream":false}
+/internal/gateway/authorize 200 {"api_key_lookup_hash":"0000000000000000000000000000000000000000000000000000000000000000","estimated_input_tokens":531,"gateway_request_id":"rlog_00000000000000000000000000000000","idempotency_key":"chatcmpl-00000000000000000000000000000000:advisor-final:0:advisor:advisor-final:0:advisor:worker:1:0","invocation_nonce":"00000000000000000000000000000000","max_output_tokens":4096,"max_tokens":4096,"metadata":{"trustedrouter_advisor_model":"minimax/minimax-m3","trustedrouter_advisor_stage":"worker","trustedrouter_orchestration_depth":0,"trustedrouter_router":"trustedrouter/advisor"},"model":"minimax/minimax-m3","provider":{"sort":"throughput"},"region":"","route_type":"advisor.worker","stream":false}
+/internal/gateway/authorize 200 {"api_key_lookup_hash":"0000000000000000000000000000000000000000000000000000000000000000","estimated_input_tokens":531,"gateway_request_id":"rlog_00000000000000000000000000000000","idempotency_key":"chatcmpl-00000000000000000000000000000000:advisor-final:0:advisor:advisor-final:0:advisor:worker:2:0","invocation_nonce":"00000000000000000000000000000000","max_output_tokens":4096,"max_tokens":4096,"metadata":{"trustedrouter_advisor_model":"z-ai/glm-5.3-fast","trustedrouter_advisor_stage":"worker","trustedrouter_orchestration_depth":0,"trustedrouter_router":"trustedrouter/advisor"},"model":"z-ai/glm-5.3-fast","provider":{"sort":"throughput"},"region":"","route_type":"advisor.worker","stream":false}
+/internal/gateway/authorize 200 {"api_key_lookup_hash":"0000000000000000000000000000000000000000000000000000000000000000","estimated_input_tokens":531,"gateway_request_id":"rlog_00000000000000000000000000000000","idempotency_key":"chatcmpl-00000000000000000000000000000000:advisor-final:0:advisor:advisor-final:0:advisor:worker:3:0","invocation_nonce":"00000000000000000000000000000000","max_output_tokens":4096,"max_tokens":4096,"metadata":{"trustedrouter_advisor_model":"deepseek/deepseek-v4-flash","trustedrouter_advisor_stage":"worker","trustedrouter_orchestration_depth":0,"trustedrouter_router":"trustedrouter/advisor"},"model":"deepseek/deepseek-v4-flash","provider":{"sort":"throughput"},"region":"","route_type":"advisor.worker","stream":false}
+/internal/gateway/refund 200 {"app":"attested-gateway","authorization_id":"auth","elapsed_seconds":0.001,"error_status":502,"error_type":"provider_error","gateway_request_id":"rlog_00000000000000000000000000000000","metadata":{"trustedrouter_advisor_model":"cerebras/gpt-oss-120b","trustedrouter_advisor_stage":"worker","trustedrouter_orchestration_depth":2,"trustedrouter_router":"trustedrouter/advisor"},"route_type":"advisor.worker","selected_endpoint":"cerebras/gpt-oss-120b@public-provider/prepaid","selected_model":"cerebras/gpt-oss-120b","streamed":true}
+/internal/gateway/refund 200 {"app":"attested-gateway","authorization_id":"auth","elapsed_seconds":0.001,"error_status":502,"error_type":"provider_error","gateway_request_id":"rlog_00000000000000000000000000000000","metadata":{"trustedrouter_advisor_model":"cerebras/zai-glm-4.7","trustedrouter_advisor_stage":"worker","trustedrouter_orchestration_depth":1,"trustedrouter_router":"trustedrouter/advisor"},"route_type":"advisor.worker","selected_endpoint":"cerebras/zai-glm-4.7@public-provider/prepaid","selected_model":"cerebras/zai-glm-4.7","streamed":true}
+/internal/gateway/refund 200 {"app":"attested-gateway","authorization_id":"auth","elapsed_seconds":0.001,"error_status":502,"error_type":"provider_error","gateway_request_id":"rlog_00000000000000000000000000000000","metadata":{"trustedrouter_advisor_model":"deepseek/deepseek-v4-flash","trustedrouter_advisor_stage":"worker","trustedrouter_orchestration_depth":0,"trustedrouter_router":"trustedrouter/advisor"},"route_type":"advisor.worker","selected_endpoint":"deepseek/deepseek-v4-flash@public-provider/prepaid","selected_model":"deepseek/deepseek-v4-flash","streamed":true}
+/internal/gateway/refund 200 {"app":"attested-gateway","authorization_id":"auth","elapsed_seconds":0.001,"error_status":502,"error_type":"provider_error","gateway_request_id":"rlog_00000000000000000000000000000000","metadata":{"trustedrouter_advisor_model":"deepseek/deepseek-v4-flash","trustedrouter_advisor_stage":"worker","trustedrouter_orchestration_depth":2,"trustedrouter_router":"trustedrouter/advisor"},"route_type":"advisor.worker","selected_endpoint":"deepseek/deepseek-v4-flash@public-provider/prepaid","selected_model":"deepseek/deepseek-v4-flash","streamed":true}
+/internal/gateway/refund 200 {"app":"attested-gateway","authorization_id":"auth","elapsed_seconds":0.001,"error_status":502,"error_type":"provider_error","gateway_request_id":"rlog_00000000000000000000000000000000","metadata":{"trustedrouter_advisor_model":"minimax/minimax-m3","trustedrouter_advisor_stage":"worker","trustedrouter_orchestration_depth":0,"trustedrouter_router":"trustedrouter/advisor"},"route_type":"advisor.worker","selected_endpoint":"minimax/minimax-m3@public-provider/prepaid","selected_model":"minimax/minimax-m3","streamed":true}
+/internal/gateway/refund 200 {"app":"attested-gateway","authorization_id":"auth","elapsed_seconds":0.001,"error_status":502,"error_type":"provider_error","gateway_request_id":"rlog_00000000000000000000000000000000","metadata":{"trustedrouter_advisor_model":"xiaomi/mimo-v2.5-pro-ultraspeed","trustedrouter_advisor_stage":"worker","trustedrouter_orchestration_depth":0,"trustedrouter_router":"trustedrouter/advisor"},"route_type":"advisor.worker","selected_endpoint":"xiaomi/mimo-v2.5-pro-ultraspeed@public-provider/prepaid","selected_model":"xiaomi/mimo-v2.5-pro-ultraspeed","streamed":true}
+/internal/gateway/refund 200 {"app":"attested-gateway","authorization_id":"auth","elapsed_seconds":0.001,"error_status":502,"error_type":"provider_error","gateway_request_id":"rlog_00000000000000000000000000000000","metadata":{"trustedrouter_advisor_model":"z-ai/glm-5.3-fast","trustedrouter_advisor_stage":"worker","trustedrouter_orchestration_depth":0,"trustedrouter_router":"trustedrouter/advisor"},"route_type":"advisor.worker","selected_endpoint":"z-ai/glm-5.3-fast@public-provider/prepaid","selected_model":"z-ai/glm-5.3-fast","streamed":true}

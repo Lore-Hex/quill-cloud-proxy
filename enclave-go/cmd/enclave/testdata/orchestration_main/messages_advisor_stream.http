@@ -1,0 +1,11 @@
+HTTP/1.1 501 Not Implemented
+x-request-id: rlog_00000000000000000000000000000000
+request-id: rlog_00000000000000000000000000000000
+Access-Control-Allow-Origin: *
+Access-Control-Expose-Headers: X-Request-ID, Request-ID, Retry-After, X-Should-Retry, X-Inference-Receipt, X-TrustedRouter-Ignored-Parameters
+Content-Type: application/json
+Content-Length: 201
+Connection: keep-alive
+
+{"error":{"message":"TrustedRouter orchestration models are not supported by the Anthropic Messages API; use /v1/chat/completions or /v1/responses","source":"router","type":"api_error"},"type":"error"}
+/internal/gateway/validate 200 {"api_key_lookup_hash":"0000000000000000000000000000000000000000000000000000000000000000","route_type":"/v1/messages"}
