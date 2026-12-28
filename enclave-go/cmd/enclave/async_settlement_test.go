@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"cmp"
 	"context"
@@ -310,6 +311,7 @@ type cutStreamCounts struct {
 type cutStreamCase struct {
 	name, route, reason string
 	refused             string // why the control plane refuses the third heartbeat, if not stale_seq
+	quiet               string // when that is the cadence's: while the provider "waits", or as it "ends"
 	limit               int    // the request's max_tokens
 	started             string // the usage in Claude's message_start
 	reported            string // by the provider, after the first piece
@@ -367,6 +369,14 @@ func TestCutStreamReportsTheUsageOfItsSettlement(t *testing.T) {
 			reported: `{"output_tokens":70,"reasoning_tokens":60}`, want: cutStreamCounts{input: 20, output: 70, reasoning: 60}, wantCost: 99},
 		{name: "selected model", route: "responses", reason: "cap_reached", settlement: settled, selector: &polyphemusReceipt{CostMicrodollars: 3, SelectorCalls: 1}, want: metered, wantCost: 102},
 	}
+	for _, route := range []string{"responses", "chat.completions"} {
+		for _, quiet := range []string{"waits", "ends"} {
+			for refused, reason := range map[string]string{"usage_exceeds_cap": "cap_reached", "stale_seq": "heartbeat_lost"} {
+				cases = append(cases, cutStreamCase{name: route + ", " + refused + " while the provider " + quiet, route: route, reason: reason,
+					refused: refused, quiet: quiet, settlement: settled, want: cutStreamCounts{input: 1, output: 384, reasoning: 64, estimated: true}, wantCost: 99})
+			}
+		}
+	}
 	for _, tc := range cases {
 		for _, async := range []string{"on", "off"} {
 			t.Run(tc.name+"/async "+async, onTestClock(func(t *testing.T) {
@@ -380,6 +390,7 @@ func TestCutStreamReportsTheUsageOfItsSettlement(t *testing.T) {
 					"actual_input_tokens": submitted.input, "actual_output_tokens": submitted.output,
 					"reasoning_tokens": submitted.reasoning, "cache_read_input_tokens": submitted.cached,
 					"cache_creation_input_tokens": submitted.created, "usage_estimated": submitted.estimated,
+					"finish_reason": tc.reason,
 				} {
 					got := sent[name]
 					if got == nil && fmt.Sprint(value) == "0" {
@@ -433,12 +444,17 @@ func cutStreamUsage(t *testing.T, tc cutStreamCase) (usage, submitted map[string
 		"rates": map[string]any{"input_micro_per_million": 1000000, "output_micro_per_million": 1000000},
 	}}
 	heartbeats, settlements := 0, 0
+	ending, ended := make(chan struct{}), make(chan struct{})
 	router := withoutNetwork(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.URL.Path == "/internal/gateway/authorize":
 			_ = json.NewEncoder(w).Encode(map[string]any{"data": authorized})
 		case strings.HasSuffix(r.URL.Path, "/heartbeat"):
 			if heartbeats++; heartbeats > 2 { // one before the stream, one at 256 tokens
+				if tc.quiet == "ends" { // the whole stream has been read before the refusal
+					close(ending)
+					<-ended
+				}
 				w.WriteHeader(http.StatusConflict)
 				_, _ = w.Write(enclaveStageDFixture(t, "rejection_"+refused+".json"))
 				return
@@ -479,7 +495,9 @@ func cutStreamUsage(t *testing.T, tc cutStreamCase) (usage, submitted map[string
 	if async := os.Getenv("TR_ASYNC_SETTLE_NEGOTIATE") == "on"; gateway.AsyncSettlementNegotiated(auth) != async {
 		t.Fatalf("asynchronous settlement: %t", !async)
 	}
+	finished := make(chan struct{})
 	client := &scriptedProviderStreamClient{invoke: func(_ llm.InvokeOptions, out io.Writer) error {
+		defer close(finished)
 		piece := func(kind, field string) string { // 64 tokens
 			return fmt.Sprintf("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":%q,%q:%q}}\n\n", kind, field, strings.Repeat("x", 256))
 		}
@@ -491,7 +509,21 @@ func cutStreamUsage(t *testing.T, tc cutStreamCase) (usage, submitted map[string
 		if tc.reported != "" {
 			stream += "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{},\"usage\":" + tc.reported + "}\n\n"
 		}
-		_, err := io.WriteString(out, stream+strings.Repeat(piece("text_delta", "text"), 12))
+		if tc.quiet == "" {
+			_, err := io.WriteString(out, stream+strings.Repeat(piece("text_delta", "text"), 12))
+			return err
+		}
+		if _, err := io.WriteString(out, stream+strings.Repeat(piece("text_delta", "text"), 5)); err != nil {
+			return err
+		}
+		if tc.quiet == "ends" {
+			<-ending
+			defer close(ended) // a write returns once it is read
+			_, err := io.WriteString(out, "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+			return err
+		}
+		time.Sleep(stageDHeartbeatInterval + time.Second)
+		_, err := io.WriteString(out, piece("text_delta", "text"))
 		return err
 	}}
 	ctx := t.Context()
@@ -500,18 +532,34 @@ func cutStreamUsage(t *testing.T, tc cutStreamCase) (usage, submitted map[string
 	}
 	var out asyncOutput
 	serveStreaming(ctx, &out, client, req, &types.AnthropicMessagesRequest{}, []llm.InvokeOptions{{Model: auth.Model, Provider: auth.Provider, EndpointID: auth.EndpointID}}, gateway, auth, nil, time.Now(), nil, tc.route, "cut-stream", auth.Model)
-	wire := out.String()
-	if settlements != 1 || !strings.Contains(wire, `"tr_finish_reason":"`+tc.reason+`"`) {
-		t.Fatalf("%d settlements: %s", settlements, wire)
+	<-finished
+	response, err := http.ReadResponse(bufio.NewReader(strings.NewReader(out.String())), nil)
+	if err != nil {
+		t.Fatal(err)
 	}
-	var ended []string // what the client is told of why the text ends
-	var settled []any  // the cost in each settlement event of a Responses stream
-	for _, line := range strings.Split(wire, "\n") {
+	defer response.Body.Close()
+	wire, err := io.ReadAll(response.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if settlements != 1 || heartbeats > 3 || tc.quiet != "" && heartbeats != 3 {
+		t.Fatalf("%d settlements after %d heartbeats: %s", settlements, heartbeats, wire)
+	}
+	type streamEnd struct{ told, reason string }
+	var ends []streamEnd // what the client is told of why the text ends, in the event that ends it
+	var settled []any    // the cost in each settlement event of a Responses stream
+	for _, line := range strings.Split(string(wire), "\n") {
+		data, found := strings.CutPrefix(line, "data: ")
+		if !found || data == "[DONE]" {
+			continue
+		}
 		var event struct {
 			Type     string         `json:"type"`
 			Usage    map[string]any `json:"usage"`
+			Reason   string         `json:"tr_finish_reason"`
 			Response struct {
 				Usage             map[string]any `json:"usage"`
+				Reason            string         `json:"tr_finish_reason"`
 				IncompleteDetails struct {
 					Reason string `json:"reason"`
 				} `json:"incomplete_details"`
@@ -520,17 +568,17 @@ func cutStreamUsage(t *testing.T, tc cutStreamCase) (usage, submitted map[string
 				FinishReason string `json:"finish_reason"`
 			} `json:"choices"`
 		}
-		if json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &event) != nil {
-			continue
+		if err := json.Unmarshal([]byte(data), &event); err != nil {
+			t.Fatalf("%v: %s", err, data)
 		}
 		for _, choice := range event.Choices {
 			if choice.FinishReason != "" {
-				ended = append(ended, choice.FinishReason)
+				ends = append(ends, streamEnd{choice.FinishReason, event.Reason})
 			}
 		}
 		switch {
 		case event.Type == "response.incomplete":
-			ended = append(ended, event.Response.IncompleteDetails.Reason)
+			ends = append(ends, streamEnd{event.Response.IncompleteDetails.Reason, event.Response.Reason})
 			usage = event.Response.Usage
 		case event.Type == "" && event.Usage != nil:
 			usage = event.Usage
@@ -543,8 +591,8 @@ func cutStreamUsage(t *testing.T, tc cutStreamCase) (usage, submitted map[string
 	}
 	want := map[string]string{"chat.completions cap_reached": "length", "responses cap_reached": "max_output_tokens",
 		"chat.completions heartbeat_lost": "stop", "responses heartbeat_lost": "server_error"}[tc.route+" "+tc.reason]
-	if !slices.Equal(ended, []string{want}) {
-		t.Errorf("the text ends for %q, want %q", ended, want)
+	if !slices.Equal(ends, []streamEnd{{want, tc.reason}}) {
+		t.Errorf("the text ends for %q, want %q for %q", ends, want, tc.reason)
 	}
 	return usage, submitted
 }

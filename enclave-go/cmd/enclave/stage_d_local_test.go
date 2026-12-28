@@ -29,7 +29,7 @@ func TestStageDLocalWorkerCounts(t *testing.T) {
 		{"real cost limit", trustedrouter.WalnutModel, "responses", "cap_reached", 345, 1, 3, 249},
 		{"remote cannot claim local counts", "model", "chat.completions", "cap_reached", 345, 6, 6, 517},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
+		t.Run(tc.name, onTestClock(func(t *testing.T) {
 			auth := stageDStreamingAuthorization()
 			auth.RouteType = tc.route
 			local := trustedrouter.LocalEndpoint(tc.model) != ""
@@ -105,7 +105,7 @@ func TestStageDLocalWorkerCounts(t *testing.T) {
 			if tc.wantStop != "" && (!u.UsageEstimated || u.OutputTokens != tc.wantMeter) {
 				t.Fatal("partial usage did not match delivered tokens")
 			}
-		})
+		}))
 	}
 }
 

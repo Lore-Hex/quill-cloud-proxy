@@ -16,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unicode/utf8"
 
@@ -441,6 +442,10 @@ func TestStageDUsagePricingUsesHalfUpAndTinyPositiveFloor(t *testing.T) {
 }
 
 func TestDueHeartbeatStallsSliceUntilPinnedAcceptance(t *testing.T) {
+	onTestClock(testDueHeartbeatStallsSliceUntilPinnedAcceptance)(t)
+}
+
+func testDueHeartbeatStallsSliceUntilPinnedAcceptance(t *testing.T) {
 	requestSeen := make(chan struct{})
 	release := make(chan struct{})
 	signer, err := receipt.NewSigner()
@@ -463,15 +468,16 @@ func TestDueHeartbeatStallsSliceUntilPinnedAcceptance(t *testing.T) {
 	}
 	done := make(chan error, 1)
 	go func() { done <- controller.beforeSlice(adapter.StreamDelta{Type: "text_delta", Text: "abcd"}) }()
+	synctest.Wait()
 	select {
 	case <-requestSeen:
-	case <-time.After(hang):
+	default:
 		t.Fatal("heartbeat was not sent")
 	}
 	select {
 	case err := <-done:
 		t.Fatalf("slice escaped before acceptance: %v", err)
-	case <-time.After(20 * time.Millisecond):
+	default:
 	}
 	close(release)
 	if err := <-done; err != nil {
@@ -628,11 +634,14 @@ func TestStageDEndsAsItsRefusedHeartbeatSays(t *testing.T) {
 		for sender, send := range map[string]func(*stageDController) error{
 			"before a slice": func(c *stageDController) error { return c.beforeSlice(delta) },
 			"after a slice":  func(c *stageDController) error { return c.afterSlice(delta) },
-			"between slices": func(c *stageDController) error { // as the cadence does
+			"between slices": func(c *stageDController) error { // the cadence sends it
 				c.mu.Lock()
-				defer c.mu.Unlock()
-				c.markHeartbeatLostLocked(c.sendHeartbeatLocked(c.seq + 1))
-				return c.heartbeatTerminationLocked()
+				c.startCadenceLocked()
+				c.mu.Unlock()
+				time.Sleep(stageDHeartbeatInterval)
+				synctest.Wait()
+				c.stopCadence()
+				return c.termination()
 			},
 		} {
 			t.Run(reason+"/"+sender, onTestClock(func(t *testing.T) {
@@ -817,6 +826,13 @@ func TestServeStreamingStageDClassifiesReapedSnapshotAsSettleLostAndCompletes(t 
 }
 
 func TestServeStreamingStageDSettleTimeoutLooksUpDispositionThenTerminates(t *testing.T) {
+	onTestClock(testServeStreamingStageDSettleTimeoutLooksUpDispositionThenTerminates)(t)
+}
+
+func testServeStreamingStageDSettleTimeoutLooksUpDispositionThenTerminates(t *testing.T) {
+	originalQueue := settlementRetries
+	defer func() { settlementRetries = originalQueue }()
+	settlementRetries = &settlementRetryQueue{jobs: make(chan settlementRetryJob, 1)}
 	t.Setenv("QUILL_USAGE_HEARTBEAT", "on")
 	t.Setenv("QUILL_TERMINATE_AT_CAP", "off")
 	t.Setenv("QUILL_SETTLE_BEFORE_TERMINAL_MS", "10")

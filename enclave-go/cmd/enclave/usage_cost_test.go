@@ -270,6 +270,25 @@ func TestReportedSettlementUsesServedCandidateAndCacheConvention(t *testing.T) {
 	}
 }
 
+// A stream that was cut off at its limit has an estimated cost up to that limit. Usage
+// over it comes from a heartbeat that was refused, and its cost is not known.
+func TestACutStreamsEstimatedCostIsWithinItsLimit(t *testing.T) {
+	usage := trustedrouter.Usage{RouteType: "responses", SelectedEndpoint: "served", SelectedModel: "test-model", InputTokens: 20, OutputTokens: 4}
+	auth := costReportingAuthorization()
+	uncut := reportedSettlement(nil, auth, usage, nil)
+	if !uncut.HasCost() || uncut.CostMicrodollars < 2 {
+		t.Fatalf("no cost to compare with: %+v", uncut)
+	}
+	cost := uncut.CostMicrodollars
+	usage.FinishReason = "cap_reached"
+	for limit, known := range map[int]bool{0: true, 1: false, cost - 1: false, cost: true, cost + 1: true, 1000 * cost: true} {
+		auth.CapMicro = int64(limit)
+		if got := reportedSettlement(nil, auth, usage, nil); got.HasCost() != known || known && got.CostMicrodollars != cost {
+			t.Errorf("limit %d: %+v, want the cost %d: %t", limit, got, cost, known)
+		}
+	}
+}
+
 func TestReportedSettlementOmitsUnprovableCost(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
