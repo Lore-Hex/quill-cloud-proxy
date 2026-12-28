@@ -214,6 +214,15 @@ func anthropicChatReasoningBody(model string, req *qtypes.OpenAIChatRequest, bod
 	return claudeBudgetReasoningBody(class, ask, req, body)
 }
 
+// AnthropicOutputLimit is the max_tokens that the request is sent to a Claude
+// model with, which bounds its thinking and its answer together.
+func AnthropicOutputLimit(model string, req *qtypes.OpenAIChatRequest, body *qtypes.AnthropicMessagesRequest) int {
+	if body == nil {
+		return 0
+	}
+	return anthropicChatReasoningBody(model, req, body).AnthropicDispatchMaxTokens()
+}
+
 func claudeAdaptiveReasoningBody(model string, class claudeReasoningClass, ask claudeReasoningAsk, req *qtypes.OpenAIChatRequest, body *qtypes.AnthropicMessagesRequest) *qtypes.AnthropicMessagesRequest {
 	result := *body
 	switch {

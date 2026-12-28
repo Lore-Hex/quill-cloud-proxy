@@ -629,6 +629,7 @@ type StreamUsage struct {
 	OutputTokens int
 	// OutputUnfinished is true while OutputTokens is only what a message_start
 	// said: the few tokens that Anthropic had written by then, not the answer's.
+	// A later count above zero ends it.
 	OutputUnfinished bool
 	ReasoningTokens  int // subset of OutputTokens; 0 when not reported
 	ServiceTier      string

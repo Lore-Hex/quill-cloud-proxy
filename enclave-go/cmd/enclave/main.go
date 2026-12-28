@@ -2535,6 +2535,7 @@ func serveStreaming(
 			ctx, trGateway, authorization, cancelProvider, func(err error) { _ = pr.CloseWithError(err) }, stageDConfig, requestStarted,
 			selectedEndpoint, trustedrouter.EstimateInputTokens(req),
 		)
+		stageDController.claudeOutputLimit = llm.AnthropicOutputLimit(req.Model, req, anthropicReq)
 		if err := stageDController.preHeader(); err != nil {
 			cancelProvider()
 			_ = pr.CloseWithError(err)
@@ -2753,7 +2754,7 @@ func serveStreaming(
 					annotateStreamUsageCost(terminal.UsageFields, settlement)
 					annotateEstimatedTokenUsage(terminal.UsageFields, usage)
 					if terminal.TRFinishReason != "" {
-						annotateCutResponsesUsage(terminal.UsageFields, settlement, usage)
+						annotateCutUsage(terminal.UsageFields, settlement, usage)
 					}
 				} else {
 					annotateChatTerminalUsage(terminal, settlement, usage)

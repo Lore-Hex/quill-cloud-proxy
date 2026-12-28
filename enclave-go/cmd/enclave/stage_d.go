@@ -149,18 +149,20 @@ type stageDController struct {
 	// (EstimateInputTokens, the control plane's stage_d_prompt_tokens). The
 	// meter's promptTokens starts there and rises to the provider's count.
 	authorizedPromptTokens int
-	seq                    int64
-	lastAccepted           time.Time
-	lastOutput             int
-	capMicro               int64
-	price                  trustedrouter.CandidatePrice
-	hasPrice               bool
-	heartbeatLostReason    trustedrouter.HeartbeatRejectionReason
-	heartbeatLost          bool
-	sliceInFlight          bool
-	stopOnce               sync.Once
-	stopCh                 chan struct{}
-	background             sync.WaitGroup
+	// claudeOutputLimit is the max_tokens that a Claude route was sent.
+	claudeOutputLimit   int
+	seq                 int64
+	lastAccepted        time.Time
+	lastOutput          int
+	capMicro            int64
+	price               trustedrouter.CandidatePrice
+	hasPrice            bool
+	heartbeatLostReason trustedrouter.HeartbeatRejectionReason
+	heartbeatLost       bool
+	sliceInFlight       bool
+	stopOnce            sync.Once
+	stopCh              chan struct{}
+	background          sync.WaitGroup
 }
 
 func newStageDController(
@@ -451,6 +453,10 @@ func (c *stageDController) terminalUsage(terminal adapter.StreamTerminal, reques
 		providerExact, estimated = false, true
 		input, inputReported = reportedInputTokens(reported, meteredInput)
 		output = max(reported.OutputTokens, meteredOutput)
+		if c.claudeOutputLimit > 0 {
+			output = min(output, c.claudeOutputLimit) // the meter estimates from the length of the text
+		}
+		meteredReasoning = min(meteredReasoning, output)
 	}
 	finishReason := terminal.FinishReason
 	if terminal.TRFinishReason != "" {
