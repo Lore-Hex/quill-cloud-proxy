@@ -43,9 +43,12 @@ func TestImagesBillTheEndpointThatWasCalled(t *testing.T) {
 		name     string
 		status   int
 		terminal string
+		body     map[string]any
 	}{
-		{"made", http.StatusOK, "/internal/gateway/settle"},
-		{"refused", http.StatusBadRequest, "/internal/gateway/refund"},
+		{"made", http.StatusOK, "/internal/gateway/settle", map[string]any{
+			"selected_endpoint": "called-fallback", "additional_cost_microdollars": float64(63300)}},
+		{"refused", http.StatusBadRequest, "/internal/gateway/refund", map[string]any{
+			"error_status": float64(400), "error_type": "image_provider_http_400"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var terminals []string
@@ -86,8 +89,13 @@ func TestImagesBillTheEndpointThatWasCalled(t *testing.T) {
 			if last["authorization_id"] != "auth_fallback" {
 				t.Fatalf("terminal body = %v, want the authorization's", last)
 			}
-			if tc.status == http.StatusOK && last["selected_endpoint"] != "called-fallback" {
-				t.Fatalf("settled endpoint = %v, want called-fallback", last["selected_endpoint"])
+			// The primary is BYOK and free of charge; the fallback is not. A refusal
+			// is refunded with its own reason, not by the guard that catches a
+			// request ending without one.
+			for key, want := range tc.body {
+				if last[key] != want {
+					t.Errorf("terminal %s = %v, want %v", key, last[key], want)
+				}
 			}
 		})
 	}
