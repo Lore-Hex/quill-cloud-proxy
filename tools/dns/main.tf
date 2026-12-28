@@ -11,13 +11,19 @@
 //
 // Core trustedrouter.com records in Cloud DNS:
 //   apex A         → 35.241.14.18 (TR control plane, GCP global LB)
-//   apex TXT       → google-site-verification (Search Console ownership)
+//   apex TXT       → site verifications and the SPF record of our mail
 //   trust CNAME    → lore-hex.github.io. (GitHub Pages trust page)
 //   www CNAME      → apex (semantic redirect)
 //   eu A           → 35.241.14.18 (EU landing page on same control plane)
 //
 // Cloud DNS-only records:
 //   status CNAME   → trustedrouter.com. (status page on Cloud Run)
+//
+// NOT here: the API's own records. tools/reconcile-enclave-dns.py writes
+// api.trustedrouter.com, api.quillrouter.com and api-<region>.quillrouter.com
+// for every region in tools/gcp-enclave-migs.txt, every few minutes, from the
+// gateways that are healthy. A fixed address in this file would undo that and
+// could send API traffic to an address we no longer hold.
 //
 // Apex NS records list the delegated Google Cloud DNS nameservers only.
 //
@@ -41,7 +47,7 @@
 //   ... (one import per resource block below)
 
 terraform {
-  required_version = ">= 1.5"
+  required_version = ">= 1.7" // `removed` blocks
   required_providers {
     cloudflare = {
       source  = "cloudflare/cloudflare"
@@ -76,10 +82,19 @@ variable "cloudflare_zone_id_quillrouter" {
 
 locals {
   // ─── trustedrouter.com ─────────────────────────────────────────────
-  apex_ip                  = "35.241.14.18" // TR Cloud Run global LB
-  google_site_verification = "google-site-verification=n2y7GA2FN8RxHA1aO7r_JueOsymAgBjhqWgwRn7G8cU"
-  trust_page_origin        = "lore-hex.github.io." // GitHub Pages
-  cloud_dns_zone           = "trustedrouter-com"
+  apex_ip           = "35.241.14.18"        // TR Cloud Run global LB
+  trust_page_origin = "lore-hex.github.io." // GitHub Pages
+  cloud_dns_zone    = "trustedrouter-com"
+
+  // A name has one TXT record that holds all of its values, so a value that is
+  // missing here is deleted by the next apply. Without the SPF value, mail we
+  // send from trustedrouter.com can be rejected.
+  apex_txt = [
+    "google-site-verification=n2y7GA2FN8RxHA1aO7r_JueOsymAgBjhqWgwRn7G8cU",
+    "google-site-verification=GJCamb-CNNIXly29XpQ9tti6Mt8JTRQMhlcqX8AID6M",
+    "google-site-verification=twHVwROkrIMatWES4EG-eQuGtipiHP6hCDBLDiyrnf4",
+    "v=spf1 include:_spf.google.com include:amazonses.com ~all",
+  ]
 
   // Authoritative nameservers delegated at the registrar for trustedrouter.com.
   all_nameservers = [
@@ -90,27 +105,27 @@ locals {
   ]
 
   // ─── quillrouter.com ───────────────────────────────────────────────
-  // API/inference domain. Per-region direct endpoints route to each
-  // enclave MIG's regional LB IP (warm regions get an A; cold regions
-  // CNAME back to the canonical api.quillrouter.com so they ride the
-  // global LB to whichever warm enclave is closest).
-  quill_canonical_api_ip = "34.61.11.3"   // us-central1 enclave LB
-  quill_eu_api_ip        = "34.13.202.2"  // europe-west4 enclave LB
-  quill_us_east4_api_ip  = "34.11.96.117" // us-east4 enclave LB
-  quill_cloud_dns_zone   = "quillrouter-com"
+  // API/inference domain. Only the cold regions' aliases are managed here;
+  // regions with gateways belong to the reconciler (see the top of the file).
+  quill_cloud_dns_zone = "quillrouter-com"
 
   // Cold regions whose api-<region>.quillrouter.com CNAMEs back to the
-  // canonical (no dedicated enclave MIG there yet — Cloud Run falls
-  // back to the nearest warm region via the global LB).
+  // canonical api.quillrouter.com. When a region gets gateways and joins
+  // tools/gcp-enclave-migs.txt, drop it here (tools/test_rollout_safety.py
+  // checks this).
   quill_cold_region_aliases = [
-    "us-central1",
-    "us-west1",
     "asia-northeast1",
     "asia-southeast1",
     "australia-southeast1",
     "europe-west2",
     "northamerica-northeast1",
   ]
+
+  // The Cloudflare copies as they were last written. Cloudflare has not been
+  // authoritative since May 2026, so nobody is sent to these addresses.
+  cloudflare_eu_api_ip       = "34.13.202.2"
+  cloudflare_us_east4_api_ip = "34.11.96.117"
+  cloudflare_region_aliases  = concat(["us-central1", "us-west1"], local.quill_cold_region_aliases)
 
   // Authoritative nameservers delegated at the registrar for quillrouter.com.
   quill_all_nameservers = [
@@ -144,7 +159,7 @@ resource "google_dns_record_set" "apex_txt_verify" {
   type         = "TXT"
   ttl          = 300
   managed_zone = local.cloud_dns_zone
-  rrdatas      = ["\"${local.google_site_verification}\""]
+  rrdatas      = [for value in local.apex_txt : "\"${value}\""]
 }
 
 resource "google_dns_record_set" "trust_cname" {
@@ -172,14 +187,6 @@ resource "google_dns_record_set" "eu_a" {
   ttl          = 300
   managed_zone = local.cloud_dns_zone
   rrdatas      = [local.apex_ip]
-}
-
-resource "google_dns_record_set" "trustedrouter_api_cname" {
-  name         = "api.trustedrouter.com."
-  type         = "CNAME"
-  ttl          = 300
-  managed_zone = local.cloud_dns_zone
-  rrdatas      = ["api.quillrouter.com."]
 }
 
 resource "google_dns_record_set" "status_a" {
@@ -221,7 +228,7 @@ resource "cloudflare_record" "quill_api_eu_a" {
   zone_id = var.cloudflare_zone_id_quillrouter
   name    = "api-europe-west4"
   type    = "A"
-  content = local.quill_eu_api_ip
+  content = local.cloudflare_eu_api_ip
   ttl     = 1
   proxied = false
   comment = "EU enclave direct — terraformed"
@@ -231,14 +238,14 @@ resource "cloudflare_record" "quill_api_us_east4_a" {
   zone_id = var.cloudflare_zone_id_quillrouter
   name    = "api-us-east4"
   type    = "A"
-  content = local.quill_us_east4_api_ip
+  content = local.cloudflare_us_east4_api_ip
   ttl     = 1
   proxied = false
   comment = "us-east4 enclave direct — terraformed"
 }
 
 resource "cloudflare_record" "quill_api_cold_alias" {
-  for_each = toset(local.quill_cold_region_aliases)
+  for_each = toset(local.cloudflare_region_aliases)
   zone_id  = var.cloudflare_zone_id_quillrouter
   name     = "api-${each.key}"
   type     = "CNAME"
@@ -249,31 +256,36 @@ resource "cloudflare_record" "quill_api_cold_alias" {
 }
 
 // ─── quillrouter.com — Google Cloud DNS ─────────────────────────────────
-// Mirror of the Cloudflare records so resolvers caching Cloud DNS
-// resolve the regional endpoints instead of NXDOMAIN-ing.
 
-resource "google_dns_record_set" "quill_api_a" {
-  name         = "api.quillrouter.com."
-  type         = "A"
-  ttl          = 300
-  managed_zone = local.quill_cloud_dns_zone
-  rrdatas      = [local.quill_canonical_api_ip]
+// Until December 2026 this file also declared the API records that the
+// reconciler writes, and a state file saved before then still lists them.
+// These blocks make Terraform forget them and leave the live records alone.
+removed {
+  from = google_dns_record_set.trustedrouter_api_cname
+  lifecycle {
+    destroy = false
+  }
 }
 
-resource "google_dns_record_set" "quill_api_eu_a" {
-  name         = "api-europe-west4.quillrouter.com."
-  type         = "A"
-  ttl          = 300
-  managed_zone = local.quill_cloud_dns_zone
-  rrdatas      = [local.quill_eu_api_ip]
+removed {
+  from = google_dns_record_set.quill_api_a
+  lifecycle {
+    destroy = false
+  }
 }
 
-resource "google_dns_record_set" "quill_api_us_east4_a" {
-  name         = "api-us-east4.quillrouter.com."
-  type         = "A"
-  ttl          = 300
-  managed_zone = local.quill_cloud_dns_zone
-  rrdatas      = [local.quill_us_east4_api_ip]
+removed {
+  from = google_dns_record_set.quill_api_eu_a
+  lifecycle {
+    destroy = false
+  }
+}
+
+removed {
+  from = google_dns_record_set.quill_api_us_east4_a
+  lifecycle {
+    destroy = false
+  }
 }
 
 resource "google_dns_record_set" "quill_api_cold_alias" {
@@ -303,7 +315,7 @@ output "verification_commands" {
       echo "    trust  → $(dig +short trust.trustedrouter.com @$ns)"
       echo "    www    → $(dig +short www.trustedrouter.com @$ns)"
       echo "    eu     → $(dig +short eu.trustedrouter.com @$ns)"
-      echo "    TXT    → $(dig +short TXT trustedrouter.com @$ns | head -1)"
+      echo "    TXT    → $(dig +short TXT trustedrouter.com @$ns)"
     done
 
     # quillrouter.com — regional endpoints + cold-region aliases

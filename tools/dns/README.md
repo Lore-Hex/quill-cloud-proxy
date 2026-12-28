@@ -44,6 +44,18 @@ the authoritative parent-zone NS set.
    Plan output should say "No changes". Anything else means the
    imports were incomplete or the records have actually drifted.
 
+## Records this module must not hold
+
+`tools/reconcile-enclave-dns.py` writes `api.trustedrouter.com`,
+`api.quillrouter.com` and `api-<region>.quillrouter.com` for every region in
+`tools/gcp-enclave-migs.txt`, from the gateways that are healthy at that moment.
+Do not add or import them here: an apply would replace them with a fixed
+address. `tools/test_rollout_safety.py` fails if one comes back.
+
+The mail records of the subdomains are declared elsewhere: see "SES
+authentication records" below, and `infra/ses_auth.tf` and
+`infra/ses_notices.tf` in quill-router.
+
 ## Day-to-day: changing a DNS record
 
 1. Edit `main.tf`. Change the local variable or resource block.
@@ -109,7 +121,6 @@ terraform import 'google_dns_record_set.trust_cname'             projects/quill-
 terraform import 'google_dns_record_set.www_cname'               projects/quill-cloud-proxy/managedZones/trustedrouter-com/rrsets/www.trustedrouter.com./CNAME
 terraform import 'google_dns_record_set.eu_a'                    projects/quill-cloud-proxy/managedZones/trustedrouter-com/rrsets/eu.trustedrouter.com./A
 terraform import 'google_dns_record_set.status_a'                projects/quill-cloud-proxy/managedZones/trustedrouter-com/rrsets/status.trustedrouter.com./A
-terraform import 'google_dns_record_set.trustedrouter_api_cname' projects/quill-cloud-proxy/managedZones/trustedrouter-com/rrsets/api.trustedrouter.com./CNAME
 terraform import 'google_dns_record_set.apex_ns'                 projects/quill-cloud-proxy/managedZones/trustedrouter-com/rrsets/trustedrouter.com./NS
 
 # quillrouter.com Cloudflare records — get record IDs from the API:
@@ -129,10 +140,7 @@ terraform import 'cloudflare_record.quill_api_cold_alias["asia-northeast1"]'    
 terraform import 'cloudflare_record.quill_api_cold_alias["asia-southeast1"]'     "$TF_VAR_cloudflare_zone_id_quillrouter/<record_id>"
 
 # quillrouter.com — Cloud DNS side
-terraform import 'google_dns_record_set.quill_api_a'          projects/quill-cloud-proxy/managedZones/quillrouter-com/rrsets/api.quillrouter.com./A
-terraform import 'google_dns_record_set.quill_api_eu_a'       projects/quill-cloud-proxy/managedZones/quillrouter-com/rrsets/api-europe-west4.quillrouter.com./A
-terraform import 'google_dns_record_set.quill_api_us_east4_a' projects/quill-cloud-proxy/managedZones/quillrouter-com/rrsets/api-us-east4.quillrouter.com./A
-for region in us-central1 asia-northeast1 asia-southeast1; do
+for region in asia-northeast1 asia-southeast1 australia-southeast1 europe-west2 northamerica-northeast1; do
   terraform import "google_dns_record_set.quill_api_cold_alias[\"$region\"]" \
     "projects/quill-cloud-proxy/managedZones/quillrouter-com/rrsets/api-${region}.quillrouter.com./CNAME"
 done

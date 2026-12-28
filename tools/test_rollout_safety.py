@@ -1735,6 +1735,50 @@ esac
         ]
         self.assertNotIn("southamerica-east1", cold_loop)
 
+    def test_dns_terraform_leaves_the_api_records_to_the_reconciler(self) -> None:
+        terraform = (ROOT / "tools" / "dns" / "main.tf").read_text(encoding="utf-8")
+        inventory = (ROOT / "tools" / "gcp-enclave-migs.txt").read_text(encoding="utf-8")
+        regions = {line.split(":")[0] for line in inventory.split()}
+        self.assertIn("us-central1", regions)
+
+        start = terraform.index("  quill_cold_region_aliases = [")
+        cold = set(re.findall(r'"([a-z0-9-]+)"', terraform[start : terraform.index("  ]", start)]))
+        self.assertTrue(cold)
+        self.assertEqual(set(), cold & regions)
+
+        names = set()
+        for block in re.findall(
+            r'^resource "google_dns_record_set" .*?^}', terraform, re.MULTILINE | re.DOTALL
+        ):
+            names.update(re.findall(r'^  name\s*= "([^"]+)"', block, re.MULTILINE))
+        self.assertIn("trustedrouter.com.", names)
+        reconciled = {"api.trustedrouter.com.", "api.quillrouter.com."}
+        reconciled |= {f"api-{region}.quillrouter.com." for region in regions}
+        self.assertEqual(set(), names & reconciled)
+
+    def test_dns_terraform_forgets_the_api_records_without_deleting_them(self) -> None:
+        terraform = (ROOT / "tools" / "dns" / "main.tf").read_text(encoding="utf-8")
+        for name in (
+            "trustedrouter_api_cname",
+            "quill_api_a",
+            "quill_api_eu_a",
+            "quill_api_us_east4_a",
+        ):
+            with self.subTest(name=name):
+                self.assertRegex(
+                    terraform,
+                    rf"removed {{\n  from = google_dns_record_set\.{name}\n"
+                    r"  lifecycle {\n    destroy = false\n  }\n}",
+                )
+
+    def test_dns_terraform_keeps_the_mail_value_of_the_apex_text_record(self) -> None:
+        terraform = (ROOT / "tools" / "dns" / "main.tf").read_text(encoding="utf-8")
+        start = terraform.index("  apex_txt = [")
+        values = re.findall(r'^    "([^"]+)",$', terraform[start : terraform.index("  ]", start)], re.MULTILINE)
+        self.assertEqual(3, sum(value.startswith("google-site-verification=") for value in values))
+        self.assertEqual(1, sum(value.startswith("v=spf1 ") for value in values))
+        self.assertIn("[for value in local.apex_txt :", terraform)
+
     def test_rollout_holds_old_generation_until_replacements_can_attest(self) -> None:
         deploy = (ROOT / "tools" / "deploy-gcp-mig.sh").read_text(encoding="utf-8")
         workflow = (
