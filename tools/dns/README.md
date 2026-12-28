@@ -11,13 +11,20 @@ Do not add or import these here. Two owners of one record undo each other.
 
 | Records | Owner |
 |---|---|
-| `api.trustedrouter.com`, `api.quillrouter.com`, `api-<region>.quillrouter.com` of every region in `tools/gcp-enclave-migs.txt`, and the names below them | `tools/reconcile-enclave-dns.py`, every few minutes, from the gateways that are healthy |
+| `api.trustedrouter.com`, `api.quillrouter.com`, and `api-<region>.quillrouter.com` of every region with gateways | `tools/reconcile-enclave-dns.py`, every few minutes, from the gateways that are healthy |
+| `_gateway-vms` and `_rollout-drain` names | The gateway rollout and the reconciler |
+| `_acme-challenge` names of the API | The gateways, while they renew their certificates |
 | Mail records of the subdomains | `ses-records.json` (see "SES authentication records" below), and `infra/ses_auth.tf` and `infra/ses_notices.tf` in quill-router |
 | `_acme-challenge.trustedrouter.com` | `infra/control_lb_certificates.tf` in quill-router |
 
-An apply of the version of this module from before December 2026 would have
-pointed API names at addresses we no longer hold. `tools/test_rollout_safety.py`
-and `tests/records.tftest.hcl` keep those records out.
+An earlier version of this module declared some API records, and applying it would
+have pointed them at addresses we no longer hold. `tools/test_rollout_safety.py`
+and `tests/records.tftest.hcl` keep them out.
+
+While a new region is being added, do not apply this module between its first
+rollout and the commit that lists it in `tools/gcp-enclave-migs.txt`. The module
+would still want the region's CNAME, and Cloud DNS refuses that beside the
+reconciler's A record.
 
 ## Setup
 
@@ -25,12 +32,12 @@ and `tests/records.tftest.hcl` keep those records out.
 2. Sign in with an account that has `roles/dns.admin` on project
    `quill-cloud-proxy`: `gcloud auth application-default login`. For a plan,
    `roles/dns.reader` is enough.
-3. If your copy has a `terraform.tfstate` from before December 2026, drop the old
-   Cloudflare entries from it. Do this before `terraform init`, which would
-   otherwise fetch the Cloudflare provider for them. It changes no DNS record.
+3. Go to `tools/dns`. If your copy has a `terraform.tfstate`, run
+   `terraform state list`. If that shows `cloudflare_record` entries, drop them
+   before `terraform init`, which would otherwise fetch the Cloudflare provider
+   for them. This changes no DNS record.
 
    ```bash
-   cd tools/dns
    terraform state rm cloudflare_record.quill_api_cold_alias \
      cloudflare_record.quill_api_eu_a cloudflare_record.quill_api_us_east4_a
    ```
@@ -38,9 +45,9 @@ and `tests/records.tftest.hcl` keep those records out.
 4. Run `terraform init`. If you have no state file, import the live records (last
    section) before the first apply.
 5. Run `terraform plan`. It should report 0 to add, 0 to change, 0 to destroy.
-   With an old state file it also lists four API records that Terraform "will no
-   longer manage"; that is intended and leaves them alone. Anything else is
-   drift: find out who changed the live record before you apply.
+   An older state file also holds API records that Terraform "will no longer
+   manage"; that is intended and leaves them alone. Anything else is drift: find
+   out who changed the live record before you apply.
 
 ## Changing a record
 

@@ -1735,6 +1735,7 @@ esac
         """All of tools/dns without its comments; tools/dns/tests checks the planned values."""
         files = sorted((ROOT / "tools" / "dns").glob("*.tf"))
         text = "\n".join(path.read_text(encoding="utf-8") for path in files)
+        text = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
         return re.sub(r"^\s*(//|#).*$", "", text, flags=re.MULTILINE)
 
     def test_dns_terraform_leaves_the_api_records_to_the_reconciler(self) -> None:

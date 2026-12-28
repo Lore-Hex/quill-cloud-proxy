@@ -53,11 +53,11 @@ the fleet by it**, and do not delete any `tr-gateway-*` resource.
 - **4 GCP regions:** `quill-enclave-mig-us` (us-central1),
   `quill-enclave-mig-useast4` (us-east4), `quill-enclave-mig-eu`
   (europe-west4), and `quill-enclave-mig-uswest1` (us-west1), all Intel TDX on
-  `c3-standard-4`. us-west1 is the newest: while it is listed in
-  `tools/gcp-enclave-migs-pending.txt` rather than `tools/gcp-enclave-migs.txt`
-  it is being bootstrapped, and the reconciler publishes
-  `api-us-west1.quillrouter.com` but never adds the region to the canonical
-  answer (see [Adding a gateway region](#adding-a-gateway-region)). São Paulo
+  `c3-standard-4`. A region that is still being bootstrapped is listed in
+  `tools/gcp-enclave-migs-pending.txt` rather than `tools/gcp-enclave-migs.txt`:
+  the reconciler publishes its `api-<gcp-region>.quillrouter.com` but does not
+  add it to the canonical answer (see
+  [Adding a gateway region](#adding-a-gateway-region)). São Paulo
   (`quill-enclave-mig-sa`, southamerica-east1, AMD SEV because TDX is not
   available there) is retired. The MIGs have **no
   autohealing** (the reconciler is the health authority); `deploy-gcp-mig.sh`

@@ -29,6 +29,12 @@ variable "gcp_project" {
   description = "GCP project hosting the Cloud DNS managed zones."
 }
 
+variable "gateway_inventory" {
+  type        = string
+  default     = "../gcp-enclave-migs.txt"
+  description = "The regions with gateways, one per line. Only the tests change it."
+}
+
 locals {
   // ─── trustedrouter.com ─────────────────────────────────────────────
   apex_ip           = "35.241.14.18"        // TR Cloud Run global LB
@@ -59,7 +65,7 @@ locals {
   // reconciler gives that name the addresses of the region's gateways, and it
   // is no longer declared here.
   quill_cloud_dns_zone = "quillrouter-com"
-  gateway_regions      = regexall("(?m)^[a-z0-9-]+", file("${path.module}/../gcp-enclave-migs.txt"))
+  gateway_regions      = regexall("(?m)^[a-z0-9-]+", file("${path.module}/${var.gateway_inventory}"))
   cold_regions = setsubtract([
     "asia-northeast1",
     "asia-southeast1",
@@ -203,15 +209,18 @@ output "verification_commands" {
       echo "    trust  → $(dig +short trust.trustedrouter.com @$ns)"
       echo "    www    → $(dig +short www.trustedrouter.com @$ns)"
       echo "    eu     → $(dig +short eu.trustedrouter.com @$ns)"
+      echo "    status → $(dig +short status.trustedrouter.com @$ns)"
       echo "    TXT    → $(dig +short TXT trustedrouter.com @$ns)"
+      echo "    NS     → $(dig +short NS trustedrouter.com @$ns | xargs)"
     done
 
-    # quillrouter.com — cold-region aliases
+    # quillrouter.com
     for ns in ns-cloud-d1.googledomains.com ns-cloud-d2.googledomains.com; do
       echo "  via $ns:"
       for ep in ${join(" ", [for region in local.cold_regions : "api-${region}"])}; do
         echo "    $ep.quillrouter.com → $(dig +short "$ep.quillrouter.com" @$ns | head -1)"
       done
+      echo "    NS     → $(dig +short NS quillrouter.com @$ns | xargs)"
     done
   EOT
 }

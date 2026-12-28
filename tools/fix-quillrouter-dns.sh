@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Do not run this again. It is kept as a record of one repair in May 2026: the
+# addresses are from then, and Cloudflare no longer serves the domain.
+#
 # One-shot DNS fix for the quillrouter.com multi-vendor split
 # (2026-05-16). Same shape as fix-trustedrouter-dns.sh but for the
 # sister zone — Cloudflare emailed that quillrouter.com had drifted
