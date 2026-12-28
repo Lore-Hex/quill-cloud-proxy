@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/adapter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/byokcache"
@@ -3658,10 +3659,9 @@ func (g *fusionOverthinkingGuard) reasoningLocked() string {
 func fusionSplitLiteralThinking(text string) (string, string) {
 	var visible strings.Builder
 	var thinking strings.Builder
-	lower := strings.ToLower(text)
 	pos := 0
 	for pos < len(text) {
-		start := strings.Index(lower[pos:], "<think>")
+		start := indexThinkTag(text[pos:], "<think>")
 		if start < 0 {
 			visible.WriteString(text[pos:])
 			break
@@ -3669,7 +3669,7 @@ func fusionSplitLiteralThinking(text string) (string, string) {
 		start += pos
 		visible.WriteString(text[pos:start])
 		contentStart := start + len("<think>")
-		end := strings.Index(lower[contentStart:], "</think>")
+		end := indexThinkTag(text[contentStart:], "</think>")
 		if end < 0 {
 			thinking.WriteString(text[contentStart:])
 			break
@@ -4039,15 +4039,40 @@ func stripFusionToolEntries(tools []any) []any {
 	return out
 }
 
+// indexThinkTag is the position in text of tag, "<think>" or "</think>", in upper
+// or lower case. It looks at text itself: other letters can take more or fewer
+// bytes in lower case, so a position in strings.ToLower(text) is not one in text.
+func indexThinkTag(text, tag string) int {
+	for from := 0; ; from++ {
+		next := strings.IndexByte(text[from:], '<')
+		if next < 0 || len(text)-from-next < len(tag) {
+			return -1
+		}
+		from += next
+		if strings.EqualFold(text[from:from+len(tag)], tag) {
+			return from
+		}
+	}
+}
+
+// beforeThinkTag is how much of text can go out while its end may be the beginning
+// of tag. A letter goes out whole.
+func beforeThinkTag(text, tag string) int {
+	end := max(len(text)-len(tag)+1, 0)
+	for end > 0 && !utf8.RuneStart(text[end]) {
+		end--
+	}
+	return end
+}
+
 func fusionVisibleAnswer(text string) string {
 	out := text
 	for {
-		lower := strings.ToLower(out)
-		start := strings.Index(lower, "<think>")
+		start := indexThinkTag(out, "<think>")
 		if start < 0 {
 			break
 		}
-		endRelative := strings.Index(lower[start:], "</think>")
+		endRelative := indexThinkTag(out[start:], "</think>")
 		if endRelative < 0 {
 			out = out[:start]
 			break
@@ -4082,14 +4107,11 @@ func (f *fusionVisibleStreamFilter) Flush() {
 func (f *fusionVisibleStreamFilter) drain(flush bool) {
 	for {
 		if f.inThink {
-			idx := strings.Index(strings.ToLower(f.pending), "</think>")
+			idx := indexThinkTag(f.pending, "</think>")
 			if idx < 0 {
 				emitLen := len(f.pending)
 				if !flush {
-					if emitLen <= len("</think>")-1 {
-						return
-					}
-					emitLen -= len("</think>") - 1
+					emitLen = beforeThinkTag(f.pending, "</think>")
 				}
 				if emitLen > 0 {
 					f.emitThinking(f.pending[:emitLen])
@@ -4106,14 +4128,11 @@ func (f *fusionVisibleStreamFilter) drain(flush bool) {
 			continue
 		}
 
-		idx := strings.Index(strings.ToLower(f.pending), "<think>")
+		idx := indexThinkTag(f.pending, "<think>")
 		if idx < 0 {
 			emitLen := len(f.pending)
 			if !flush {
-				if emitLen <= len("<think>")-1 {
-					return
-				}
-				emitLen -= len("<think>") - 1
+				emitLen = beforeThinkTag(f.pending, "<think>")
 			}
 			if emitLen > 0 {
 				f.emitVisibleContent(f.pending[:emitLen])
