@@ -287,12 +287,13 @@ func TestAsyncStreamFinalFrameJoinAndPendingMetadata(t *testing.T) {
 func TestCutStreamReportsTheUsageOfItsSettlement(t *testing.T) {
 	const settled = `{"data":{"generation_id":"gen","settled":true,"cost_microdollars":99}}`
 	type counts struct {
-		input, cached, output, reasoning int
-		estimated                        bool
+		input, cached, created, output, reasoning int
+		estimated                                 bool
 	}
 	metered := counts{input: 1, output: 128, reasoning: 64, estimated: true} // two pieces of 64 tokens
 	cases := []struct {
 		name, route, reason string
+		started             string // the usage in Claude's message_start
 		reported            string // by the provider, after the first piece
 		settlement          string
 		selector            *polyphemusReceipt
@@ -316,20 +317,36 @@ func TestCutStreamReportsTheUsageOfItsSettlement(t *testing.T) {
 			settlement: `{"data":{"settled":true,"already_settled":true,"disposition":"reaped_snapshot","cost_microdollars":257,"input_tokens":1,"output_tokens":256}}`,
 			submitted:  &counts{input: 20, output: 310}, want: counts{input: 1, output: 256, estimated: true}, wantCost: 257},
 		{name: "last heartbeat was billed, counts unknown", route: "responses", reason: "cap_reached", settlement: `{"data":{"settled":true,"already_settled":true,"disposition":"reaped_snapshot"}}`, want: metered},
+		{name: "Claude", route: "responses", reason: "cap_reached", settlement: settled, started: `{"input_tokens":20,"output_tokens":4}`,
+			want: counts{input: 20, output: 128, reasoning: 64, estimated: true}, wantCost: 99},
+		{name: "Claude, chat", route: "chat.completions", reason: "heartbeat_lost", settlement: settled, started: `{"input_tokens":20,"output_tokens":4}`,
+			want: counts{input: 20, output: 512, reasoning: 64, estimated: true}, wantCost: 99},
+		{name: "Claude, cached prompt", route: "responses", reason: "cap_reached", settlement: settled,
+			started:   `{"input_tokens":2,"cache_read_input_tokens":30,"cache_creation_input_tokens":5,"output_tokens":4}`,
+			submitted: &counts{input: 2, cached: 30, created: 5, output: 128, reasoning: 64, estimated: true},
+			want:      counts{input: 37, cached: 30, output: 128, reasoning: 64, estimated: true}, wantCost: 99},
+		{name: "Claude, chat, all of the prompt cached, no cost", route: "chat.completions", reason: "cap_reached", settlement: `{"data":{"settled":true}}`,
+			started:   `{"input_tokens":0,"cache_read_input_tokens":30,"output_tokens":0}`,
+			submitted: &counts{cached: 30, output: 128, reasoning: 64, estimated: true},
+			want:      counts{input: 30, cached: 30, output: 128, reasoning: 64, estimated: true}},
+		{name: "Claude, no input count", route: "responses", reason: "cap_reached", settlement: settled, started: `{"input_tokens":0,"output_tokens":4}`, want: metered, wantCost: 99},
+		{name: "Claude, final count", route: "responses", reason: "cap_reached", settlement: settled, started: `{"input_tokens":20,"output_tokens":4}`,
+			reported: `{"output_tokens":70,"reasoning_tokens":60}`, want: counts{input: 20, output: 70, reasoning: 60}, wantCost: 99},
 		{name: "selected model", route: "responses", reason: "cap_reached", settlement: settled, selector: &polyphemusReceipt{CostMicrodollars: 3, SelectorCalls: 1}, want: metered, wantCost: 102},
 	}
 	for _, tc := range cases {
 		for _, async := range []string{"on", "off"} {
 			t.Run(tc.name+"/async "+async, onTestClock(func(t *testing.T) {
 				t.Setenv("TR_ASYNC_SETTLE_NEGOTIATE", async)
-				usage, sent := cutStreamUsage(t, tc.route, tc.reason, tc.reported, tc.settlement, tc.selector)
+				usage, sent := cutStreamUsage(t, tc.route, tc.reason, tc.started, tc.reported, tc.settlement, tc.selector)
 				submitted := tc.want
 				if tc.submitted != nil {
 					submitted = *tc.submitted
 				}
 				for name, value := range map[string]any{
 					"actual_input_tokens": submitted.input, "actual_output_tokens": submitted.output,
-					"reasoning_tokens": submitted.reasoning, "cache_read_input_tokens": submitted.cached, "usage_estimated": submitted.estimated,
+					"reasoning_tokens": submitted.reasoning, "cache_read_input_tokens": submitted.cached,
+					"cache_creation_input_tokens": submitted.created, "usage_estimated": submitted.estimated,
 				} {
 					got := sent[name]
 					if got == nil && fmt.Sprint(value) == "0" {
@@ -364,7 +381,7 @@ func TestCutStreamReportsTheUsageOfItsSettlement(t *testing.T) {
 // cutStreamUsage serves a stream that the gateway cuts off for the reason given,
 // and returns the usage in its last event and what was submitted for settlement.
 // Without a settlement the control plane refuses it.
-func cutStreamUsage(t *testing.T, route, reason, reported, settlement string, selector *polyphemusReceipt) (usage, submitted map[string]any) {
+func cutStreamUsage(t *testing.T, route, reason, started, reported, settlement string, selector *polyphemusReceipt) (usage, submitted map[string]any) {
 	t.Helper()
 	public := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{1}, 32)).Public().(ed25519.PublicKey)
 	t.Setenv("TR_ASYNC_SETTLE_TICKET_PUBLIC_KEYS", `{"test":"router-fixture~`+base64.RawURLEncoding.EncodeToString(public)+`"}`)
@@ -428,7 +445,11 @@ func cutStreamUsage(t *testing.T, route, reason, reported, settlement string, se
 		piece := func(kind, field string) string { // 64 tokens
 			return fmt.Sprintf("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":%q,%q:%q}}\n\n", kind, field, strings.Repeat("x", 256))
 		}
-		stream := piece("thinking_delta", "thinking")
+		stream := ""
+		if started != "" {
+			stream = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":" + started + "}}\n\n"
+		}
+		stream += piece("thinking_delta", "thinking")
 		if reported != "" {
 			stream += "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{},\"usage\":" + reported + "}\n\n"
 		}

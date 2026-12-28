@@ -625,10 +625,13 @@ func JoinThinking(thinking []ThinkingBlock) string {
 
 // StreamUsage is the provider-reported token accounting for one stream.
 type StreamUsage struct {
-	InputTokens     int
-	OutputTokens    int
-	ReasoningTokens int // subset of OutputTokens; 0 when not reported
-	ServiceTier     string
+	InputTokens  int
+	OutputTokens int
+	// OutputUnfinished is true while OutputTokens is only what a message_start
+	// said: the few tokens that Anthropic had written by then, not the answer's.
+	OutputUnfinished bool
+	ReasoningTokens  int // subset of OutputTokens; 0 when not reported
+	ServiceTier      string
 	// PriceTierInputTokens is the provider's original prompt count when its
 	// separately billable orchestration tokens must not select a context tier.
 	// It is an enclave-to-control-plane billing field and is never public output.
@@ -1596,6 +1599,7 @@ func mergeMessageStartUsage(usage **StreamUsage, message map[string]any) {
 		*usage = &StreamUsage{}
 	}
 	(*usage).InputExcludesCache = true
+	(*usage).OutputUnfinished = true
 }
 
 // mergeUsage folds one Anthropic-shaped usage object into the running
@@ -1629,6 +1633,7 @@ func mergeUsage(usage **StreamUsage, m map[string]any) {
 	}
 	if out > 0 {
 		(*usage).OutputTokens = out
+		(*usage).OutputUnfinished = false
 	}
 	if reasoning > 0 {
 		(*usage).ReasoningTokens = reasoning

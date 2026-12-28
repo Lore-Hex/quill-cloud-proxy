@@ -217,6 +217,28 @@ func TestStageDTerminalUsageKeepsMeteredReasoningWithoutProviderTerminalUsage(t 
 	}
 }
 
+// What Claude had counted when the stream started is the least there is, also
+// if nothing of the answer has reached the client. A stream that the provider
+// ends without a final count is billed as before.
+func TestStageDTerminalUsageOfClaudeWithoutFinalCount(t *testing.T) {
+	reported := &adapter.StreamUsage{InputTokens: 6, CacheReadInputTokens: 90, OutputTokens: 3, OutputUnfinished: true, InputExcludesCache: true}
+	for _, tc := range []struct {
+		reason        string
+		bytes, output int
+		estimated     bool
+	}{{"cap_reached", 400, 100, true}, {"heartbeat_lost", 8, 3, true}, {"heartbeat_lost", 0, 3, true}, {"", 400, 3, false}} {
+		controller := &stageDController{
+			started: time.Now().Add(-time.Second), endpointID: "anthropic/test",
+			meter: stageDMeter{promptTokens: 96, cacheReadTokens: 90, semanticBytes: tc.bytes},
+		}
+		usage := controller.terminalUsage(adapter.StreamTerminal{TRFinishReason: tc.reason, Result: adapter.StreamResult{Usage: reported}},
+			"request", "responses", "model", &types.OpenAIChatRequest{}, 0.1)
+		if usage.InputTokens != 6 || usage.CacheReadInputTokens != 90 || usage.OutputTokens != tc.output || usage.UsageEstimated != tc.estimated || fullPromptTokens(usage) != 96 {
+			t.Errorf("%q after %d bytes: %#v", tc.reason, tc.bytes, usage)
+		}
+	}
+}
+
 func TestSemanticSlicesAreBoundedAndUTF8Safe(t *testing.T) {
 	input := strings.Repeat("a", 255) + "🙂" + strings.Repeat("界", 100)
 	slices := adapter.SemanticSlices(input)

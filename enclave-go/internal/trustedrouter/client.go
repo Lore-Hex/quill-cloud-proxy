@@ -995,6 +995,9 @@ type Usage struct {
 	// sent; the async settle refuses a frozen candidate whose convention
 	// disagrees with it.
 	InputExcludesCache bool
+	// InputReported is true when only the output of an estimated usage is an
+	// estimate, and the input is the provider's count. Enclave-local, never sent.
+	InputReported bool
 }
 
 // RefundAttribution carries the same content-free request identifiers as a

@@ -442,6 +442,16 @@ func (c *stageDController) terminalUsage(terminal adapter.StreamTerminal, reques
 	if providerExact {
 		input, output, estimated = realOrEstimatedTokens(terminal.Result, meteredInput, meteredOutput, selectedModel)
 	}
+	inputReported := false
+	if reported := terminal.Result.Usage; terminal.TRFinishReason != "" && reported != nil && reported.OutputUnfinished {
+		// Claude counts its input when a stream starts and its output when it
+		// ends. The gateway has cut this one before that, so the output is the
+		// meter's. The input stays Claude's: the control plane adds the cached
+		// tokens to it, and the meter's count has them already.
+		providerExact, estimated = false, true
+		input, inputReported = reportedInputTokens(reported, meteredInput)
+		output = max(reported.OutputTokens, meteredOutput)
+	}
 	finishReason := terminal.FinishReason
 	if terminal.TRFinishReason != "" {
 		finishReason = terminal.TRFinishReason
@@ -452,7 +462,7 @@ func (c *stageDController) terminalUsage(terminal adapter.StreamTerminal, reques
 	usage := trustedrouter.Usage{
 		RequestID: requestID, InputTokens: input, OutputTokens: output,
 		ElapsedSeconds:    maxDurationSeconds(time.Since(c.started), 0.001),
-		FirstTokenSeconds: firstTokenSeconds, UsageEstimated: estimated,
+		FirstTokenSeconds: firstTokenSeconds, UsageEstimated: estimated, InputReported: inputReported,
 		ReasoningTokens: meteredReasoning, FinishReason: finishReason, Streamed: true,
 		RouteType: routeType, SelectedModel: selectedModel, SelectedEndpoint: c.endpointID,
 		User: req.User, SessionID: req.SessionID, Trace: req.Trace, Metadata: req.Metadata,

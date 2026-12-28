@@ -42,7 +42,7 @@ func annotateCutResponsesUsage(fields map[string]any, settlement *trustedrouter.
 }
 
 func fullPromptTokens(usage trustedrouter.Usage) int {
-	if usage.UsageEstimated {
+	if usage.UsageEstimated && !usage.InputReported {
 		return usage.InputTokens
 	}
 	// Anthropic's count leaves out the cached tokens; an estimate does not.
