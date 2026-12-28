@@ -53,7 +53,7 @@ reconciler's A record.
 ## Changing a record
 
 1. Edit `main.tf`. The apex TXT record holds several values: add yours to
-   `apex_txt` and keep the others.
+   `apex_txt` and to `tests/records.tftest.hcl`, and keep the others.
 2. Run `terraform plan` and check that it shows your change and nothing else.
 3. Run `terraform apply`.
 4. Check with the commands in the `verification_commands` output.

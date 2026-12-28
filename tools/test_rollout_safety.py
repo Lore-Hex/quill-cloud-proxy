@@ -1753,7 +1753,7 @@ esac
                 self.assertEqual(1, len(found))
                 # The reconciler's names: api.*, api-<region>.*, and the
                 # _gateway-vms, _rollout-drain and _acme-challenge names below them.
-                self.assertNotRegex(found[0], r"(^|\.)api[.-]|^_|\$")
+                self.assertNotRegex(found[0].lower(), r"(^|\.)api[.-]|^_|\$")
 
     def test_dns_terraform_forgets_the_api_records_without_deleting_them(self) -> None:
         terraform = self.dns_terraform()
