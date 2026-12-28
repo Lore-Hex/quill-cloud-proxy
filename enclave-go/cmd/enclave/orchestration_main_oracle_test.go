@@ -15,6 +15,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/llm"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
@@ -122,14 +123,16 @@ func (p *runPlane) bill() string {
 // runScript is what the models do. A step that has to choose or to plan does so.
 // Every other step gives the answer, and so does a model of its own.
 type runScript struct {
-	thinks bool          // before it answers
-	calls  bool          // the function lookup twice at once, in a step that has it
-	text   string        // of the answer, if not the usual one, or before the call
-	stop   string        // the reason, if the answer does not end by itself
-	pause  time.Duration // before each step says anything
-	fails  string        // the step or the model that does not succeed, or "all"
-	partly bool          // it fails after the beginning of its answer
-	hangup bool          // it fails as its provider ends the connection
+	thinks   bool          // before it answers
+	calls    bool          // the function lookup twice at once, in a step that has it
+	text     string        // of the answer, if not the usual one, or before the call
+	cites    bool          // two pages, whose numbers or addresses are in the text
+	stop     string        // the reason, if the answer or the call does not end by itself
+	declines string        // the model that does not want to answer
+	pause    time.Duration // before each step says anything
+	fails    string        // the step or the model that does not succeed, or "all"
+	partly   bool          // it fails after the beginning of its answer
+	hangup   bool          // it fails as its provider ends the connection
 }
 
 type runProvider struct {
@@ -137,6 +140,7 @@ type runProvider struct {
 
 	mu    sync.Mutex
 	steps []string
+	asked []string // the models, each with its messages
 }
 
 func (p *runProvider) InvokeStreaming(ctx context.Context, req *types.OpenAIChatRequest, _ *types.AnthropicMessagesRequest, out io.Writer, _ ...llm.InvokeOptions) error {
@@ -146,8 +150,10 @@ func (p *runProvider) InvokeStreaming(ctx context.Context, req *types.OpenAIChat
 			step = stage
 		}
 	}
+	messages, _ := json.Marshal(req.Messages)
 	p.mu.Lock()
 	p.steps = append(p.steps, step)
+	p.asked = append(p.asked, req.Model+" "+string(messages))
 	p.mu.Unlock()
 	text, calls, stop := cmp.Or(p.text, "this is an answer"), false, cmp.Or(p.stop, "end_turn")
 	switch step {
@@ -159,6 +165,9 @@ func (p *runProvider) InvokeStreaming(ctx context.Context, req *types.OpenAIChat
 	default:
 		tools, _ := json.Marshal(req.Tools)
 		calls = p.calls && strings.Contains(string(tools), `"lookup"`)
+	}
+	if p.declines != "" && p.declines == req.Model {
+		text, calls = "I can't help with that.", false
 	}
 	select {
 	case <-time.After(p.pause):
@@ -183,7 +192,11 @@ func (p *runProvider) InvokeStreaming(ctx context.Context, req *types.OpenAIChat
 	}
 	if !calls || p.text != "" {
 		events = append(events, `{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}`)
-		for _, part := range []string{text[:len(text)/2], text[len(text)/2:]} {
+		half := len(text) / 2
+		for !utf8.RuneStart(text[half]) {
+			half++
+		}
+		for _, part := range []string{text[:half], text[half:]} {
 			encoded, _ := json.Marshal(part)
 			events = append(events, fmt.Sprintf(`{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":%s}}`, encoded))
 			if fails {
@@ -194,16 +207,24 @@ func (p *runProvider) InvokeStreaming(ctx context.Context, req *types.OpenAIChat
 	if !fails {
 		events = append(events, `{"type":"content_block_stop","index":1}`)
 		if calls {
-			stop = "tool_use" // in the order in which a provider's chat stream is relayed
+			second := `{\"q\":2}`
+			if p.stop != "" {
+				second = `{\"q\":`
+			}
+			stop = cmp.Or(p.stop, "tool_use") // in the order in which a provider's chat stream is relayed
 			events = append(events,
 				`{"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"call_1","name":"lookup","input":{}}}`,
 				`{"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"q\":1}"}}`,
 				`{"type":"content_block_start","index":3,"content_block":{"type":"tool_use","id":"call_2","name":"lookup","input":{}}}`,
-				`{"type":"content_block_delta","index":3,"delta":{"type":"input_json_delta","partial_json":"{\"q\":2}"}}`,
+				`{"type":"content_block_delta","index":3,"delta":{"type":"input_json_delta","partial_json":"`+second+`"}}`,
 				`{"type":"content_block_stop","index":2}`, `{"type":"content_block_stop","index":3}`)
 		}
+		sources := ""
+		if p.cites {
+			sources = `,"trustedrouter_citations":["https://one.example/","https://two.example/"],"trustedrouter_search_results":[{"title":"One","url":"https://one.example/","snippet":"All about one"}]`
+		}
 		events = append(events,
-			fmt.Sprintf(`{"type":"message_delta","delta":{"stop_reason":%q},"usage":{"output_tokens":40,"reasoning_tokens":12}}`, stop),
+			fmt.Sprintf(`{"type":"message_delta","delta":{"stop_reason":%q},"usage":{"output_tokens":40,"reasoning_tokens":12}%s}`, stop, sources),
 			`{"type":"message_stop"}`)
 	}
 	if _, err := io.WriteString(out, sseEvents(events...)); err != nil || !fails {
@@ -256,17 +277,21 @@ const (
 	runAdvised  = `"model":"trustedrouter/socrates-1.0",`
 	runHidden   = `"model":"trustedrouter/athena-1.0",`
 	runPartner  = `"model":"parasail/liberty-2.0",`
+	runDelegate = `"model":"model/plain","tools":[{"type":"trustedrouter:subagent","parameters":{"model":"model/worker"}},{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}],`
 	runModel    = `"model":"model/plain",`
 )
 
-// Making /v1/responses answer in its own format for the models with several calls
-// changes nothing else: their other routes, and /v1/responses for one model, still
-// reply with the bytes that main sent, and ask the control plane for the same. The
-// files were recorded by running this test on main with
-// GENERATE_ORCHESTRATION_MAIN_ORACLE=1.
+// Since /v1/responses answers in its own format for the models with several calls,
+// their other routes, and /v1/responses for one model, still reply with the bytes
+// that they sent before, and ask the control plane for the same. The files were
+// recorded by running this test on the code from before, with
+// GENERATE_ORCHESTRATION_MAIN_ORACLE=1. Only the two of the partner's model were made
+// again: its totals no longer tell of the tokens that a cache gave to its calls.
 func TestOrchestrationsAndResponsesMatchMain(t *testing.T) {
 	const chat, messages, responses = "/v1/chat/completions", "/v1/messages", "/v1/responses"
 	const ask, input = `"messages":[{"role":"user","content":"compare options"}]`, `"input":"compare options"`
+	cited := runScript{cites: true, text: "One [1] and https://two.example/"}
+	spaced := runScript{text: "\n So it is.\n"}
 	for _, tt := range []struct {
 		name, path, body string
 		script           runScript
@@ -275,27 +300,39 @@ func TestOrchestrationsAndResponsesMatchMain(t *testing.T) {
 		{"chat_synth", chat, runSynth + ask, runScript{thinks: true}, ""},
 		{"chat_synth_function", chat, runSynth + runTools + ask, runScript{calls: true}, ""},
 		{"chat_synth_cut", chat, runSynth + ask, runScript{stop: "max_tokens"}, ""},
+		{"chat_synth_sources", chat, runSynth + ask, cited, ""},
 		{"chat_synth_first_success", chat, runFirst + ask, runScript{}, ""},
 		{"chat_synth_no_panel", chat, runSynth + ask, runScript{fails: "panel"}, ""},
 		{"chat_synth_breaks", chat, runSynth + ask, runScript{fails: "final", partly: true}, ""},
 		{"chat_synth_no_credits", chat, runSynth + ask, runScript{}, "fusion.judge"},
 		{"chat_synth_web_search", chat, strings.Replace(runSynth, "[", `[{"id":"web"},`, 1) + ask, runScript{}, ""},
 		{"chat_selector", chat, runSelector + ask, runScript{thinks: true}, ""},
+		{"chat_synth_spaces", chat, runSynth + ask, spaced, ""},
+		{"chat_selector_sources", chat, runSelector + ask, cited, ""},
 		{"chat_selector_no_choice", chat, runSelector + ask, runScript{fails: "selector"}, ""},
 		{"chat_mapreduce", chat, runMapped + ask, runScript{thinks: true}, ""},
+		{"chat_mapreduce_sources", chat, runMapped + ask, cited, ""},
 		{"chat_mapreduce_no_plan", chat, runMapped + ask, runScript{fails: "mapreduce.mapper"}, ""},
 		{"chat_advisor", chat, runAdvised + ask, runScript{thinks: true}, ""},
 		{"chat_advisor_function", chat, runAdvised + runTools + ask, runScript{calls: true}, ""},
+		{"chat_advisor_sources", chat, runAdvised + ask, cited, ""},
+		{"chat_advisor_spaces", chat, runAdvised + ask, spaced, ""},
 		{"chat_advisor_no_worker", chat, runAdvised + ask, runScript{fails: "all"}, ""},
 		{"chat_hidden", chat, runHidden + ask, runScript{thinks: true}, ""},
 		{"chat_hidden_no_worker", chat, runHidden + ask, runScript{fails: "all"}, ""},
+		{"chat_subagent", chat, runDelegate + ask, runScript{thinks: true}, ""},
+		{"chat_subagent_function", chat, runDelegate + ask, runScript{calls: true}, ""},
+		{"chat_subagent_sources", chat, runDelegate + ask, cited, ""},
+		{"chat_subagent_spaces", chat, runDelegate + ask, spaced, ""},
 		{"chat_partner", chat, runPartner + ask, runScript{thinks: true}, ""},
 		{"messages_synth", messages, runSynth + `"max_tokens":64,` + ask, runScript{}, ""},
+		{"messages_synth_sources", messages, runSynth + `"max_tokens":64,` + ask, cited, ""},
 		{"messages_advisor", messages, runAdvised + `"max_tokens":64,` + ask, runScript{}, ""},
 		{"responses_bare_advisor", responses, `"model":"trustedrouter/advisor",` + input, runScript{}, ""},
 		{"responses_bare_subagent", responses, `"model":"trustedrouter/subagent",` + input, runScript{}, ""},
 		{"responses_model", responses, runModel + input, runScript{thinks: true}, ""},
 		{"responses_model_function", responses, runModel + `"tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}],` + input, runScript{thinks: true, calls: true}, ""},
+		{"responses_model_sources", responses, runModel + input, cited, ""},
 		{"responses_model_cut", responses, runModel + input, runScript{stop: "max_tokens"}, ""},
 		{"responses_model_fails", responses, runModel + input, runScript{fails: "all"}, ""},
 		{"responses_model_breaks", responses, runModel + input, runScript{fails: "all", partly: true}, ""},

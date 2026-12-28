@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -210,7 +211,11 @@ func TestRunsAnswerResponsesLikeOneModel(t *testing.T) {
 	}{
 		{"text", allRuns(), runScript{thinks: true}, "", "", "completed"},
 		{"function", allRuns(), runScript{thinks: true, calls: true}, functions, runTools, "completed"},
-		{"function after a text", []string{runSynth}, runScript{calls: true, text: "First {\"a\": 1}, then"}, functions + `"text":{"format":{"type":"json_object"}},`, runTools + `"response_format":{"type":"json_object"},`, "completed"},
+		{"function after a text", allRuns(), runScript{calls: true, text: "First {\"a\": 1}, then"}, functions + `"text":{"format":{"type":"json_object"}},`, runTools + `"response_format":{"type":"json_object"},`, "completed"},
+		{"function that is cut", allRuns(), runScript{calls: true, stop: "max_tokens"}, functions, runTools, "incomplete"},
+		{"function that is refused", oneOfEach, runScript{calls: true, stop: "refusal"}, functions, runTools, "completed"},
+		{"sources", allRuns(), runScript{thinks: true, cites: true, text: "One [1], https://two.example/ and again [1]"}, "", "", "completed"},
+		{"sources in JSON", oneOfEach, runScript{cites: true, text: "```json\n{\"see\": \"https://two.example/\"}\n```"}, `"text":{"format":{"type":"json_object"}},`, `"response_format":{"type":"json_object"},`, "completed"},
 		{"function in a namespace", oneOfEach, runScript{calls: true}, `"tools":[{"type":"namespace","name":"crm","description":"Customers","tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}]}],"tool_choice":"required","parallel_tool_calls":false,`, "-", "completed"},
 		{"cut", oneOfEach, runScript{stop: "max_tokens"}, "", "", "incomplete"},
 		{"refused", oneOfEach, runScript{stop: "refusal"}, "", "", "completed"},
@@ -236,6 +241,9 @@ func TestRunsAnswerResponsesLikeOneModel(t *testing.T) {
 					if slices.Contains(provider.steps, "model") {
 						t.Fatalf("that was no run: %v", provider.steps)
 					}
+					if said := fmt.Sprint(got.events); strings.Count(said, "type:url_citation") != 0 != tt.script.cites {
+						t.Fatalf("the sources: %s", said)
+					}
 					if tt.asksAsChat == "-" {
 						return
 					}
@@ -250,6 +258,127 @@ func TestRunsAnswerResponsesLikeOneModel(t *testing.T) {
 				}))
 			}
 		}
+	}
+}
+
+// A stream says of a run what the whole reply says: its text, how that ends, its
+// calls, what the run has used and what it cost. It asks its models for the same and
+// counts every call that was paid, also those of models that did not want to answer.
+// (A whole chat leaves out the text that comes before a call. Its stream has it, as
+// for one model.)
+func TestStreamsOfRunsAgreeWithWholeReplies(t *testing.T) {
+	const declined = `"model":"trustedrouter/synth","plugins":[{"id":"synth","analysis_models":["model/no","model/panel"],"judge_models":["model/no","model/judge"],"final_models":["model/final"]}],`
+	for name, script := range map[string]runScript{
+		"text":             {thinks: true},
+		"cut":              {stop: "max_tokens"},
+		"refused":          {stop: "refusal"},
+		"function":         {calls: true, text: "First this"},
+		"function, cut":    {calls: true, stop: "max_tokens"},
+		"function refused": {calls: true, stop: "refusal"},
+	} {
+		script.declines = "model/no"
+		for _, request := range append([]string{declined, runDelegate}, oneOfEach...) {
+			t.Run(name+"/"+requestedModelOf(request), onTestClock(func(t *testing.T) {
+				if script.calls && request != runDelegate {
+					request += runTools
+				}
+				reply := func(stream bool) (chatReply, []string) {
+					provider := &runProvider{runScript: script}
+					reply := readChat(t, runRequests(t, &runPlane{}, provider, "/v1/chat/completions", chatBody(request, stream)))
+					if slices.Contains(provider.steps, "model") && request != runDelegate {
+						t.Fatalf("that was no run: %v", provider.steps)
+					}
+					return reply, slices.Sorted(slices.Values(provider.asked))
+				}
+				whole, wholeAsked := reply(false)
+				stream, streamAsked := reply(true)
+				if !slices.Equal(streamAsked, wholeAsked) {
+					t.Fatalf("a stream asks its models for another thing:\n got: %q\nwant: %q", streamAsked, wholeAsked)
+				}
+				if whole.finish == "" || len(whole.calls) > 0 != script.calls || script.calls && stream.text != script.text {
+					t.Fatalf("the replies are %+v and %+v", whole, stream)
+				}
+				if script.calls {
+					stream.text = whole.text
+				}
+				if !reflect.DeepEqual(stream, whole) {
+					t.Fatalf("a chat's stream says another thing:\n got: %+v\nwant: %+v", stream, whole)
+				}
+				if request == runDelegate || script.calls { // not for /v1/responses, or another way to ask
+					return
+				}
+				usage := func(stream bool) map[string]any {
+					return readResponses(t, runRequests(t, &runPlane{}, &runProvider{runScript: script}, "/v1/responses", responsesBody(request, stream))).usage
+				}
+				if stream, whole := usage(true), usage(false); !reflect.DeepEqual(stream, whole) {
+					t.Fatalf("a stream of /v1/responses has another account:\n got: %v\nwant: %v", stream, whole)
+				}
+			}))
+		}
+	}
+}
+
+// chatReply is what a client reads in a reply of /v1/chat/completions.
+type chatReply struct {
+	text   string
+	calls  []any
+	finish string
+	usage  map[string]any
+}
+
+func readChat(t *testing.T, raw string) (reply chatReply) {
+	t.Helper()
+	response, err := http.ReadResponse(bufio.NewReader(strings.NewReader(raw)), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(response.Body)
+	if err != nil || response.StatusCode != 200 {
+		t.Fatalf("%d %v: %s", response.StatusCode, err, body)
+	}
+	for line := range strings.Lines(string(body)) {
+		var object struct {
+			Choices []struct {
+				Message, Delta struct {
+					Content   string `json:"content"`
+					ToolCalls []any  `json:"tool_calls"`
+				}
+				FinishReason string `json:"finish_reason"`
+			}
+			Usage map[string]any
+		}
+		if json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &object) != nil {
+			continue
+		}
+		for _, choice := range object.Choices {
+			reply.text += choice.Message.Content + choice.Delta.Content
+			reply.calls = append(append(reply.calls, choice.Message.ToolCalls...), choice.Delta.ToolCalls...)
+			reply.finish = cmp.Or(choice.FinishReason, reply.finish)
+		}
+		if object.Usage != nil {
+			reply.usage = object.Usage
+		}
+	}
+	return reply
+}
+
+// A partner's answer is billed as one: the request and the answer. What the calls
+// within it read from a cache is no part of that.
+func TestPartnerRepliesHaveTheAccountOfTheirBill(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		onTestClock(func(t *testing.T) {
+			plane := &runPlane{}
+			chat, _ := chatAccount(t, runRequests(t, plane, &runProvider{}, "/v1/chat/completions", chatBody(runPartner, stream)))
+			responses := readResponses(t, runRequests(t, &runPlane{}, &runProvider{}, "/v1/responses", responsesBody(runPartner, stream))).usage
+			if !strings.Contains(plane.bill(), `{"actual_input_tokens":7,"actual_output_tokens":40,`) {
+				t.Fatalf("stream=%t: the bill is %s", stream, plane.bill())
+			}
+			for route, usage := range map[string]map[string]any{"chat": chat, "responses": responses} {
+				if usage["input_tokens"] != 7.0 || usage["output_tokens"] != 40.0 || usage["total_tokens"] != 47.0 || !reflect.DeepEqual(usage["input_tokens_details"], map[string]any{"cached_tokens": 0.0}) {
+					t.Errorf("stream=%t: %s says %v", stream, route, usage)
+				}
+			}
+		})(t)
 	}
 }
 
@@ -382,9 +511,8 @@ func TestRunsNameTheModelOnResponses(t *testing.T) {
 	}
 }
 
-// The first event goes out at once, and a comment whenever the models have said
-// nothing for 15 seconds. None follows the last event, however slowly the client
-// takes that.
+// The first event goes out at once, and a comment every 15 seconds. None follows the
+// last event, however slowly the client takes that.
 func TestRunsKeepResponsesStreamsAlive(t *testing.T) {
 	for _, script := range []runScript{{pause: 22 * time.Second}, {pause: 22 * time.Second, fails: "all"}, {pause: 40 * time.Second, fails: "final", partly: true}} {
 		for _, request := range oneOfEach {

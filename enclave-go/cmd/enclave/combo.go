@@ -88,14 +88,12 @@ func serveSelectorNonStreaming(
 		req,
 		requestID,
 		responseModel,
-		selected.Result.Text,
+		selected.Result,
 		adapter.JoinThinking(selected.Result.Thinking),
-		selected.Result.ToolCalls,
 		totalIn,
 		totalOut,
 		fusionAggregateStreamUsage(totalIn, totalOut, panel, selectorAttempts),
 		time.Now().Unix(),
-		selected.Result.FinishReason,
 		details,
 	); err != nil {
 		writeSpentError(conn, 500, "selector response encoding error")
@@ -157,12 +155,8 @@ func serveSelectorStreaming(
 		"selected": fusionCallDetails(selected),
 	})
 	responseModel := orchestrationStepResponseModel(req, selected, selected.Model)
-	if len(selected.Result.ToolCalls) > 0 {
-		if err := writeFusionStreamToolCalls(statsW, requestID, responseModel, created, selected.Result.ToolCalls); err != nil {
-			return
-		}
-	} else if selected.Result.Text != "" {
-		_ = writeFusionStreamDelta(statsW, requestID, responseModel, created, map[string]any{"content": selected.Result.Text}, "")
+	if err := writeFusionStreamAnswer(statsW, req, requestID, responseModel, created, selected.Result); err != nil {
+		return
 	}
 	if err := writeFusionStreamDelta(statsW, requestID, responseModel, created, map[string]any{}, fusionFinishReason(selected.Result)); err != nil {
 		return
@@ -349,14 +343,12 @@ func serveMapReduceNonStreaming(
 		req,
 		requestID,
 		responseModel,
-		result.Result.Text,
+		result.Result,
 		adapter.JoinThinking(result.Result.Thinking),
-		result.Result.ToolCalls,
 		totalIn,
 		totalOut,
 		fusionAggregateStreamUsage(totalIn, totalOut, details.MapperAttempts, details.Parts, details.ReducerAttempts),
 		time.Now().Unix(),
-		result.Result.FinishReason,
 		responseDetails,
 	); err != nil {
 		writeSpentError(conn, 500, "mapreduce response encoding error")
@@ -407,12 +399,8 @@ func serveMapReduceStreaming(
 		"details": mapReduceResponseDetails(config, details, result, orchestrationStepResponseModel(req, result, result.Model)),
 	})
 	responseModel := orchestrationStepResponseModel(req, result, result.Model)
-	if len(result.Result.ToolCalls) > 0 {
-		if err := writeFusionStreamToolCalls(statsW, requestID, responseModel, created, result.Result.ToolCalls); err != nil {
-			return
-		}
-	} else if result.Result.Text != "" {
-		_ = writeFusionStreamDelta(statsW, requestID, responseModel, created, map[string]any{"content": result.Result.Text}, "")
+	if err := writeFusionStreamAnswer(statsW, req, requestID, responseModel, created, result.Result); err != nil {
+		return
 	}
 	if err := writeFusionStreamDelta(statsW, requestID, responseModel, created, map[string]any{}, fusionFinishReason(result.Result)); err != nil {
 		return

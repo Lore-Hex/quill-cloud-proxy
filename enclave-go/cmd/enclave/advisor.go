@@ -808,14 +808,12 @@ func serveAdvisorNonStreaming(
 		req,
 		requestID,
 		responseModel,
-		final.Result.Text,
+		final.Result,
 		adapter.VisibleThinking(req, final.Result.Thinking),
-		final.Result.ToolCalls,
 		totalIn,
 		totalOut,
-		advisorPublicStreamUsage(config, totalIn, totalOut, workerAttempts, advisorAttempts),
+		advisorPublicStreamUsage(partnerSettlement, totalIn, totalOut, workerAttempts, advisorAttempts),
 		time.Now().Unix(),
-		final.Result.FinishReason,
 		details,
 	); err != nil {
 		writeSpentError(conn, 500, "advisor response encoding error")
@@ -960,18 +958,15 @@ func serveAdvisorStreaming(
 		selectedModel = config.WorkerModels[0]
 	}
 	responseModel := requestOrchestrationResponseModel(req, selectedModel)
-	if len(final.Result.ToolCalls) > 0 {
-		if !config.HidePublicMetadata {
-			_ = writeAdvisorStreamEvent(statsW, requestID, responseModel, created, map[string]any{
-				"event":      "advisor.tool_calls",
-				"tool_calls": final.Result.ToolCalls,
-			})
-		}
-		if err := writeFusionStreamToolCalls(statsW, requestID, responseModel, created, final.Result.ToolCalls); err != nil {
-			return
-		}
-	} else if text := strings.TrimSpace(final.Result.Text); text != "" {
-		_ = writeFusionStreamDelta(statsW, requestID, responseModel, created, map[string]any{"content": text}, "")
+	if len(final.Result.ToolCalls) > 0 && !config.HidePublicMetadata {
+		_ = writeAdvisorStreamEvent(statsW, requestID, responseModel, created, map[string]any{
+			"event":      "advisor.tool_calls",
+			"tool_calls": final.Result.ToolCalls,
+		})
+	}
+	final.Result.Text = strings.TrimSpace(final.Result.Text)
+	if err := writeFusionStreamAnswer(statsW, req, requestID, responseModel, created, final.Result); err != nil {
+		return
 	}
 	if err := writeFusionStreamDelta(statsW, requestID, responseModel, created, map[string]any{}, fusionFinishReason(final.Result)); err != nil {
 		return
@@ -988,7 +983,7 @@ func serveAdvisorStreaming(
 		usage := final
 		usage.InputTokens = totalIn
 		usage.OutputTokens = totalOut
-		usage.Result.Usage = advisorPublicStreamUsage(config, totalIn, totalOut, workerAttempts, advisorAttempts)
+		usage.Result.Usage = advisorPublicStreamUsage(partnerSettlement, totalIn, totalOut, workerAttempts, advisorAttempts)
 		details := advisorResponseDetails(config, workerAttempts, advisorAttempts, responseModel, selectedModel, adviceCalls, budgetExhausted)
 		applyPartnerSettlementDetails(details, partnerSettlement)
 		providerUsage := advisorPublicProviderUsage(details)
@@ -2169,8 +2164,17 @@ func advisorTotalCostMicrodollars(groups ...[]fusionCallResult) int {
 	return fusionTotalCostMicrodollars(groups...)
 }
 
-func advisorPublicStreamUsage(config advisorConfig, inputTokens int, outputTokens int, groups ...[]fusionCallResult) *adapter.StreamUsage {
-	return fusionAggregateStreamUsage(inputTokens, outputTokens, groups...)
+// advisorPublicStreamUsage is what the calls say about the tokens. The input of an
+// answer that is billed as a partner's is the request alone, and none of that came
+// from a cache: what its calls read from one is not part of it.
+func advisorPublicStreamUsage(partner *trustedrouter.SettleResult, inputTokens int, outputTokens int, groups ...[]fusionCallResult) *adapter.StreamUsage {
+	usage := fusionAggregateStreamUsage(inputTokens, outputTokens, groups...)
+	if partner != nil && usage != nil {
+		usage.CacheReadInputTokens = 0
+		usage.CacheCreationInputTokens = 0
+		usage.CacheCreation1hInputTokens = 0
+	}
+	return usage
 }
 
 func advisorHidePublicMetadata(details map[string]any) bool {
@@ -2183,14 +2187,12 @@ func writeAdvisorChatCompletionResponse(
 	req *types.OpenAIChatRequest,
 	requestID string,
 	model string,
-	text string,
+	result adapter.StreamResult,
 	reasoning string,
-	toolCalls []types.ToolCall,
 	inputTokens int,
 	outputTokens int,
 	usage *adapter.StreamUsage,
 	created int64,
-	finishReason string,
 	details map[string]any,
 ) error {
 	var body bytes.Buffer
@@ -2199,14 +2201,12 @@ func writeAdvisorChatCompletionResponse(
 		req,
 		requestID,
 		model,
-		text,
+		result,
 		reasoning,
-		toolCalls,
 		inputTokens,
 		outputTokens,
 		usage,
 		created,
-		finishReason,
 	); err != nil {
 		return err
 	}

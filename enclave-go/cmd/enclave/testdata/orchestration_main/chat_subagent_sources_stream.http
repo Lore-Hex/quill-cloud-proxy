@@ -1,0 +1,84 @@
+HTTP/1.1 200 OK
+x-request-id: rlog_00000000000000000000000000000000
+request-id: rlog_00000000000000000000000000000000
+Access-Control-Allow-Origin: *
+Access-Control-Expose-Headers: X-Request-ID, Request-ID, Retry-After, X-Should-Retry, X-Inference-Receipt, X-TrustedRouter-Ignored-Parameters
+Transfer-Encoding: chunked
+Content-Type: text/event-stream
+Cache-Control: no-cache
+X-Accel-Buffering: no
+Connection: keep-alive
+
+6
+data: 
+12c
+{"choices":[],"created":946684800,"id":"chatcmpl-00000000000000000000000000000000","model":"model/plain","object":"chat.completion.chunk","trustedrouter":{"subagent":{"controller_model":"model/plain","depth_initial":2,"event":"subagent.started","max_subagent_calls":4,"worker_model":"model/worker"}}}
+2
+
+
+
+6
+data: 
+fb
+{"choices":[],"created":946684800,"id":"chatcmpl-00000000000000000000000000000000","model":"model/plain","object":"chat.completion.chunk","trustedrouter":{"subagent":{"event":"controller.started","index":0,"model":"model/plain","stage":"controller"}}}
+2
+
+
+
+6
+data: 
+132
+{"choices":[],"created":946684800,"id":"chatcmpl-00000000000000000000000000000000","model":"model/plain","object":"chat.completion.chunk","trustedrouter":{"subagent":{"delta_type":"text_delta","event":"controller.text_delta","index":0,"model":"model/plain","stage":"controller","text":"One [1] and http"}}}
+2
+
+
+
+6
+data: 
+132
+{"choices":[],"created":946684800,"id":"chatcmpl-00000000000000000000000000000000","model":"model/plain","object":"chat.completion.chunk","trustedrouter":{"subagent":{"delta_type":"text_delta","event":"controller.text_delta","index":0,"model":"model/plain","stage":"controller","text":"s://two.example/"}}}
+2
+
+
+
+6
+data: 
+225
+{"choices":[],"created":946684800,"id":"chatcmpl-00000000000000000000000000000000","model":"model/plain","object":"chat.completion.chunk","trustedrouter":{"subagent":{"detail":{"cache_read_input_tokens":5,"cost_microdollars":60,"endpoint":"model/plain@public-provider/prepaid","finish_reason":"stop","generation_id":"gen","input_tokens":20,"model":"model/plain","output_tokens":40,"provider":"public-provider","reasoning_tokens":12,"route_type":"subagent.controller"},"event":"controller.done","index":0,"model":"model/plain","stage":"controller"}}}
+2
+
+
+
+6
+data: 
+e1
+{"choices":[{"delta":{"content":"One [1] and https://two.example/"},"finish_reason":null,"index":0}],"created":946684800,"id":"chatcmpl-00000000000000000000000000000000","model":"model/plain","object":"chat.completion.chunk"}
+2
+
+
+
+6
+data: 
+b7
+{"choices":[{"delta":{},"finish_reason":"stop","index":0}],"created":946684800,"id":"chatcmpl-00000000000000000000000000000000","model":"model/plain","object":"chat.completion.chunk"}
+2
+
+
+
+6
+data: 
+564
+{"choices":[],"created":946684800,"id":"chatcmpl-00000000000000000000000000000000","model":"model/plain","object":"chat.completion.chunk","trustedrouter":{"subagent":{"cost_microdollars":60}},"usage":{"completion_tokens":40,"completion_tokens_details":{"reasoning_tokens":12},"cost_microdollars":60,"orchestration":true,"prompt_tokens":25,"prompt_tokens_details":{"cached_tokens":5},"provider_usage":{"cache_creation_input_tokens":0,"cache_read_input_tokens":5,"contains_prompt_or_completion":false,"controller_attempt_count":1,"controller_attempts":[{"cache_read_input_tokens":5,"cost_microdollars":60,"endpoint":"model/plain@public-provider/prepaid","finish_reason":"stop","generation_id":"gen","input_tokens":20,"model":"model/plain","output_tokens":40,"provider":"public-provider","reasoning_tokens":12,"route_type":"subagent.controller"}],"controller_model":"model/plain","controller_models":["model/plain"],"cost_microdollars":60,"depth_initial":2,"max_subagent_calls":4,"orchestration":true,"primitive":"trustedrouter/subagent","reasoning_tokens":12,"router":"model/plain","selected_model":"model/plain","subagent_attempt_count":0,"subagent_budget_exhausted":false,"subagent_call_count":0,"subcall_count":1,"total_cost_microdollars":60,"version":"1.0","worker_model":"model/worker"},"subagent_call_count":0,"subcall_count":1,"total_cost_microdollars":60,"total_tokens":65}}
+2
+
+
+
+e
+data: [DONE]
+
+
+0
+
+
+/internal/gateway/authorize 200 {"api_key_lookup_hash":"0000000000000000000000000000000000000000000000000000000000000000","estimated_input_tokens":186,"gateway_request_id":"rlog_00000000000000000000000000000000","idempotency_key":"chatcmpl-00000000000000000000000000000000:controller:0","invocation_nonce":"00000000000000000000000000000000","max_output_tokens":512,"max_tokens":null,"metadata":{"trustedrouter_orchestration_depth":2,"trustedrouter_router":"trustedrouter/subagent","trustedrouter_subagent_model":"model/plain","trustedrouter_subagent_stage":"controller"},"model":"model/plain","provider":{"sort":"throughput"},"region":"","requested_parameters":["tools"],"route_type":"subagent.controller","stream":false}
+/internal/gateway/settle 200 {"actual_input_tokens":20,"actual_output_tokens":40,"app":"attested-gateway","authorization_id":"auth","cache_read_input_tokens":5,"elapsed_seconds":0.001,"finish_reason":"stop","gateway_request_id":"rlog_00000000000000000000000000000000","metadata":{"trustedrouter_orchestration_depth":2,"trustedrouter_router":"trustedrouter/subagent","trustedrouter_subagent_model":"model/plain","trustedrouter_subagent_stage":"controller"},"reasoning_tokens":12,"request_id":"chatcmpl-00000000000000000000000000000000:controller:0","route_type":"subagent.controller","selected_endpoint":"model/plain@public-provider/prepaid","selected_model":"model/plain","status":"success","streamed":true,"usage_estimated":false}

@@ -42,26 +42,40 @@ func writeOrchestrationBody(
 	req *types.OpenAIChatRequest,
 	requestID string,
 	model string,
-	text string,
+	result adapter.StreamResult,
 	reasoning string,
-	toolCalls []types.ToolCall,
 	inputTokens int,
 	outputTokens int,
 	usage *adapter.StreamUsage,
 	created int64,
-	finishReason string,
 ) error {
 	if !answersResponses(req) {
-		return adapter.WriteChatCompletionResponse(w, requestID, model, text, reasoning, toolCalls, inputTokens, outputTokens, usage, created, finishReason)
+		return adapter.WriteChatCompletionResponse(w, requestID, model, result.Text, reasoning, result.ToolCalls, inputTokens, outputTokens, usage, created, result.FinishReason)
 	}
-	if len(toolCalls) == 0 {
+	if len(result.ToolCalls) == 0 {
 		// As for one model, except that an answer without the JSON that was asked
 		// for goes out as it is: its calls are paid.
-		if normalized, err := adapter.NormalizeResponsesStructuredOutput(text, responseTextConfig(req)); err == nil {
-			text = normalized
+		if normalized, err := adapter.NormalizeResponsesStructuredOutput(result.Text, responseTextConfig(req)); err == nil {
+			result.Text = normalized
 		}
 	}
-	return adapter.WriteResponsesResponse(w, requestID, model, text, toolCalls, finishReason, inputTokens, outputTokens, usage, created, responseTextConfig(req), req.Response)
+	req.Response.OutputAnnotations = responsesAnnotationsFromProviderProvenance(result)
+	return adapter.WriteResponsesResponse(w, requestID, model, result.Text, result.ToolCalls, result.FinishReason, inputTokens, outputTokens, usage, created, responseTextConfig(req), req.Response)
+}
+
+// writeOrchestrationSources tells a stream of /v1/responses which pages the model
+// that answers has cited. The encoder finds the places in the text. A chat of these
+// models does not say so.
+func writeOrchestrationSources(w io.Writer, req *types.OpenAIChatRequest, result adapter.StreamResult) error {
+	if !answersResponses(req) || len(result.Citations)+len(result.SearchResults) == 0 {
+		return nil
+	}
+	chunk, err := json.Marshal(map[string]any{"choices": []any{}, "citations": result.Citations, "search_results": result.SearchResults})
+	if err != nil {
+		return err
+	}
+	_, err = w.Write([]byte("data: " + string(chunk) + "\n\n"))
+	return err
 }
 
 // orchestrationStream takes the chat stream of an answer. Complete ends a whole
@@ -111,7 +125,7 @@ func newOrchestrationStream(ctx context.Context, conn io.Writer, req *types.Open
 // responsesOrchestrationStream makes a stream of /v1/responses of a chat stream.
 type responsesOrchestrationStream struct {
 	client       *chunkedWriter
-	out          io.Writer // client, with comments while the models are silent
+	out          io.Writer // client, with a comment every 15 seconds
 	stopComments func()
 	id, model    string
 
@@ -176,8 +190,9 @@ func failOrchestration(stream orchestrationStream, err error, hide bool) bool {
 // orchestrationFailureBody is the error of a response.failed. The failure of a
 // provider reads as it does for one model. The router's own errors and the
 // control plane's refusals read as they do without streaming: it is no fault of a
-// provider that a workspace has no credits. hide is for the models that don't say
-// what serves them. They give no reason, as in a chat stream.
+// provider that a workspace has no credits. But the refusal of a call to a hidden
+// route may name what serves that. hide is for the models that don't say what
+// serves them. They give no reason, as in a chat stream.
 func orchestrationFailureBody(err error, hide bool) map[string]any {
 	status, message := statusFromControlPlaneError(err), messageFromControlPlaneError(err, "fusion failed")
 	var routerErr *adapter.AdapterError
@@ -188,6 +203,7 @@ func orchestrationFailureBody(err error, hide bool) map[string]any {
 		_, body := providerErrorBody(err, nil)
 		return body
 	}
+	message = publicOrchestrationErrorMessage(message, err)
 	if hide {
 		message = "model request failed"
 	}
