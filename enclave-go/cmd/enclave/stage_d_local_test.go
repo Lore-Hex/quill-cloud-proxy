@@ -27,7 +27,7 @@ func TestStageDLocalWorkerCounts(t *testing.T) {
 		{"short pieces", trustedrouter.PeanutModel, "chat.completions", "", 509, 1, 6, 509},
 		{"split delta", trustedrouter.WalnutModel, "responses", "", 1, 700, 6, 1},
 		{"real cost limit", trustedrouter.WalnutModel, "responses", "cap_reached", 345, 1, 3, 249},
-		{"remote cannot claim local counts", "model", "chat.completions", "heartbeat_lost", 345, 6, 6, 517},
+		{"remote cannot claim local counts", "model", "chat.completions", "cap_reached", 345, 6, 6, 517},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			auth := stageDStreamingAuthorization()

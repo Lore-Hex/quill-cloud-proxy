@@ -613,6 +613,56 @@ func stageDStreamingGateway(t *testing.T, transport stageDRoundTripFunc) *truste
 	return client
 }
 
+// A stream whose heartbeat is refused has reached its limit if the refusal is of its
+// usage, and has lost its heartbeat for any other reason and without an answer.
+// Wherever the heartbeat was sent, each later question gets the same end.
+func TestStageDEndsAsItsRefusedHeartbeatSays(t *testing.T) {
+	limit := adapter.ControlledTermination{FinishReason: "length", TRFinishReason: "cap_reached"}
+	lost := adapter.ControlledTermination{FinishReason: "stop", TRFinishReason: "heartbeat_lost"}
+	delta := adapter.StreamDelta{Type: "text_delta", Text: "abcd"}
+	for reason, want := range map[string]adapter.ControlledTermination{
+		"usage_exceeds_cap": limit, "usage_regression": lost, "stale_seq": lost, "already_terminal": lost,
+		"unknown_authorization": lost, "out_of_cohort": lost, "boot_not_accepted": lost, "endpoint_mismatch": lost,
+		"": lost, // no answer
+	} {
+		for sender, send := range map[string]func(*stageDController) error{
+			"before a slice": func(c *stageDController) error { return c.beforeSlice(delta) },
+			"after a slice":  func(c *stageDController) error { return c.afterSlice(delta) },
+			"between slices": func(c *stageDController) error { // as the cadence does
+				c.mu.Lock()
+				defer c.mu.Unlock()
+				c.markHeartbeatLostLocked(c.sendHeartbeatLocked(c.seq + 1))
+				return c.heartbeatTerminationLocked()
+			},
+		} {
+			t.Run(reason+"/"+sender, onTestClock(func(t *testing.T) {
+				gateway := stageDStreamingGateway(t, func(request *http.Request) (*http.Response, error) {
+					if reason == "" {
+						return nil, errors.New("no answer")
+					}
+					return &http.Response{
+						StatusCode: 409, Header: make(http.Header), Request: request,
+						Body: io.NopCloser(bytes.NewReader(enclaveStageDFixture(t, "rejection_"+reason+".json"))),
+					}, nil
+				})
+				controller := newStageDController(
+					t.Context(), gateway, stageDStreamingAuthorization(), nil, nil,
+					stageDConfig{heartbeatBudget: time.Second}, time.Now(), "anthropic/test", 0,
+				)
+				if end := controller.termination(); end != nil {
+					t.Fatalf("ended before its heartbeat: %+v", end)
+				}
+				for asked, ended := range []error{send(controller), controller.beforeSlice(delta), controller.termination()} {
+					var end *adapter.ControlledTermination
+					if !errors.As(ended, &end) || *end != want {
+						t.Errorf("answer %d: %+v, want %+v", asked, ended, want)
+					}
+				}
+			}))
+		}
+	}
+}
+
 func TestServeStreamingStageDPreHeaderWaitsForHeartbeatAcceptance(t *testing.T) {
 	t.Setenv("QUILL_USAGE_HEARTBEAT", "on")
 	t.Setenv("QUILL_TERMINATE_AT_CAP", "off")

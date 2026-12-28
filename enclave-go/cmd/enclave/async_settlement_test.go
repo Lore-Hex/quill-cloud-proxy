@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/ed25519"
 	"encoding/base64"
@@ -10,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -307,6 +309,7 @@ type cutStreamCounts struct {
 
 type cutStreamCase struct {
 	name, route, reason string
+	refused             string // why the control plane refuses the third heartbeat, if not stale_seq
 	limit               int    // the request's max_tokens
 	started             string // the usage in Claude's message_start
 	reported            string // by the provider, after the first piece
@@ -328,6 +331,8 @@ func TestCutStreamReportsTheUsageOfItsSettlement(t *testing.T) {
 		{name: "heartbeat", route: "responses", reason: "heartbeat_lost", settlement: settled, want: cutStreamCounts{input: 1, output: 512, reasoning: 64, estimated: true}, wantCost: 99},
 		{name: "chat cap", route: "chat.completions", reason: "cap_reached", settlement: settled, want: metered, wantCost: 99},
 		{name: "chat heartbeat", route: "chat.completions", reason: "heartbeat_lost", settlement: settled, want: cutStreamCounts{input: 1, output: 512, reasoning: 64, estimated: true}, wantCost: 99},
+		{name: "heartbeat over the limit", route: "responses", reason: "cap_reached", refused: "usage_exceeds_cap", settlement: settled, want: cutStreamCounts{input: 1, output: 512, reasoning: 64, estimated: true}, wantCost: 99},
+		{name: "chat heartbeat over the limit", route: "chat.completions", reason: "cap_reached", refused: "usage_exceeds_cap", settlement: settled, want: cutStreamCounts{input: 1, output: 512, reasoning: 64, estimated: true}, wantCost: 99},
 		{name: "no cost", route: "responses", reason: "cap_reached", settlement: `{"data":{"settled":true}}`, want: metered},
 		{name: "refused settlement", route: "responses", reason: "cap_reached", want: metered},
 		{name: "exact counts and no cost", route: "responses", reason: "cap_reached", settlement: `{"data":{"settled":true}}`,
@@ -419,7 +424,8 @@ func cutStreamUsage(t *testing.T, tc cutStreamCase) (usage, submitted map[string
 	authorized := asyncStreamAuthorizationOf(t, tc.route, provider, model)
 	authorized["stage_d"] = map[string]any{"eligible": true}
 	authorized["cap_micro"] = 150 // a token costs a micro-dollar: two pieces, not three
-	if tc.reason == "heartbeat_lost" {
+	refused := cmp.Or(tc.refused, "stale_seq")
+	if tc.reason == "heartbeat_lost" || tc.refused != "" {
 		authorized["cap_micro"] = 1000
 	}
 	authorized["candidate_prices"] = []any{map[string]any{
@@ -434,7 +440,7 @@ func cutStreamUsage(t *testing.T, tc cutStreamCase) (usage, submitted map[string
 		case strings.HasSuffix(r.URL.Path, "/heartbeat"):
 			if heartbeats++; heartbeats > 2 { // one before the stream, one at 256 tokens
 				w.WriteHeader(http.StatusConflict)
-				_, _ = w.Write(enclaveStageDFixture(t, "rejection_stale_seq.json"))
+				_, _ = w.Write(enclaveStageDFixture(t, "rejection_"+refused+".json"))
 				return
 			}
 			_, _ = fmt.Fprintf(w, `{"accepted":true,"seq":%d,"expires_at_ms":1999999999999,"cap_micro":%d,"running_micro":0}`, heartbeats, authorized["cap_micro"])
@@ -498,20 +504,33 @@ func cutStreamUsage(t *testing.T, tc cutStreamCase) (usage, submitted map[string
 	if settlements != 1 || !strings.Contains(wire, `"tr_finish_reason":"`+tc.reason+`"`) {
 		t.Fatalf("%d settlements: %s", settlements, wire)
 	}
-	var settled []any // the cost in each settlement event of a Responses stream
+	var ended []string // what the client is told of why the text ends
+	var settled []any  // the cost in each settlement event of a Responses stream
 	for _, line := range strings.Split(wire, "\n") {
 		var event struct {
 			Type     string         `json:"type"`
 			Usage    map[string]any `json:"usage"`
 			Response struct {
-				Usage map[string]any `json:"usage"`
+				Usage             map[string]any `json:"usage"`
+				IncompleteDetails struct {
+					Reason string `json:"reason"`
+				} `json:"incomplete_details"`
 			} `json:"response"`
+			Choices []struct {
+				FinishReason string `json:"finish_reason"`
+			} `json:"choices"`
 		}
 		if json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &event) != nil {
 			continue
 		}
+		for _, choice := range event.Choices {
+			if choice.FinishReason != "" {
+				ended = append(ended, choice.FinishReason)
+			}
+		}
 		switch {
 		case event.Type == "response.incomplete":
+			ended = append(ended, event.Response.IncompleteDetails.Reason)
 			usage = event.Response.Usage
 		case event.Type == "" && event.Usage != nil:
 			usage = event.Usage
@@ -521,6 +540,11 @@ func cutStreamUsage(t *testing.T, tc cutStreamCase) (usage, submitted map[string
 	}
 	if async := gateway.AsyncSettlementNegotiated(auth) && tc.route == "responses"; async && (len(settled) != 1 || settled[0] != usage["cost_microdollars"]) || !async && len(settled) != 0 {
 		t.Errorf("settlement events with the costs %v, and the last event says %v", settled, usage["cost_microdollars"])
+	}
+	want := map[string]string{"chat.completions cap_reached": "length", "responses cap_reached": "max_output_tokens",
+		"chat.completions heartbeat_lost": "stop", "responses heartbeat_lost": "server_error"}[tc.route+" "+tc.reason]
+	if !slices.Equal(ended, []string{want}) {
+		t.Errorf("the text ends for %q, want %q", ended, want)
 	}
 	return usage, submitted
 }
