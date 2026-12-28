@@ -14,7 +14,7 @@
 #   - api-asia-northeast1.quillrouter.com    CNAME → api.quillrouter.com.
 #   - api-asia-southeast1.quillrouter.com    CNAME → api.quillrouter.com.
 #   - api-southamerica-east1 is intentionally NOT repaired here. The São Paulo
-#     enclave region is retired; see tools/dns/README.md for stale-A cleanup.
+#     enclave region is retired.
 #
 # Plus apex NS list needs all 6 nameservers so Cloud-DNS-cached
 # resolvers can rotate to Cloudflare during a Cloud DNS outage.

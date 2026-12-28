@@ -551,7 +551,7 @@ jobs:
         with:
           version: "0.13.4"
       - *attestation-dependencies
-      - name: Validate import and signer policies with mocked AWS
+      - name: Validate import and signer policies and DNS records with mocked clouds
         if: matrix.part == 'rollout'
         working-directory: tools/aws-secrets
         timeout-minutes: 10
@@ -571,6 +571,13 @@ jobs:
           )
           export PATH="$RUNNER_TEMP/terraform-bin:$PATH"
           export TF_DATA_DIR="$RUNNER_TEMP/aws-secret-policy-data"
+          terraform fmt -check -recursive
+          terraform init -backend=false -input=false -lockfile=readonly
+          terraform validate -no-color
+          terraform test -no-color
+          # The hand-applied DNS records, planned with a mocked Google provider.
+          cd ../dns
+          export TF_DATA_DIR="$RUNNER_TEMP/dns-records-data"
           terraform fmt -check -recursive
           terraform init -backend=false -input=false -lockfile=readonly
           terraform validate -no-color

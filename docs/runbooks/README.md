@@ -216,10 +216,11 @@ lists pinned in `tools/test_rollout_safety.py`
 (`test_gcp_rollout_inventory_matches_deployed_regions`). That commit redeploys
 the scheduled reconciler and runs a full deploy; from then on the reconciler
 also publishes the region's VMs in `api.trustedrouter.com`, and
-`tools/check-public-tls.py` watches its certificate. Drop the region
-from `quill_cold_region_aliases` in `tools/dns/main.tf` in the same commit, or
-Terraform would try to put the cold CNAME back; `tools/test_rollout_safety.py`
-fails until you do.
+`tools/check-public-tls.py` watches its certificate. `tools/dns` reads the
+same inventory, so from this commit it no longer declares the region's cold
+CNAME. Do not apply that module between the region's first rollout and this
+commit: Terraform would try to create the CNAME again, and Cloud DNS refuses
+that beside the reconciler's A record, so the apply fails.
 
 ## Catalog
 
