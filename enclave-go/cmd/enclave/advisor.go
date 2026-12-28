@@ -917,7 +917,8 @@ func serveAdvisorStreaming(
 			requestStarted,
 			req.Metadata,
 		)
-		if failOrchestration(chunkW, err, config.HidePublicMetadata) {
+		// As in a whole reply, the time may be up since then.
+		if failOrchestration(chunkW, advisorRequestError(ctx, err), config.HidePublicMetadata) {
 			return
 		}
 		if config.HidePublicMetadata {

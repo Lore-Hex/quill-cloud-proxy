@@ -619,6 +619,26 @@ func TestRunsSayOnResponsesThatTheirTimeIsUp(t *testing.T) {
 	}
 }
 
+// The time of a run can end while the hold of a partner's model is given back. Then a
+// stream says that, as a whole reply does, and not why the run failed before.
+func TestRunsSayTheSameIfTheirTimeEndsAfterTheyFailed(t *testing.T) {
+	limit := advisorRequestTimeout
+	advisorRequestTimeout = time.Minute
+	t.Cleanup(func() { advisorRequestTimeout = limit })
+	onTestClock(func(t *testing.T) {
+		for _, stream := range []bool{false, true} {
+			// No bill is taken: those of the worker and of two fallbacks, until second 54.
+			plane := &runPlane{runTerms: runTerms{unpaid: "all", refunds: 9 * time.Second}}
+			began := time.Now()
+			raw := runRequests(t, plane, &runProvider{runScript: runScript{pause: 18 * time.Second}}, "/v1/responses", responsesBody(runPartner, stream))
+			got, took := readResponses(t, raw), time.Since(began)
+			if took != 63*time.Second || got.fault["status"] != 504.0 || got.fault["message"] != "advisor request deadline exceeded" || stream && got.comments != 4 {
+				t.Errorf("stream=%t: the answer after %s, with %d comments, is %v", stream, took, got.comments, got.fault)
+			}
+		}
+	})(t)
+}
+
 // A run gives a long answer in more deltas than one, for the relay and the encoder
 // behind it read no line without a limit. It cuts only between two letters, and what
 // a client puts together is the answer.
