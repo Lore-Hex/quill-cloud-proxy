@@ -841,12 +841,11 @@ func TestSealedItemCopyForRetryKeepsTheMark(t *testing.T) {
 	}
 }
 
-// TestSealedItemAuthorizeNegotiatesNoAsyncOrShadowSettlement: a sealed
-// authorize asks for neither the asynchronous nor the shadow settlement, and
-// its authorization binds no settlement ticket and retains no shadow
-// settlement even when the control plane offers them; the same calls
-// unmarked ask, bind and retain.
-func TestSealedItemAuthorizeNegotiatesNoAsyncOrShadowSettlement(t *testing.T) {
+// TestSealedItemAuthorizeNegotiatesNoAsyncSettlement: a sealed authorize does
+// not ask for asynchronous settlement, and its authorization binds no
+// settlement ticket even when the control plane offers one; the same call
+// unmarked asks and binds.
+func TestSealedItemAuthorizeNegotiatesNoAsyncSettlement(t *testing.T) {
 	const itemKey = "tr-batch:batch_x:3"
 	marked := WithSealedItem(context.Background(), "batch_x", 3)
 

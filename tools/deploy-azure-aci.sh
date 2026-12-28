@@ -1214,7 +1214,7 @@ phase_build() {
   # moves during a long build. A build whose source cannot be named does not
   # happen: under `set -e` a failed rev-parse stops here, before any mutation.
   # (tools/test_rollout_safety.py pins this exact assignment in every build
-  # script, so the shadow build revision is always supplied from git.)
+  # script, so the build revision is always supplied from git.)
   local SOURCE_REVISION
   SOURCE_REVISION=$(git -C "$REPO_ROOT" rev-parse HEAD)
   log "phase build: $ACR/$IMAGE_REPO:$IMAGE_TAG (linux/amd64, single-arch)"

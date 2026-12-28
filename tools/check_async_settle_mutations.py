@@ -11,7 +11,7 @@ root = Path(__file__).resolve().parents[1]
 work = Path(tempfile.mkdtemp(prefix="pr-e-mutations-", dir=os.environ.get("TMPDIR", "/tmp")))
 module = work / "enclave-go"
 shutil.copytree(root / "enclave-go", module)
-env = dict(os.environ, GOTOOLCHAIN="go1.24.13", GOFLAGS="-mod=mod",
+env = dict(os.environ, GOTOOLCHAIN="go1.26.12", GOFLAGS="-mod=mod",
            GOCACHE=os.environ.get("GOCACHE", "/tmp/pr-e-go-build"))
 source = "internal/trustedrouter/async_settlement.go"
 client = "internal/trustedrouter/client.go"
@@ -65,8 +65,12 @@ mutations = [
      "len(fields) != len(names)", "len(fields) < len(names)",
      "TestAsyncTicketClaimRules/extra_claim"),
     ("metadata-after-incomplete", "internal/adapter/responses.go",
-     'if err := writeSettlementMetadata(w, control, result, nil, true); err != nil {\n\t\t\t\treturn err\n\t\t\t}\n\t\t\t// Not before',
-     'if err := writeResponseEventSeq(w, &seq, "response.incomplete", map[string]any{"type": "response.incomplete", "response": response}); err != nil {\n\t\t\t\treturn err\n\t\t\t}\n\t\t\tif err := writeSettlementMetadata(w, control, result, nil, true); err != nil {\n\t\t\t\treturn err\n\t\t\t}\n\t\t\t// Not before',
+     'if err := writeSettlementMetadata(w, control, result, nil, true); err != nil {\n\t\t\t\treturn err\n\t\t\t}\n'
+     '\t\t\t// Not before: an asynchronous settlement fills the fields in just now.\n\t\t\tif len(usageFields) > 0 {\n\t\t\t\tresponse["usage"] = usageFields\n\t\t\t}\n'
+     '\t\t\tif err := writeResponseEventSeq(w, &seq, "response.incomplete", map[string]any{"type": "response.incomplete", "response": response}); err != nil {\n\t\t\t\treturn err\n\t\t\t}\n',
+     '\t\t\t// Not before: an asynchronous settlement fills the fields in just now.\n\t\t\tif len(usageFields) > 0 {\n\t\t\t\tresponse["usage"] = usageFields\n\t\t\t}\n'
+     '\t\t\tif err := writeResponseEventSeq(w, &seq, "response.incomplete", map[string]any{"type": "response.incomplete", "response": response}); err != nil {\n\t\t\t\treturn err\n\t\t\t}\n'
+     '\t\t\tif err := writeSettlementMetadata(w, control, result, nil, true); err != nil {\n\t\t\t\treturn err\n\t\t\t}\n',
      "TestAsyncStageDTerminalOrder/responses"),
     ("retry-finalized-duplicate", source,
      'if resp.StatusCode == http.StatusOK && a.Status == "duplicate" {',

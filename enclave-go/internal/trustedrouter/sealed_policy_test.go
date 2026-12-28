@@ -21,14 +21,16 @@ type sealedPolicyHeaders struct {
 const sealedPolicyReply = `{"data":{"authorization_id":"auth_1","workspace_id":"ws_1","api_key_hash":"key_1","model":"test/model","endpoint_id":"test/model@test/prepaid","provider":"test","usage_type":"Credits","limit_usage_type":"Credits","route_candidates":[],"settlement_mode":"async","settlement_ticket":"opaque","async_eligible":true}}`
 
 // sealedPolicyGateway is a client that negotiates asynchronous settlement and
-// a control plane that records the settlement mode of every request.
+// a control plane that records the settlement mode of every request. The
+// function it returns gives the one request sent since it was last called, and
+// fails the test when there was none, or a second one it would have hidden.
 func sealedPolicyGateway(t *testing.T) (*Client, func() sealedPolicyHeaders) {
 	t.Helper()
 	var mu sync.Mutex
-	var last sealedPolicyHeaders
+	var sent []sealedPolicyHeaders
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
-		last = sealedPolicyHeaders{path: r.URL.Path, asyncMode: r.Header.Get(asyncSettlementHeader)}
+		sent = append(sent, sealedPolicyHeaders{path: r.URL.Path, asyncMode: r.Header.Get(asyncSettlementHeader)})
 		mu.Unlock()
 		switch r.URL.Path {
 		case "/internal/gateway/authorize":
@@ -57,9 +59,15 @@ func sealedPolicyGateway(t *testing.T) (*Client, func() sealedPolicyHeaders) {
 	c.asyncNegotiate = true
 	c.asyncTicketKeys = map[string]asyncTicketKey{"kid": {}}
 	return c, func() sealedPolicyHeaders {
+		t.Helper()
 		mu.Lock()
 		defer mu.Unlock()
-		return last
+		if len(sent) != 1 {
+			t.Fatalf("%d requests since the last check, want 1: %+v", len(sent), sent)
+		}
+		only := sent[0]
+		sent = nil
+		return only
 	}
 }
 
@@ -214,12 +222,14 @@ func TestSealedPolicyAuthorizationMarkWithoutContextMark(t *testing.T) {
 		Provider:       anyProvider(),
 	}, "chat.completions")
 	assertSealedWithoutAsync(t, "marked AuthorizeWithRoute", sealedChat, err)
+	assertNoSettlementPolicyHeaders(t, "marked AuthorizeWithRoute", last())
 	sealedEmb, err := c.AuthorizeEmbeddings(marked, "bearer", &qtypes.EmbeddingRequest{
 		Model:          "test/embed",
 		IdempotencyKey: itemKey,
 		Provider:       anyProvider(),
 	}, 8)
 	assertSealedWithoutAsync(t, "marked AuthorizeEmbeddings", sealedEmb, err)
+	assertNoSettlementPolicyHeaders(t, "marked AuthorizeEmbeddings", last())
 
 	unmarkedStale := context.WithValue(context.Background(), asyncModeKey{}, "sync")
 	for _, tc := range []struct {
