@@ -25,6 +25,7 @@ import (
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/adapter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/billingv1"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/decide"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/llm"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/receipt"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
@@ -511,17 +512,20 @@ func readStream(t *testing.T, wire []byte) (events []string) {
 		var event map[string]any
 		decoder := json.NewDecoder(bytes.NewReader(data)) // a number stays as it is written
 		decoder.UseNumber()
-		if !valid || decoder.Decode(&event) != nil {
+		if !valid || !json.Valid(data) || decoder.Decode(&event) != nil || decide.CheckNoDuplicateKeys(data) != nil {
 			t.Fatalf("not an event: %q", raw)
 		}
 		if kind, _ := event["type"].(string); kind != string(name) {
 			t.Errorf("an event named %q says that it is %q", name, kind)
 		}
 		if strings.HasPrefix(string(name), "response.") {
-			if number++; fmt.Sprint(event["sequence_number"]) != strconv.Itoa(number) {
-				t.Errorf("event %d of the response says %v", number, event["sequence_number"])
+			if number++; event["sequence_number"] != json.Number(strconv.Itoa(number)) {
+				t.Errorf("event %d of the response says %#v", number, event["sequence_number"])
 			}
 			delete(event, "sequence_number")
+		}
+		if bytes.Contains(data, []byte("ID")) {
+			t.Errorf("an event says ID itself: %s", data)
 		}
 		text := streamID.ReplaceAllStringFunc(asJSON(t, event), func(found string) string {
 			if id = cmp.Or(id, found); id != found {

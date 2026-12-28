@@ -589,6 +589,7 @@ func (r *atEnd) Read(p []byte) (int, error) {
 func TestAStreamThatOnlyStopsEndsAsItsRefusedHeartbeatSays(t *testing.T) {
 	for _, route := range []string{"chat.completions", "responses"} {
 		for refused, reason := range map[string]string{"usage_exceeds_cap": "cap_reached", "stale_seq": "heartbeat_lost", "": ""} {
+			settlement := map[string]string{"cap_reached": "length cap_reached", "heartbeat_lost": "stop heartbeat_lost", "": "stop "}[reason]
 			t.Run(route+"/"+refused, onTestClock(func(t *testing.T) {
 				heartbeats := 0
 				gateway := stageDStreamingGateway(t, func(request *http.Request) (*http.Response, error) {
@@ -612,7 +613,7 @@ func TestAStreamThatOnlyStopsEndsAsItsRefusedHeartbeatSays(t *testing.T) {
 				var before []byte
 				control := &adapter.StreamControl{BeforeSlice: c.beforeSlice, AfterSlice: c.afterSlice, ObserveUsage: c.observeUsage,
 					Termination: c.termination, BeforeTerminal: func(s adapter.StreamTerminal) error {
-						settled, before = append(settled, s.TRFinishReason), bytes.Clone(out.Bytes())
+						settled, before = append(settled, s.FinishReason+" "+s.TRFinishReason), bytes.Clone(out.Bytes())
 						return s.Emit()
 					}}
 				var err error
@@ -624,9 +625,9 @@ func TestAStreamThatOnlyStopsEndsAsItsRefusedHeartbeatSays(t *testing.T) {
 				if err != nil || heartbeats != 2 {
 					t.Fatalf("%v after %d heartbeats: %s", err, heartbeats, out.String())
 				}
-				if !slices.Equal(settled, []string{reason}) || strings.Contains(string(before), "[DONE]") || strings.Contains(string(before), `"finish_reason":"`) ||
+				if !slices.Equal(settled, []string{settlement}) || strings.Contains(string(before), "[DONE]") || strings.Contains(string(before), `"finish_reason":"`) ||
 					strings.Contains(string(before), "response.incomplete") || strings.Contains(string(before), "response.completed") {
-					t.Errorf("settled for %q, want %q once, before the end: %s", settled, reason, before)
+					t.Errorf("settled for %q, want %q once, before the end: %s", settled, settlement, before)
 				}
 				holdStream(t, out.Bytes(), strings.TrimSpace(route+" that only stops "+reason), "model", nil, nil)
 			}))
