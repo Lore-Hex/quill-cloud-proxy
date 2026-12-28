@@ -114,7 +114,6 @@ type Client struct {
 	peanutTime           peanutClock
 	openAISafety         bool
 	auctionGrantsEnabled bool
-	asyncShadow          bool
 	asyncNegotiate       bool
 	asyncTicketKeys      map[string]asyncTicketKey
 	asyncClock           func() time.Time
@@ -258,7 +257,6 @@ func NewFromEnv() *Client {
 	baseURLs, configurationError := parseControlPlaneEndpoints(os.Getenv("TR_CONTROL_PLANE_BASE_URL"))
 	return &Client{
 		asyncNegotiate:     asyncFlag(nil),
-		asyncShadow:        shadowFlag(nil),
 		asyncTicketKeys:    asyncPublicKeys(nil),
 		baseURLs:           baseURLs,
 		configurationError: configurationError,
@@ -285,7 +283,6 @@ func NewFromBootstrap(boot *qtypes.BootstrapData) *Client {
 	}
 	return &Client{
 		asyncNegotiate:     asyncFlag(boot),
-		asyncShadow:        shadowFlag(boot),
 		asyncTicketKeys:    asyncPublicKeys(boot),
 		baseURLs:           baseURLs,
 		configurationError: configurationError,
@@ -304,7 +301,6 @@ func New(baseURL, internalToken string, httpc *http.Client) *Client {
 	baseURLs, configurationError := parseControlPlaneEndpoints(baseURL)
 	return &Client{
 		asyncNegotiate:     asyncFlag(nil),
-		asyncShadow:        shadowFlag(nil),
 		asyncTicketKeys:    asyncPublicKeys(nil),
 		baseURLs:           baseURLs,
 		configurationError: configurationError,
@@ -671,11 +667,6 @@ type Authorization struct {
 	async                                 *asyncAuthorization
 	hold                                  *holdState
 	auctionRun                            *AuctionGrantRun
-	shadowSettlement                      *shadowAuthorization
-	shadowBindingPresent                  bool
-	BillingShadowPolicy                   json.RawMessage       `json:"-"`
-	BillingShadowExclusion                json.RawMessage       `json:"-"`
-	BillingShadowBinding                  BillingSnapshotDigest `json:"billing_shadow_binding,omitempty"`
 	BillingSnapshotHash                   BillingSnapshotDigest `json:"billing_snapshot_hash,omitempty"`
 	AsyncEligible                         AsyncEligibility      `json:"async_eligible,omitempty"`
 	GenerationID                          string                `json:"generation_id,omitempty"`
@@ -948,7 +939,6 @@ func (e *ControlPlaneError) Error() string {
 }
 
 type Usage struct {
-	ShadowObservation ShadowObservation
 	RequestID         string
 	InputTokens       int
 	OutputTokens      int
@@ -1202,9 +1192,6 @@ func (c *Client) AuthorizeWithRoute(ctx context.Context, bearer string, req *qty
 	if !sealed && c.asyncNegotiate && asyncCohort(routeType) && len(c.asyncTicketKeys) > 0 {
 		ctx = context.WithValue(ctx, asyncModeKey{}, "async-v1")
 	}
-	if !sealed && c.asyncShadow && asyncCohort(routeType) {
-		ctx = context.WithValue(ctx, asyncModeKey{}, "async-v1")
-	}
 	decoded, controlPlaneEndpoint, err := c.authorizeAtDecodeSeam(ctx, lookupHash, body, spendLeaseRequestForChat(c.region, routeType, req))
 	if err != nil {
 		c.afterCredentialCheck(ctx, lookupHash, err)
@@ -1225,11 +1212,6 @@ func (c *Client) AuthorizeWithRoute(ctx context.Context, bearer string, req *qty
 	decoded.RouteType = routeType
 	if !sealed && !decoded.PeanutDelivery() && asyncCohort(routeType) {
 		c.bindAsyncAuthorization(decoded, req, routeType)
-	}
-	if !sealed && !decoded.PeanutDelivery() {
-		startupStart := c.recordStartupAdmissionStart(decoded, routeType)
-		c.retainShadowAuthorization(decoded, req, routeType)
-		startupStart.record(decoded.shadowSettlement != nil)
 	}
 	if err := keepUsableRoutes(ctx, decoded, req.FallbacksAllowed(), "/internal/gateway/authorize"); err != nil {
 		_ = c.Refund(ctx, decoded, err.StatusCode, err.Type, 0.001, nil)
@@ -1413,7 +1395,7 @@ func (c *Client) authorizeEmbeddingsWithRoute(ctx context.Context, bearer string
 	})
 	estimate.EstimatedInputTokens = int64(inputTokens)
 	estimate.MaxTokens = &maxTokens
-	negotiate := !sealed && allowAsync && routeType == "decide" && !c.asyncShadow && c.asyncNegotiate && len(c.asyncTicketKeys) > 0
+	negotiate := !sealed && allowAsync && routeType == "decide" && c.asyncNegotiate && len(c.asyncTicketKeys) > 0
 	if negotiate {
 		ctx = context.WithValue(ctx, asyncModeKey{}, "async-v1")
 	}
@@ -1432,11 +1414,6 @@ func (c *Client) authorizeEmbeddingsWithRoute(ctx context.Context, bearer string
 	decoded.RouteType = routeType
 	if negotiate {
 		c.bindAsyncAuthorization(decoded, &qtypes.OpenAIChatRequest{}, routeType)
-	}
-	if !sealed {
-		startupStart := c.recordStartupAdmissionStart(decoded, routeType)
-		c.retainShadowAuthorization(decoded, &qtypes.OpenAIChatRequest{}, routeType)
-		startupStart.record(decoded.shadowSettlement != nil)
 	}
 	fallbacks := req.Provider == nil || req.Provider.AllowFallbacks == nil || *req.Provider.AllowFallbacks
 	if err := keepUsableRoutes(ctx, decoded, fallbacks, "/internal/gateway/authorize"); err != nil {
@@ -1538,7 +1515,6 @@ func (c *Client) Settle(ctx context.Context, auth *Authorization, usage Usage) (
 				}
 			}()
 		}
-		ctx = c.withShadowHeader(ctx, auth, usage, "settle")
 	}
 	body, err := buildSettleBody(ctx, auth, usage)
 	if err != nil {
@@ -1732,9 +1708,6 @@ func (c *Client) refundDetailed(
 		// longer be charged. If no attempt comes, the hold ends with the
 		// control plane's expiry sweep.
 		return &SettleResult{}, nil
-	}
-	if !sealedRequest(ctx, auth) {
-		ctx = c.withShadowHeader(ctx, auth, Usage{}, "refund")
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -1954,15 +1927,8 @@ func (c *Client) postToControlPlaneWithBootAuth(
 			req.Header.Set("X-TR-OpenAI-Safety", "v1")
 		}
 		if !sealedRequest(ctx, nil) {
-			if c.asyncShadow && path == "/internal/gateway/authorize" && ctx.Value(rerankSyncKey{}) != true && ctx.Value(peanutAuthorizeKey{}) == nil {
-				req.Header.Set(shadowPolicyHeader, shadowPolicyV2)
-			}
 			if mode, _ := ctx.Value(asyncModeKey{}).(string); ctx.Value(rerankSyncKey{}) != true && (mode == "async-v1" || mode == "sync") && (path == "/internal/gateway/authorize" || path == "/internal/gateway/settle") {
 				req.Header.Set(asyncSettlementHeader, mode)
-			}
-			if header, _ := ctx.Value(shadowHeaderKey{}).(string); header != "" && (path == "/internal/gateway/settle" || path == "/internal/gateway/refund") {
-				req.Header.Del(asyncSettlementHeader)
-				req.Header.Set(shadowSettlementHeader, header)
 			}
 		}
 		if bootAuthHeader != "" {
@@ -2114,17 +2080,11 @@ func (c *Client) postJSONBytesWithBootAuthAtEndpoint(
 	if out == nil {
 		return selectedEndpoint, nil
 	}
-	// Optional shadow metadata observes the bytes consumed by the
-	// same decoder as the primary request.
 	var source io.Reader = resp.Body
 	var limited *io.LimitedReader
 	if sealedBilling {
 		limited = &io.LimitedReader{R: resp.Body, N: (1 << 20) + 1}
 		source = limited
-	}
-	if capture, ok := ctx.Value(shadowCaptureKey{}).(*shadowCapture); ok && !sealedRequest(ctx, nil) {
-		*capture = shadowCapture{}
-		source = io.TeeReader(source, capture)
 	}
 	dec := json.NewDecoder(source)
 	if err := dec.Decode(out); err != nil {

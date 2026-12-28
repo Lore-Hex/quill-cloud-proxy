@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -885,84 +884,6 @@ func TestSealedItemAuthorizeNegotiatesNoAsyncOrShadowSettlement(t *testing.T) {
 		defer mu.Unlock()
 		if !reflect.DeepEqual(modes, []string{"", "async-v1"}) {
 			t.Fatalf("settlement mode headers = %q, want none for the sealed authorize and async-v1 for the control", modes)
-		}
-	})
-
-	t.Run("shadow settlement", func(t *testing.T) {
-		setShadowRevision(t)
-		t.Setenv("TR_ASYNC_SETTLE_SHADOW", "on")
-		t.Setenv("TR_ASYNC_SETTLE_NEGOTIATE", "on")
-		t.Setenv("TR_ASYNC_SETTLE_TICKET_PUBLIC_KEYS", fixtureKeyring)
-		_, source := shadowAuth(t)
-		source.RouteType = "chat.completions"
-		var mu sync.Mutex
-		var modes []string
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			mu.Lock()
-			modes = append(modes, r.Header.Get(asyncSettlementHeader))
-			mu.Unlock()
-			_ = json.NewEncoder(w).Encode(map[string]any{"data": source})
-		}))
-		defer server.Close()
-		c := New(server.URL, "test", server.Client())
-
-		sealedAuth, err := c.AuthorizeWithRoute(marked, "test", &qtypes.OpenAIChatRequest{Model: source.Model, IdempotencyKey: itemKey, Provider: anyProvider()}, "chat.completions")
-		if err != nil {
-			t.Fatalf("marked AuthorizeWithRoute: %v", err)
-		}
-		if sealedAuth.shadowSettlement != nil || sealedAuth.async != nil {
-			t.Fatal("a sealed authorization retained a shadow settlement")
-		}
-		control, err := c.AuthorizeWithRoute(context.Background(), "test", &qtypes.OpenAIChatRequest{Model: source.Model, IdempotencyKey: itemKey, Provider: anyProvider()}, "chat.completions")
-		if err != nil {
-			t.Fatalf("unmarked AuthorizeWithRoute: %v", err)
-		}
-		if control.shadowSettlement == nil {
-			t.Fatal("control: the unmarked authorization did not retain the offered shadow settlement")
-		}
-		mu.Lock()
-		defer mu.Unlock()
-		if !reflect.DeepEqual(modes, []string{"", "async-v1"}) {
-			t.Fatalf("settlement mode headers = %q, want none for the sealed authorize and async-v1 for the control", modes)
-		}
-	})
-
-	t.Run("shadow settlement of an embeddings item", func(t *testing.T) {
-		old := ShadowBuildRevision
-		ShadowBuildRevision = strings.Repeat("a", 40)
-		t.Cleanup(func() { ShadowBuildRevision = old })
-		t.Setenv("TR_ASYNC_SETTLE_SHADOW", "on")
-		t.Setenv("TR_ASYNC_SETTLE_NEGOTIATE", "off")
-		a := v2Authorization(t, shadowV2Variants(t, "authorize_excluded")[0])
-		proof := v2String(t, a.BillingShadowExclusion)
-		parts := strings.Split(proof, ".")
-		raw, err := base64.RawURLEncoding.DecodeString(parts[1])
-		if err != nil {
-			t.Fatalf("decode exclusion claims: %v", err)
-		}
-		claims := v2Object(t, raw)
-		claims["requested_route"], _ = json.Marshal("embeddings")
-		raw, _ = canonicalShadow(claims)
-		parts[1] = base64.RawURLEncoding.EncodeToString(raw)
-		a.BillingShadowExclusion, _ = json.Marshal(strings.Join(parts, "."))
-		reply, _ := json.Marshal(map[string]any{"data": v2WireAuthorization(a)})
-		c := New("https://trustedrouter.com", "test", &http.Client{Transport: shadowV2Transport(func(*http.Request) (*http.Response, error) {
-			return v2Reply(string(reply)), nil
-		})})
-
-		sealedAuth, err := c.AuthorizeEmbeddings(marked, "key", &qtypes.EmbeddingRequest{Model: "fixture", IdempotencyKey: itemKey, Provider: anyProvider()}, 1)
-		if err != nil {
-			t.Fatalf("marked AuthorizeEmbeddings: %v", err)
-		}
-		if sealedAuth.shadowSettlement != nil {
-			t.Fatal("a sealed embeddings authorization retained a shadow settlement")
-		}
-		control, err := c.AuthorizeEmbeddings(context.Background(), "key", &qtypes.EmbeddingRequest{Model: "fixture", IdempotencyKey: itemKey, Provider: anyProvider()}, 1)
-		if err != nil {
-			t.Fatalf("unmarked AuthorizeEmbeddings: %v", err)
-		}
-		if control.shadowSettlement == nil {
-			t.Fatal("control: the unmarked embeddings authorization did not retain the offered shadow settlement")
 		}
 	})
 }

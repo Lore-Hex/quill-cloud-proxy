@@ -102,7 +102,6 @@ func serveSpeech(ctx context.Context, conn io.Writer, raw []byte, gateway *trust
 	if !spec.Music() {
 		disconnected = cancelOnClientDisconnect(generationCtx, cancelGeneration, conn).Load
 	}
-	authorization.RecordShadowInvocation(authorization.EndpointID, authorization.Provider)
 	result, err := speechProviderGateway.Generate(generationCtx, req)
 	if disconnected() {
 		refund(499, "client_closed")

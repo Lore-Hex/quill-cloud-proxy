@@ -83,7 +83,6 @@ TOOLCHAIN_LITERALS = [
     ("tools/check_async_settle_mutations.py", 'GOTOOLCHAIN="go1.24.13"'),
     ("enclave-go/internal/speculation/testdata/eligibility_mutations.py", 'GOTOOLCHAIN="go1.24.13"'),
     ("enclave-go/internal/shadowcoord/testdata/mutate.py", 'GOTOOLCHAIN="go1.24.13"'),
-    ("enclave-go/internal/trustedrouter/testdata/async_live_main/source.txt", "GOTOOLCHAIN=go1.24.13"),
 ]
 IMAGE_LITERALS = [
     (name, image.rsplit("/", 1)[-1]) for (name, stage), image in STAGE_PINS.items()

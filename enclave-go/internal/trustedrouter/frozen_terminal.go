@@ -37,7 +37,7 @@ func (t FrozenTerminal) ForSealedItem() bool { return t.sealed }
 var errNilClient = errors.New("trustedrouter: nil client")
 
 // FreezeSettle freezes the settle Settle would send for auth and usage without
-// async or shadow settlement. The request log id and client context are read
+// async settlement. The request log id and client context are read
 // from ctx.
 func (c *Client) FreezeSettle(ctx context.Context, auth *Authorization, usage Usage) (*FrozenTerminal, error) {
 	if auth == nil {
@@ -126,7 +126,7 @@ func (c *Client) FreezeRefund(
 // PostFrozenTerminal sends t with the policy of the original send. A settle at a
 // known authority for a named authorization is retried within
 // settlementRetryBudget, every attempt at that authority; a refund is sent once
-// with its own deadline, whatever has happened to ctx. Async and shadow
+// with its own deadline, whatever has happened to ctx. Async
 // settlement headers are never sent: a replay carries only its frozen bytes.
 func (c *Client) PostFrozenTerminal(ctx context.Context, t FrozenTerminal) (*SettleResult, error) {
 	if c == nil {
@@ -154,7 +154,6 @@ func (c *Client) PostFrozenTerminal(ctx context.Context, t FrozenTerminal) (*Set
 		return nil, sealedRouteUnavailableError(t.Path)
 	}
 	ctx = context.WithValue(ctx, asyncModeKey{}, "")
-	ctx = context.WithValue(ctx, shadowHeaderKey{}, "")
 	switch t.Path {
 	case settlePath:
 		if t.sealed {

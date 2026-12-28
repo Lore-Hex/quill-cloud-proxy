@@ -202,7 +202,6 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	startupAt := time.Now()
 	speculationMode, modeErr := shadowobserve.ParseMode(os.Getenv("QUILL_SPECULATIVE_PROVIDER_MODE"))
 	if modeErr != nil {
 		fmt.Fprintln(os.Stderr, modeErr)
@@ -211,7 +210,7 @@ func main() {
 	if privatemode.ProxyEntrypoint() {
 		return
 	}
-	launchFD, launchFDPresent := trustedrouter.CaptureShadowV2LaunchDescriptor()
+	fmt.Fprintf(os.Stderr, "enclave.build revision=%q\n", trustedrouter.BuildRevision)
 	ctx, stop := signal.NotifyContext(
 		context.Background(),
 		os.Interrupt,
@@ -688,20 +687,13 @@ func main() {
 		fmt.Fprintln(os.Stderr, "enclave.growth_source_identity_unavailable")
 		os.Exit(1)
 	}
-	startupHarness, servingErr := serveWithShadowV2Startup(withOnGraceEnd(ctx, privatemodeLife.stop), listener, startupAt, launchFD, launchFDPresent, boot, trGateway, func() (string, []byte) {
-		if cached := receiptAttestationCache.Load(); cached != nil {
-			return cached.kind, cached.document
-		}
-		return "", nil
-	}, func(requestContext context.Context, conn net.Conn) {
+	servingErr := serveUntilCanceled(withOnGraceEnd(ctx, privatemodeLife.stop), listener, func(requestContext context.Context, conn net.Conn) {
 		serveOne(requestContext, conn, registry, br, tlsServer, deviceBlob, trGateway, byokSecrets)
 	})
 	stopGrowth()
 	err = servingErr
 	if trGateway.Enabled() {
-		flushStarted := time.Now()
 		flushSettlements(settlementRetries, settleOutbox, 3*time.Second, 5*time.Second)
-		startupHarness.RecordShutdownWait(flushStarted, time.Now())
 	}
 	// In shadow, the closure of this boot's facts: begun at the signal, it
 	// ends within the drain's own budget.
@@ -2230,7 +2222,6 @@ func serveResponsesNonStreaming(
 		}
 	}
 	outputForUsage := adapter.ResponsesOutputForUsage(result)
-	usageAvailableAt := time.Now()
 	inputTokens, outputTokens, usageEstimated := tokensForSettlement(
 		result,
 		trustedrouter.EstimateInputTokens(req),
@@ -2288,7 +2279,6 @@ func serveResponsesNonStreaming(
 	}
 	applyUsageAttribution(&usage, req)
 	applyCacheUsage(&usage, result)
-	usage.ShadowObservation.AvailableAt = usageAvailableAt
 	settlement, err := settleForUsageResponse(ctx, trGateway, authorization, secretCache, usage, req, originalInput, outputForUsage, requestLogID)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "enclave.responses_settle_failed model=%q err=%v\n", req.Model, settleFailureText(ctx, authorization, err))
@@ -2355,7 +2345,6 @@ func serveChatNonStreaming(
 		writeUpstreamError(conn, "chat.completions", err, authorization)
 		return
 	}
-	usageAvailableAt := time.Now()
 	inputTokens, outputTokens, usageEstimated := tokensForSettlement(
 		result,
 		trustedrouter.EstimateInputTokens(req),
@@ -2408,7 +2397,6 @@ func serveChatNonStreaming(
 	}
 	applyUsageAttribution(&usage, req)
 	applyCacheUsage(&usage, result)
-	usage.ShadowObservation.AvailableAt = usageAvailableAt
 	settlement, err := settleForUsageResponse(ctx, trGateway, authorization, secretCache, usage, req, originalInput, result.Text, requestLogID)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "enclave.chat_settle_failed model=%q err=%v\n", req.Model, settleFailureText(ctx, authorization, err))
@@ -2636,7 +2624,6 @@ func serveStreaming(
 	chargeAuth := authorization
 	var paidPeanut *trustedrouter.SettleResult
 	settleStream := func(settleCtx context.Context, result adapter.StreamResult) (*trustedrouter.SettleResult, trustedrouter.Usage, error) {
-		usageAvailableAt := time.Now()
 		inputTokens, outputTokens, usageEstimated := tokensForSettlement(
 			result, trustedrouter.EstimateInputTokens(req),
 			trustedrouter.EstimateOutputTokens(adapter.ResponsesOutputForUsage(result)),
@@ -2658,7 +2645,6 @@ func serveStreaming(
 		}
 		applyUsageAttribution(&usage, req)
 		applyCacheUsage(&usage, result)
-		usage.ShadowObservation.AvailableAt = usageAvailableAt
 		if joinPayment != nil {
 			chargeAuth = joinPayment()
 			if !chargeAuth.CoversPeanutUsage(usage) {
@@ -3173,7 +3159,6 @@ func serveMessages(
 			writeUpstreamError(conn, "messages", err, authorization)
 			return
 		}
-		usageAvailableAt := time.Now()
 		inputTokens, outputTokens, usageEstimated := tokensForSettlement(
 			result,
 			trustedrouter.EstimateInputTokens(req),
@@ -3212,7 +3197,6 @@ func serveMessages(
 		applyUsageAttribution(&usage, req)
 		applyCacheUsage(&usage, result)
 		applyClaudeSearch(&usage, req, result)
-		usage.ShadowObservation.AvailableAt = usageAvailableAt
 		settlement, err := settleForUsageResponse(ctx, trGateway, authorization, byokSecrets, usage, req, native.Messages, result.Text, requestLogID)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "enclave.messages_settle_failed model=%q err=%v\n", req.Model, settleFailureText(ctx, authorization, err))
@@ -3267,7 +3251,6 @@ func serveMessages(
 	statsW := newStreamStatsWriter(chunkW)
 
 	settleStream := func(settleCtx context.Context, result adapter.StreamResult) (*trustedrouter.SettleResult, trustedrouter.Usage) {
-		usageAvailableAt := time.Now()
 		inputTokens, outputTokens, usageEstimated := tokensForSettlement(
 			result,
 			trustedrouter.EstimateInputTokens(req),
@@ -3294,7 +3277,6 @@ func serveMessages(
 		applyUsageAttribution(&usage, req)
 		applyCacheUsage(&usage, result)
 		applyClaudeSearch(&usage, req, result)
-		usage.ShadowObservation.AvailableAt = usageAvailableAt
 		settlement, err := settleAndBroadcast(settleCtx, trGateway, authorization, byokSecrets, usage, req, native.Messages, result.Text)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "enclave.messages_stream_settle_failed request_log_id=%q request_id=%q model=%q err=%v\n", requestLogID, messageID, req.Model, settleFailureText(ctx, authorization, err))
@@ -3401,11 +3383,6 @@ func resolvedModelForRequest(req *types.OpenAIChatRequest, options []llm.InvokeO
 // fields are visibility metadata; PriceTierInputTokens is a private billing
 // basis that the control plane admits only for a pinned provider contract.
 func applyCacheUsage(usage *trustedrouter.Usage, result adapter.StreamResult) {
-	providerTier := ""
-	if result.Usage != nil {
-		providerTier = result.Usage.ServiceTier
-	}
-	usage.ShadowObservation = trustedrouter.ObserveShadowUsage(result.Usage != nil, providerTier)
 	if result.Usage == nil {
 		return
 	}

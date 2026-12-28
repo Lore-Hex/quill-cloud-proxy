@@ -415,7 +415,7 @@ func TestMainStartsTheOutboxAfterTheSignerAndBeforeServing(t *testing.T) {
 			name = fun.Sel.Name
 		}
 		switch name {
-		case "prepareSettleOutbox", "declareStageDBootCapabilities", "startSettleOutbox", "startSettleOutboxSweeper", "SetOutbox", "initializeReceiptSignerWithSpendLease", "serveWithShadowV2Startup":
+		case "prepareSettleOutbox", "declareStageDBootCapabilities", "startSettleOutbox", "startSettleOutboxSweeper", "SetOutbox", "initializeReceiptSignerWithSpendLease", "serveUntilCanceled":
 			positions[name] = append(positions[name], call.Pos())
 		}
 		if name == "startSettleOutbox" {
@@ -440,7 +440,7 @@ func TestMainStartsTheOutboxAfterTheSignerAndBeforeServing(t *testing.T) {
 		}
 		return true
 	})
-	for _, name := range []string{"batchIdentity", "copies", "prepareSettleOutbox", "declareStageDBootCapabilities", "startSettleOutbox", "startSettleOutboxSweeper", "SetOutbox", "initializeReceiptSignerWithSpendLease", "serveWithShadowV2Startup"} {
+	for _, name := range []string{"batchIdentity", "copies", "prepareSettleOutbox", "declareStageDBootCapabilities", "startSettleOutbox", "startSettleOutboxSweeper", "SetOutbox", "initializeReceiptSignerWithSpendLease", "serveUntilCanceled"} {
 		if len(positions[name]) != 1 {
 			t.Fatalf("%s called %d times in main, want 1", name, len(positions[name]))
 		}
@@ -448,7 +448,7 @@ func TestMainStartsTheOutboxAfterTheSignerAndBeforeServing(t *testing.T) {
 	line := func(name string) int { return fset.Position(positions[name][0]).Line }
 	// The plan is resolved before the declaration (which reads it), the
 	// writer starts after the signer and before serving.
-	if !(line("batchIdentity") < line("copies") && line("copies") < line("startSettleOutbox") && line("prepareSettleOutbox") < line("declareStageDBootCapabilities") && line("initializeReceiptSignerWithSpendLease") < line("startSettleOutbox") && line("startSettleOutbox") < line("SetOutbox") && line("SetOutbox") < line("serveWithShadowV2Startup")) {
-		t.Fatalf("order: Batch identity %d, prepare %d, declare %d, signer %d, start %d, set %d, serve %d", line("batchIdentity"), line("prepareSettleOutbox"), line("declareStageDBootCapabilities"), line("initializeReceiptSignerWithSpendLease"), line("startSettleOutbox"), line("SetOutbox"), line("serveWithShadowV2Startup"))
+	if !(line("batchIdentity") < line("copies") && line("copies") < line("startSettleOutbox") && line("prepareSettleOutbox") < line("declareStageDBootCapabilities") && line("initializeReceiptSignerWithSpendLease") < line("startSettleOutbox") && line("startSettleOutbox") < line("SetOutbox") && line("SetOutbox") < line("serveUntilCanceled")) {
+		t.Fatalf("order: Batch identity %d, prepare %d, declare %d, signer %d, start %d, set %d, serve %d", line("batchIdentity"), line("prepareSettleOutbox"), line("declareStageDBootCapabilities"), line("initializeReceiptSignerWithSpendLease"), line("startSettleOutbox"), line("SetOutbox"), line("serveUntilCanceled"))
 	}
 }

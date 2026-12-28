@@ -1435,7 +1435,6 @@ func TestASettleOutOfTimeIsSavedWhenItsGatewayDies(t *testing.T) {
 			t.Setenv("QUILL_TERMINATE_AT_CAP", "off")
 			t.Setenv("QUILL_SETTLE_BEFORE_TERMINAL_MS", "60000")
 			t.Setenv("TR_ASYNC_SETTLE_NEGOTIATE", "on")
-			t.Setenv("TR_ASYNC_SETTLE_SHADOW", "off")
 			t.Setenv("TR_ASYNC_SETTLE_TICKET_PUBLIC_KEYS", `{"test":"router-fixture~`+base64.RawURLEncoding.EncodeToString(key.Public().(ed25519.PublicKey))+`"}`)
 
 			synctest.Test(t, func(t *testing.T) {

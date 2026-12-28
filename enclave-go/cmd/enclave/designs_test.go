@@ -83,7 +83,7 @@ func TestDesignPurchaseOnlyDeliversPaidArtifacts(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
 	}))
 	defer control.Close()
-	p, _ := design.NewJuice("supplier-fixture", shadowV2StreamTransport(func(r *http.Request) (*http.Response, error) {
+	p, _ := design.NewJuice("supplier-fixture", roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		resp := map[string]any{"id": "gen_test", "object": "generation", "external_reference": id, "client_user_id": id, "model": "juice-1", "status": "completed", "usage": map[string]int{"prompt_tokens": 10, "completion_tokens": 20, "images_generated": 1}}
 		if r.Method == "POST" {
 			submitCount++
