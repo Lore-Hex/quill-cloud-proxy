@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -76,11 +77,11 @@ func filterThinking(t *testing.T, parts []string) (visible, thinking string) {
 	return visible, thinking
 }
 
-// Every text of up to five of these pieces is split at its tags and nowhere else,
-// whole and in a stream. In lower case Ⱥ takes three bytes instead of two, and İ and
+// Every sequence of up to five of these pieces is split at its tags and nowhere else:
+// as a whole text, and as a stream that comes whole, by piece and by letter. In lower case Ⱥ takes three bytes instead of two, and İ and
 // the Kelvin sign take one instead of two and three.
 func TestThinkTagsSplitTextWithAnyLetters(t *testing.T) {
-	pieces := []string{"<think>", "</THINK>", "<thi", "nk>", "<", "abc", "é", "Ⱥ", "İ", "\u212A", "🎉"}
+	pieces := []string{"<thINk>", "</THink>", "<thi", "nk>", "<", "abc", "é", "Ⱥ", "İ", "\u212A", "🎉"}
 	var try func(parts []string)
 	try = func(parts []string) {
 		text := strings.Join(parts, "")
@@ -104,6 +105,37 @@ func TestThinkTagsSplitTextWithAnyLetters(t *testing.T) {
 		}
 	}
 	try(nil)
+}
+
+// A stream holds back only the bytes that may be the beginning of a tag: six of an
+// answer, and seven of a thought, which begins with - here.
+func TestAStreamHoldsBackOnlyWhatMayBeATag(t *testing.T) {
+	var out []string
+	filter := newFusionVisibleStreamFilter(
+		func(piece string) { out = append(out, piece) },
+		func(piece string) { out = append(out, "-"+piece) },
+	)
+	comesOut := func(want ...string) {
+		t.Helper()
+		if !slices.Equal(out, want) {
+			t.Errorf("%q comes out, want %q", out, want)
+		}
+		out = nil
+	}
+	filter.Write("abcdef")
+	comesOut()
+	filter.Write("g")
+	comesOut("a")
+	filter.Write("hi<ThInK")
+	comesOut("bcdefghi")
+	filter.Write(">xyz</tHiNk")
+	comesOut("-xyz")
+	filter.Write(">ok")
+	comesOut()
+	filter.Write("<think>12345678")
+	comesOut("ok", "-1")
+	filter.Flush()
+	comesOut("-2345678")
 }
 
 // finalInPieces lets the final model say its answer in these pieces.
