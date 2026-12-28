@@ -908,6 +908,20 @@ func TestHiddenOrchestrationClientInputErrorKeepsItsClass(t *testing.T) {
 	if got["model"] != hiddenOrchModel || got["provider"] != "trustedrouter" || got["endpoint"] != "" {
 		t.Fatalf("client input error event names the route: %#v", got)
 	}
+	// Neither does the error of a stream, whatever the failure came with. (A step of a
+	// public route is the control.)
+	rejected := &auctionClientInputError{err: &providerRequestIDError{requestID: "asked-7", err: &upstreamerror.Error{Status: 400, Body: `{"error":{"message":"private address","code":"address","param":"url"}}`}}}
+	for _, authorization := range []*trustedrouter.Authorization{hidden, {Provider: hiddenOrchProvider}} {
+		_, body := providerErrorBody(newOrchestrationCallError(withInvokeAttemptError(rejected, llm.InvokeOptions{Provider: hiddenOrchProvider}), "fusion.panel", req, authorization, nil, nil), nil)
+		metadata, _ := body["metadata"].(map[string]any)
+		if body["message"] != "invalid test input" || body["status"] != 400 {
+			t.Fatalf("the error is %#v", body)
+		}
+		if says := metadata["provider_name"] == hiddenOrchProvider && metadata["provider_request_id"] == "asked-7" && body["code"] == "address" && body["param"] == "url"; authorization != hidden && !says ||
+			authorization == hidden && (metadata != nil || body["code"] != nil || body["param"] != nil) {
+			t.Fatalf("hidden=%t: the error is %#v", authorization == hidden, body)
+		}
+	}
 	// Positive control: a provider failure on the same route is neutral.
 	if failed := event(hiddenOrchFailure("transport")); failed["provider_error_class"] != hiddenUpstreamErrorClass || failed["provider_error_detail"] != hiddenUpstreamErrorMessage {
 		t.Fatalf("provider failure event = %#v", failed)

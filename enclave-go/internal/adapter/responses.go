@@ -1564,14 +1564,12 @@ func TransformResponsesStreamControlled(
 				if deltaText == "" {
 					continue
 				}
-				blockIndex := getInt(dataJSON, "index")
-				if err := emitSemantic(StreamDelta{Type: "thinking_delta", Index: blockIndex, Text: deltaText}, func(slice string) error {
+				blockIndex, sent := getInt(dataJSON, "index"), 0
+				err := emitSemantic(StreamDelta{Type: "thinking_delta", Index: blockIndex, Text: deltaText}, func(slice string) error {
 					if err := startReasoning(); err != nil {
 						return err
 					}
-					if tb := thinkingByIndex[blockIndex]; tb != nil {
-						tb.Text += slice
-					}
+					sent += len(slice)
 					reasoningCaptured.WriteString(slice)
 					if control != nil && control.ExcludeReasoning {
 						return nil
@@ -1580,7 +1578,11 @@ func TransformResponsesStreamControlled(
 						"type": "response.reasoning_text.delta", "item_id": reasoningID,
 						"output_index": reasoningOutputIndex, "content_index": 0, "delta": slice,
 					})
-				}); err != nil {
+				})
+				if tb := thinkingByIndex[blockIndex]; tb != nil {
+					tb.Text += deltaText[:sent] // at once: a long delta has many slices
+				}
+				if err != nil {
 					var termination *ControlledTermination
 					if errors.As(err, &termination) {
 						return controlledFinish(termination)
@@ -1600,13 +1602,16 @@ func TransformResponsesStreamControlled(
 				}
 				deltaText := getString(delta, "partial_json")
 				_, _, events := responseToolWire(call.Name, meta)
-				if err := emitSemantic(StreamDelta{Type: "input_json_delta", Index: blockIndex, Text: deltaText}, func(slice string) error {
-					call.Arguments += slice
+				sent := 0
+				err := emitSemantic(StreamDelta{Type: "input_json_delta", Index: blockIndex, Text: deltaText}, func(slice string) error {
+					sent += len(slice)
 					return writeResponseEventSeq(w, &seq, events+"delta", map[string]any{
 						"type": events + "delta", "response_id": responseID,
 						"item_id": call.ID, "output_index": toolOutputIndexes[blockIndex], "delta": slice,
 					})
-				}); err != nil {
+				})
+				call.Arguments += deltaText[:sent] // at once: a long delta has many slices
+				if err != nil {
 					var termination *ControlledTermination
 					if errors.As(err, &termination) {
 						return controlledFinish(termination)

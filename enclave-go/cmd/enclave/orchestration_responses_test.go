@@ -571,6 +571,30 @@ func TestRunsFailResponsesLikeOneModel(t *testing.T) {
 	}
 }
 
+// A step that does not take what the client sent says so on a hidden route, too, but
+// not who serves it, also if it has a reply of somebody else that says why.
+func TestRunsDoNotSayWhoRejectsTheInput(t *testing.T) {
+	onTestClock(func(t *testing.T) {
+		ask := func(private, path, body string) string {
+			return runRequests(t, &runPlane{runTerms: runTerms{private: private}}, &runProvider{runScript: runScript{fails: "all", rejects: true}}, path, body)
+		}
+		for _, stream := range []bool{false, true} {
+			replies := ask("model/panel", "/v1/responses", responsesBody(runSynth, stream)) + ask("model/panel", "/v1/chat/completions", chatBody(runSynth, stream))
+			if strings.Contains(replies, "hidden") {
+				t.Errorf("stream=%t: it says what serves it: %s", stream, replies)
+			}
+		}
+		want := map[string]any{"status": 400.0, "message": "invalid test input", "type": "invalid_request_error", "source": "router", "code": nil, "param": nil}
+		if got := readResponses(t, ask("model/panel", "/v1/responses", responsesBody(runSynth, true))).fault; !reflect.DeepEqual(got, want) {
+			t.Errorf("another error:\n got: %v\nwant: %v", got, want)
+		}
+		public := readResponses(t, ask("", "/v1/responses", responsesBody(runSynth, true))).fault
+		if metadata, _ := public["metadata"].(map[string]any); public["code"] != "address" || metadata["provider_name"] != "public-provider" {
+			t.Errorf("on a public route it does not say all: %v", public)
+		}
+	})(t)
+}
+
 // When the time for an answer with advice is up, the stream says so, as the whole
 // reply does. That is no secret of a hidden model.
 func TestRunsSayOnResponsesThatTheirTimeIsUp(t *testing.T) {

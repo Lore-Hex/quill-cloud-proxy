@@ -154,6 +154,7 @@ type runScript struct {
 	fails    string        // the step or the model that does not succeed, or "all"
 	partly   bool          // it fails after 10 tokens of its answer
 	hangup   bool          // its provider ends the connection without a reply
+	rejects  bool          // it does not take what the client sent, and has a reply that says why
 }
 
 type runProvider struct {
@@ -208,6 +209,8 @@ func (p *runProvider) InvokeStreaming(ctx context.Context, req *types.OpenAIChat
 	var failure error = &upstreamerror.Error{Status: 429, Body: `{"error":{"message":"slow down","type":"rate_limit_error","code":"busy"}}`}
 	if p.hangup {
 		failure = fmt.Errorf("send the request: %w", io.EOF)
+	} else if p.rejects { // as on AWS, where the control plane fetches the images
+		failure = &auctionClientInputError{err: &upstreamerror.Error{Status: 400, Body: `{"error":{"message":"private address","code":"address","param":"url"}}`}}
 	}
 	failing := strings.Fields(p.fails)
 	fails := slices.Contains(failing, step) || slices.Contains(failing, req.Model) || p.fails == "all"
