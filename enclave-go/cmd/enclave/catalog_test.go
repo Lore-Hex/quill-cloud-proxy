@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -62,6 +64,91 @@ func TestServeOnePublicModelsFiltersImageOutputModalities(t *testing.T) {
 	body := httpBody(t, conn.writes.String())
 	if !strings.Contains(body, "image-only") || strings.Contains(body, "text-only") {
 		t.Fatalf("filtered model catalog = %s", body)
+	}
+}
+
+func TestServeOnePublicModelsFiltersOutputModalities(t *testing.T) {
+	// Space after the colon distinguishes an untouched body from one re-encoded
+	// by json.Marshal.
+	const catalog = `{"data": [` +
+		`{"id":"text-only","architecture":{"output_modalities":["text"]},"trustedrouter":{"standard":true}},` +
+		`{"id":"image-only","architecture":{"output_modalities":["image"]},"trustedrouter":{"standard":false}},` +
+		`{"id":"embeddings-only","architecture":{"output_modalities":["embeddings"]},"trustedrouter":{"standard":true}},` +
+		`{"id":"text-and-image","architecture":{"output_modalities":["text","image"]},"trustedrouter":{"standard":false}}` +
+		`]}`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.RequestURI() != "/v1/models" {
+			t.Errorf("unexpected control-plane request %s", r.URL.RequestURI())
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, catalog)
+	}))
+	defer server.Close()
+	gateway := trustedrouter.New(server.URL, "internal", server.Client())
+
+	modelIDs := func(body []byte) ([]string, json.RawMessage) {
+		t.Helper()
+		var envelope struct {
+			Data json.RawMessage `json:"data"`
+		}
+		if err := json.Unmarshal(body, &envelope); err != nil {
+			t.Fatalf("decode catalog %s: %v", body, err)
+		}
+		var rows []struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal(envelope.Data, &rows); err != nil {
+			t.Fatalf("decode catalog rows %s: %v", body, err)
+		}
+		ids := make([]string, len(rows))
+		for i, row := range rows {
+			ids[i] = row.ID
+		}
+		return ids, envelope.Data
+	}
+
+	resp, unfiltered := serveOneRequestText(t, gateway, "GET /v1/models HTTP/1.1\r\nHost: api.trustedrouter.com\r\n\r\n")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("unfiltered status = %d body = %s", resp.StatusCode, unfiltered)
+	}
+
+	all := []string{"text-only", "image-only", "embeddings-only", "text-and-image"}
+	for _, tc := range []struct {
+		target    string
+		want      []string
+		unchanged bool
+	}{
+		{"/v1/models", all, true},
+		{"/v1/models?output_modalities=", all, true},
+		{"/v1/models?output_modalities=text", []string{"text-only", "text-and-image"}, false},
+		{"/v1/models?output_modalities=text,embeddings", []string{"text-only", "embeddings-only", "text-and-image"}, false},
+		{"/v1/models?output_modalities=text&output_modalities=embeddings", []string{"text-only", "embeddings-only", "text-and-image"}, false},
+		{"/v1/models?output_modalities=TEXT,%20Embeddings", []string{"text-only", "embeddings-only", "text-and-image"}, false},
+		{"/v1/models?output_modalities=image", []string{"image-only", "text-and-image"}, false},
+		{"/v1/models?output_modalities=text,image", []string{"text-only", "image-only", "text-and-image"}, false},
+		{"/v1/models?output_modalities=all", all, true},
+		{"/v1/models?output_modalities=ALL", all, true},
+		{"/v1/models?output_modalities=text,all", all, true},
+		{"/v1/models?output_modalities=nope", []string{}, false},
+		{"/v1/models?output_modalities=text,nope", []string{"text-only", "text-and-image"}, false},
+		{"/v1/standard/models?output_modalities=all", []string{"text-only", "embeddings-only"}, false},
+	} {
+		resp, body := serveOneRequestText(t, gateway, "GET "+tc.target+" HTTP/1.1\r\nHost: api.trustedrouter.com\r\n\r\n")
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%q status = %d body = %s", tc.target, resp.StatusCode, body)
+		}
+		got, rawData := modelIDs(body)
+		if !slices.Equal(got, tc.want) {
+			t.Errorf("%q got %v, want %v: %s", tc.target, got, tc.want, body)
+		}
+		if len(tc.want) == 0 && !bytes.Equal(rawData, []byte("[]")) {
+			t.Errorf("%q data = %s, want []", tc.target, rawData)
+		}
+		if tc.unchanged && !bytes.Equal(body, unfiltered) {
+			t.Errorf("%q body changed:\ngot:  %s\nwant: %s", tc.target, body, unfiltered)
+		}
 	}
 }
 

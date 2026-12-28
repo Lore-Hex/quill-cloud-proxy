@@ -152,7 +152,13 @@ func publicModelsQueryHas(rawTarget, param, want string) bool {
 	return false
 }
 
+// filterPublicModelsByOutputModalities follows OpenRouter's output_modalities
+// filter: a row matches if it produces any requested modality, and "all"
+// disables filtering.
 func filterPublicModelsByOutputModalities(body []byte, rawTarget string) ([]byte, error) {
+	if publicModelsQueryHas(rawTarget, "output_modalities", "all") {
+		return body, nil
+	}
 	target, err := url.ParseRequestURI(rawTarget)
 	if err != nil {
 		return nil, fmt.Errorf("invalid catalog request target: %w", err)
@@ -186,19 +192,11 @@ func filterPublicModelsByOutputModalities(body []byte, rawTarget string) ([]byte
 		if err := json.Unmarshal(row, &shape); err != nil {
 			return nil, fmt.Errorf("decode model row: %w", err)
 		}
-		available := map[string]struct{}{}
 		for _, modality := range shape.Architecture.OutputModalities {
-			available[strings.ToLower(modality)] = struct{}{}
-		}
-		matches := true
-		for modality := range requested {
-			if _, ok := available[modality]; !ok {
-				matches = false
+			if _, ok := requested[strings.ToLower(modality)]; ok {
+				filtered = append(filtered, row)
 				break
 			}
-		}
-		if matches {
-			filtered = append(filtered, row)
 		}
 	}
 	envelope["data"], err = json.Marshal(filtered)
