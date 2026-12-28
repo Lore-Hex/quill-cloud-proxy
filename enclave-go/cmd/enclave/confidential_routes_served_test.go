@@ -72,7 +72,7 @@ func TestAConfidentialRequestGoesToTheAdmittedRoutes(t *testing.T) {
 func requestsGoToTheAdmittedRoutes(t *testing.T, level string) {
 	const (
 		tinfoil, maple = "tinfoil deepseek-v4-1-flash-1214", "maple deepseek-v4-1-flash-1214"
-		newRoute       = "chutes deepseek-ai/DeepSeek-V4.1-Flash-1214-TEE"
+		newRoute       = "chutes a-route/this-build-does-not-admit"
 		open           = "parasail parasail-deepseek"
 		qwen, openQwen = "privatemode qwen3-embedding-4b", "deepinfra Qwen/Qwen3-Embedding-4B"
 		nomic          = "tinfoil nomic-embed-text"
