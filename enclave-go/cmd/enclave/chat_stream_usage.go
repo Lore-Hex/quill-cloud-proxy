@@ -11,6 +11,10 @@ import (
 func annotateChatTerminalUsage(terminal adapter.StreamTerminal, settlement *trustedrouter.SettleResult, usage trustedrouter.Usage) {
 	annotateEstimatedTokenUsage(terminal.UsageFields, usage)
 	annotateStreamUsageCost(terminal.UsageFields, settlement)
+	if usage.FinishReason == "cap_reached" || usage.FinishReason == "heartbeat_lost" {
+		annotateCutUsage(terminal.UsageFields, settlement, usage)
+		return
+	}
 	if !settlement.HasCost() || terminal.UsageFields == nil {
 		return
 	}
@@ -21,11 +25,11 @@ func annotateChatTerminalUsage(terminal adapter.StreamTerminal, settlement *trus
 	terminal.UsageFields["usage_estimated"] = usage.UsageEstimated
 }
 
-// annotateCutResponsesUsage gives a Responses stream that the gateway itself has
-// cut off the counts that were submitted for settlement. If the control plane had
-// billed the stream's last heartbeat by then, and says for which counts, it is
-// those, so that they fit the cost.
-func annotateCutResponsesUsage(fields map[string]any, settlement *trustedrouter.SettleResult, usage trustedrouter.Usage) {
+// annotateCutUsage gives a stream that the gateway itself has cut off the counts
+// that were submitted for settlement. If the control plane had billed the
+// stream's last heartbeat by then, and says for which counts, it is those, so
+// that they fit the cost.
+func annotateCutUsage(fields map[string]any, settlement *trustedrouter.SettleResult, usage trustedrouter.Usage) {
 	if fields == nil {
 		return
 	}
@@ -34,15 +38,17 @@ func annotateCutResponsesUsage(fields map[string]any, settlement *trustedrouter.
 		prompt, cached, output, reasoning = settlement.InputTokens, settlement.CacheReadInputTokens, settlement.OutputTokens, settlement.ReasoningTokens
 		fields["usage_estimated"] = true // a heartbeat counts the bytes of the output
 	}
-	fields["input_tokens"] = prompt
-	fields["input_tokens_details"] = map[string]any{"cached_tokens": cached}
-	fields["output_tokens"] = output
-	fields["output_tokens_details"] = map[string]any{"reasoning_tokens": reasoning}
-	fields["total_tokens"] = prompt + output
+	in, out := "input_tokens", "output_tokens"
+	if usage.RouteType == "chat.completions" {
+		in, out = "prompt_tokens", "completion_tokens"
+	}
+	fields[in], fields[out], fields["total_tokens"] = prompt, output, prompt+output
+	fields[in+"_details"] = map[string]any{"cached_tokens": cached}
+	fields[out+"_details"] = map[string]any{"reasoning_tokens": reasoning}
 }
 
 func fullPromptTokens(usage trustedrouter.Usage) int {
-	if usage.UsageEstimated {
+	if usage.UsageEstimated && !usage.InputReported {
 		return usage.InputTokens
 	}
 	// Anthropic's count leaves out the cached tokens; an estimate does not.
