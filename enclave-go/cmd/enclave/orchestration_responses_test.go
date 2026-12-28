@@ -632,8 +632,11 @@ func TestRunsSayTheSameIfTheirTimeEndsAfterTheyFailed(t *testing.T) {
 			began := time.Now()
 			raw := runRequests(t, plane, &runProvider{runScript: runScript{pause: 18 * time.Second}}, "/v1/responses", responsesBody(runPartner, stream))
 			got, took := readResponses(t, raw), time.Since(began)
-			if took != 63*time.Second || got.fault["status"] != 504.0 || got.fault["message"] != "advisor request deadline exceeded" || stream && got.comments != 4 {
-				t.Errorf("stream=%t: the answer after %s, with %d comments, is %v", stream, took, got.comments, got.fault)
+			if took != 63*time.Second || got.fault["status"] != 504.0 || got.fault["message"] != "advisor request deadline exceeded" {
+				t.Errorf("stream=%t: the answer after %s is %v", stream, took, got.fault)
+			}
+			if stream && (got.comments != 4 || got.kinds() != "created in_progress failed") || !stream && got.status != 504 {
+				t.Errorf("stream=%t: the answer %d has %d comments and the events %q", stream, got.status, got.comments, got.kinds())
 			}
 		}
 	})(t)

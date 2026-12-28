@@ -101,11 +101,13 @@ they may take.
 HTTP 200 is not sent before authorization, route acceptance and any required
 initial usage heartbeat succeed. This preserves meaningful HTTP failures. It does
 not hold for streams that consist of several model calls: a web search (above) and
-the fusion, advisor, subagent and combo models. They send their status 200 first
-and tell a refusal or failure of a model call in the stream. On `/v1/responses`
-the fusion, advisor and combo models send the events of any other model:
-`response.created` at once, then the answer, or `response.failed` if there is
-none, and a comment every 15 seconds. Only a chat stream shows the steps between.
+the fusion, advisor, subagent and combo models. They send their status 200 before
+any model call and tell a refusal or failure of one in the stream. Only the hold
+for a whole run, which a partner's model has, comes first. On `/v1/responses` the
+fusion, advisor and combo models send the events of any other model:
+`response.created` at once, then the answer, and a comment every 15 seconds. The
+last event is `response.failed` if the run fails, also after a part of the answer:
+for example if its bill is refused. Only a chat stream shows the steps between.
 Legacy upstreams that do not signal acceptance still release headers on their
 first event. Keepalives cannot repair a failed TCP/TLS handshake or upload.
 
