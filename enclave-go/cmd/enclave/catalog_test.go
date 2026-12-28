@@ -72,9 +72,13 @@ func TestServeOnePublicModelsFiltersOutputModalities(t *testing.T) {
 	// by json.Marshal.
 	const catalog = `{"data": [` +
 		`{"id":"text-only","architecture":{"output_modalities":["text"]},"trustedrouter":{"standard":true}},` +
-		`{"id":"image-only","architecture":{"output_modalities":["image"]},"trustedrouter":{"standard":false}},` +
 		`{"id":"embeddings-only","architecture":{"output_modalities":["embeddings"]},"trustedrouter":{"standard":true}},` +
-		`{"id":"text-and-image","architecture":{"output_modalities":["text","image"]},"trustedrouter":{"standard":false}}` +
+		`{"id":"image-no-flags","architecture":{"output_modalities":["image"]},"trustedrouter":{"standard":false}},` +
+		`{"id":"image-byok-only","architecture":{"output_modalities":["image"]},"trustedrouter":{"standard":true,"prepaid_available":false,"byok_available":true}},` +
+		`{"id":"image-one-flag-false","architecture":{"output_modalities":["image"]},"trustedrouter":{"standard":false,"prepaid_available":false}},` +
+		`{"id":"image-no-route","architecture":{"output_modalities":["image"]},"trustedrouter":{"standard":true,"prepaid_available":false,"byok_available":false}},` +
+		`{"id":"text-and-image","architecture":{"output_modalities":["text","image"]},"trustedrouter":{"standard":false,"prepaid_available":true,"byok_available":false}},` +
+		`{"id":"text-and-image-no-route","architecture":{"output_modalities":["image","text"]},"trustedrouter":{"standard":false,"prepaid_available":false,"byok_available":false}}` +
 		`]}`
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.RequestURI() != "/v1/models" {
@@ -109,12 +113,10 @@ func TestServeOnePublicModelsFiltersOutputModalities(t *testing.T) {
 		return ids, envelope.Data
 	}
 
-	resp, unfiltered := serveOneRequestText(t, gateway, "GET /v1/models HTTP/1.1\r\nHost: api.trustedrouter.com\r\n\r\n")
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("unfiltered status = %d body = %s", resp.StatusCode, unfiltered)
+	all := []string{
+		"text-only", "embeddings-only", "image-no-flags", "image-byok-only",
+		"image-one-flag-false", "image-no-route", "text-and-image", "text-and-image-no-route",
 	}
-
-	all := []string{"text-only", "image-only", "embeddings-only", "text-and-image"}
 	for _, tc := range []struct {
 		target    string
 		want      []string
@@ -122,18 +124,20 @@ func TestServeOnePublicModelsFiltersOutputModalities(t *testing.T) {
 	}{
 		{"/v1/models", all, true},
 		{"/v1/models?output_modalities=", all, true},
-		{"/v1/models?output_modalities=text", []string{"text-only", "text-and-image"}, false},
-		{"/v1/models?output_modalities=text,embeddings", []string{"text-only", "embeddings-only", "text-and-image"}, false},
-		{"/v1/models?output_modalities=text&output_modalities=embeddings", []string{"text-only", "embeddings-only", "text-and-image"}, false},
-		{"/v1/models?output_modalities=TEXT,%20Embeddings", []string{"text-only", "embeddings-only", "text-and-image"}, false},
-		{"/v1/models?output_modalities=image", []string{"image-only", "text-and-image"}, false},
-		{"/v1/models?output_modalities=text,image", []string{"text-only", "image-only", "text-and-image"}, false},
+		{"/v1/models?output_modalities=text", []string{"text-only", "text-and-image", "text-and-image-no-route"}, false},
+		{"/v1/models?output_modalities=text,embeddings", []string{"text-only", "embeddings-only", "text-and-image", "text-and-image-no-route"}, false},
+		{"/v1/models?output_modalities=text&output_modalities=embeddings", []string{"text-only", "embeddings-only", "text-and-image", "text-and-image-no-route"}, false},
+		{"/v1/models?output_modalities=TEXT,%20Embeddings", []string{"text-only", "embeddings-only", "text-and-image", "text-and-image-no-route"}, false},
+		{"/v1/models?output_modalities=image", []string{"image-no-flags", "image-byok-only", "image-one-flag-false", "text-and-image"}, false},
+		{"/v1/models?output_modalities=text,image", []string{"text-only", "image-no-flags", "image-byok-only", "image-one-flag-false", "text-and-image", "text-and-image-no-route"}, false},
 		{"/v1/models?output_modalities=all", all, true},
 		{"/v1/models?output_modalities=ALL", all, true},
 		{"/v1/models?output_modalities=text,all", all, true},
 		{"/v1/models?output_modalities=nope", []string{}, false},
-		{"/v1/models?output_modalities=text,nope", []string{"text-only", "text-and-image"}, false},
-		{"/v1/standard/models?output_modalities=all", []string{"text-only", "embeddings-only"}, false},
+		{"/v1/models?output_modalities=text,nope", []string{"text-only", "text-and-image", "text-and-image-no-route"}, false},
+		{"/v1/models?output_modalities=image,nope", []string{"image-no-flags", "image-byok-only", "image-one-flag-false", "text-and-image"}, false},
+		{"/v1/standard/models?output_modalities=all", []string{"text-only", "embeddings-only", "image-byok-only", "image-no-route"}, false},
+		{"/v1/standard/models?output_modalities=text,image", []string{"text-only", "image-byok-only"}, false},
 	} {
 		resp, body := serveOneRequestText(t, gateway, "GET "+tc.target+" HTTP/1.1\r\nHost: api.trustedrouter.com\r\n\r\n")
 		if resp.StatusCode != http.StatusOK {
@@ -146,8 +150,8 @@ func TestServeOnePublicModelsFiltersOutputModalities(t *testing.T) {
 		if len(tc.want) == 0 && !bytes.Equal(rawData, []byte("[]")) {
 			t.Errorf("%q data = %s, want []", tc.target, rawData)
 		}
-		if tc.unchanged && !bytes.Equal(body, unfiltered) {
-			t.Errorf("%q body changed:\ngot:  %s\nwant: %s", tc.target, body, unfiltered)
+		if tc.unchanged && !bytes.Equal(body, []byte(catalog)) {
+			t.Errorf("%q body changed:\ngot:  %s\nwant: %s", tc.target, body, catalog)
 		}
 	}
 }
