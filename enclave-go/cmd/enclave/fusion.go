@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"strings"
@@ -2861,7 +2862,48 @@ func writeFusionStreamEvent(w io.Writer, requestID string, model string, created
 	return err
 }
 
+// maxDeltaText is the most that one delta of a chat stream says. JSON can make six
+// bytes of one, and thoughts are in their delta twice. So a delta always fits in
+// the longest line that the relay of /v1/responses reads. Tests lower it.
+var maxDeltaText = adapter.MaxSSEBlockBytes / 16
+
+// cutDeltaText returns what one delta says of text, and the rest. It cuts between
+// two letters.
+func cutDeltaText(text string) (first, rest string) {
+	if len(text) <= maxDeltaText {
+		return text, ""
+	}
+	end := maxDeltaText
+	for end > maxDeltaText-utf8.UTFMax && !utf8.RuneStart(text[end]) {
+		end--
+	}
+	return text[:end], text[end:]
+}
+
+// cutDelta returns delta, or the deltas to send for it if its text is too long.
+func cutDelta(delta map[string]any) (first, rest map[string]any) {
+	first = delta
+	for name, value := range delta {
+		text, _ := value.(string)
+		if len(text) <= maxDeltaText {
+			continue
+		}
+		if rest == nil {
+			first, rest = maps.Clone(delta), map[string]any{}
+		}
+		first[name], rest[name] = cutDeltaText(text)
+	}
+	return first, rest
+}
+
 func writeFusionStreamDelta(w io.Writer, requestID string, model string, created int64, delta map[string]any, finishReason string) error {
+	delta, rest := cutDelta(delta)
+	if rest != nil {
+		if err := writeFusionStreamDelta(w, requestID, model, created, delta, ""); err != nil {
+			return err
+		}
+		return writeFusionStreamDelta(w, requestID, model, created, rest, finishReason)
+	}
 	var finish any
 	if finishReason != "" {
 		finish = finishReason
@@ -2900,6 +2942,7 @@ func writeFusionStreamToolCalls(w io.Writer, requestID string, model string, cre
 		if id == "" {
 			id = fmt.Sprintf("call_%d", i+1)
 		}
+		arguments, rest := cutDeltaText(call.Arguments)
 		delta := map[string]any{
 			"tool_calls": []map[string]any{{
 				"index": i,
@@ -2907,12 +2950,19 @@ func writeFusionStreamToolCalls(w io.Writer, requestID string, model string, cre
 				"type":  "function",
 				"function": map[string]any{
 					"name":      call.Name,
-					"arguments": call.Arguments,
+					"arguments": arguments,
 				},
 			}},
 		}
 		if err := writeFusionStreamDelta(w, requestID, model, created, delta, ""); err != nil {
 			return err
+		}
+		for rest != "" {
+			arguments, rest = cutDeltaText(rest)
+			delta := map[string]any{"tool_calls": []map[string]any{{"index": i, "function": map[string]any{"arguments": arguments}}}}
+			if err := writeFusionStreamDelta(w, requestID, model, created, delta, ""); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

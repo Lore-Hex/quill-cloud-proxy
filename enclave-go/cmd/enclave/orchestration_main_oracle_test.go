@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -34,7 +35,9 @@ func withoutIDs(text string) string {
 type runTerms struct {
 	poor    string // the route type that there are no credits for, or "all"
 	closed  string // the route type whose model it does not offer, or "all"
+	bars    string // the route type whose model it keeps from this workspace, or "all"
 	unpaid  string // the route type whose bill it does not take, or "all"
+	drops   string // what it gives no reply to: "authorize" or "settle", with a route type if not for all
 	mute    bool   // it does not say why
 	again   bool   // it has seen every call before
 	private string // the model whose route does not say what serves it
@@ -73,6 +76,10 @@ func (p *runPlane) RoundTrip(r *http.Request) (*http.Response, error) {
 			status, refusal = http.StatusBadRequest, map[string]any{"message": model + " is not offered", "type": "model_not_supported"}
 			break
 		}
+		if p.bars == "all" || p.bars != "" && p.bars == body["route_type"] {
+			status, refusal = http.StatusForbidden, map[string]any{"message": model + " is not for this workspace", "type": "forbidden"}
+			break
+		}
 		if p.again {
 			status, refusal = http.StatusConflict, map[string]any{"message": "It has been answered", "type": "idempotency_replay"}
 			break
@@ -91,7 +98,7 @@ func (p *runPlane) RoundTrip(r *http.Request) (*http.Response, error) {
 		}
 	case "/internal/gateway/settle":
 		if p.unpaid == "all" || p.unpaid != "" && p.unpaid == body["route_type"] {
-			status, refusal = http.StatusBadRequest, map[string]any{"message": "The hold is gone", "type": "bad_request"}
+			status, refusal = http.StatusBadRequest, map[string]any{"message": fmt.Sprintf("The hold for %v is gone", body["selected_endpoint"]), "type": "bad_request"}
 			break
 		}
 		input, _ := body["actual_input_tokens"].(float64)
@@ -107,6 +114,9 @@ func (p *runPlane) RoundTrip(r *http.Request) (*http.Response, error) {
 	p.mu.Lock()
 	p.asked = append(p.asked, withoutIDs(fmt.Sprintf("%s %d %s", r.URL.Path, status, asked)))
 	p.mu.Unlock()
+	if call := strings.TrimPrefix(r.URL.Path, "/internal/gateway/"); p.drops != "" && (p.drops == call || p.drops == fmt.Sprintf("%s %v", call, body["route_type"])) {
+		return nil, errors.New("connection reset")
+	}
 	if p.mute {
 		delete(refusal, "message")
 	}

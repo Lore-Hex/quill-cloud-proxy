@@ -11,7 +11,6 @@ import (
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/adapter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/llm"
-	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 )
 
@@ -136,18 +135,24 @@ type responsesOrchestrationStream struct {
 	err     error         // then: why the client lacks the last event
 }
 
-// Write hands the chat stream to the relay, which passes over the progress of the
-// run. The JSON of a frame comes in one write. What it says about the usage besides
-// the tokens is kept: the encoder has names of its own for those.
+// Write hands the chat stream to the relay, but not the progress of the run, which
+// can have whole answers in one line. The JSON of a frame comes in one write. What it
+// says about the usage besides the tokens is kept: the encoder has names of its own
+// for those.
 func (s *responsesOrchestrationStream) Write(p []byte) (int, error) {
 	var chunk struct {
-		Usage map[string]any `json:"usage"`
+		Usage    map[string]any  `json:"usage"`
+		Progress json.RawMessage `json:"trustedrouter"`
 	}
-	if json.Unmarshal(bytes.TrimPrefix(p, []byte("data: ")), &chunk) == nil && chunk.Usage != nil {
-		for _, tokens := range []string{"prompt_tokens", "completion_tokens", "total_tokens", "prompt_tokens_details", "completion_tokens_details"} {
-			delete(chunk.Usage, tokens)
+	if json.Unmarshal(bytes.TrimPrefix(p, []byte("data: ")), &chunk) == nil {
+		if chunk.Usage != nil {
+			for _, tokens := range []string{"prompt_tokens", "completion_tokens", "total_tokens", "prompt_tokens_details", "completion_tokens_details"} {
+				delete(chunk.Usage, tokens)
+			}
+			s.usage = chunk.Usage
+		} else if chunk.Progress != nil {
+			return len(p), nil
 		}
-		s.usage = chunk.Usage
 	}
 	return s.chat.Write(p)
 }
@@ -188,22 +193,19 @@ func failOrchestration(stream orchestrationStream, err error, hide bool) bool {
 }
 
 // orchestrationFailureBody is the error of a response.failed. The failure of a
-// provider reads as it does for one model. The router's own errors and the
-// control plane's refusals read as they do without streaming: it is no fault of a
-// provider that a workspace has no credits. hide is for the models that don't say
-// what serves them. They give no reason, as in a chat stream.
+// provider reads as it does for one model. The router's own errors and those of the
+// control plane read as they do without streaming: it is no fault of a provider
+// that a workspace has no credits. hide is for the presets that hide their models.
 func orchestrationFailureBody(err error, hide bool) map[string]any {
 	status, message := statusFromControlPlaneError(err), messageFromControlPlaneError(err, "fusion failed")
 	var routerErr *adapter.AdapterError
-	var controlErr *trustedrouter.ControlPlaneError
-	if asAdapterErr(err, &routerErr) {
+	if hide {
+		status, message = hiddenPresetFailure(err)
+	} else if asAdapterErr(err, &routerErr) {
 		status, message = routerErr.Status, routerErr.Message
-	} else if !hide && !errors.As(err, &controlErr) {
+	} else if providerFailed(err) {
 		_, body := providerErrorBody(err, nil)
 		return body
-	}
-	if hide {
-		message = "model request failed"
 	}
 	code := publicErrorCode(status, message)
 	if _, repeated := idempotencyReplayError(err); repeated && !hide {

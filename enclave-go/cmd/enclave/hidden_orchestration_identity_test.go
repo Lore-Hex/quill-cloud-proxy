@@ -1239,3 +1239,38 @@ func TestHiddenOrchestrationStepsStayHiddenOnResponses(t *testing.T) {
 		}
 	}
 }
+
+// A preset that hides its models says why it failed only if the control plane refused
+// its caller's key, credits or workspace. The reason of any other failure can name a
+// model, whether or not another model may be tried.
+func TestHiddenPresetsSayOnlyWhyTheirCallerIsRefused(t *testing.T) {
+	refuse := func(status int, kind, message string) error {
+		return fmt.Errorf("authorize: %w", &trustedrouter.ControlPlaneError{StatusCode: status, Type: kind, Message: message})
+	}
+	for _, tt := range []struct {
+		err    error
+		status int
+		says   string
+	}{
+		{refuse(401, "invalid_api_key", "Invalid API key"), 401, "Invalid API key"},
+		{refuse(402, "insufficient_credits", "Insufficient credits"), 402, "Insufficient credits"},
+		{refuse(429, "key_window_limit_exceeded", "API key daily spend limit exceeded"), 429, "API key daily spend limit exceeded"},
+		{refuse(403, "insufficient_scope", "API key is missing required scope: inference"), 403, "API key is missing required scope: inference"},
+		{refuse(403, "forbidden", "billing_paused"), 403, "billing_paused"},
+		{refuse(503, "service_unavailable", "Workspace billing is paused"), 503, "Workspace billing is paused"},
+		{refuse(403, "forbidden", "Workspace is unavailable"), 403, "Workspace is unavailable"},
+		{refuse(403, "forbidden", "API key is unavailable"), 403, "API key is unavailable"},
+		{refuse(403, "forbidden", "hidden/model is not for this workspace"), 403, "model request failed"},
+		{refuse(400, "model_not_supported", "hidden/model is not offered"), 400, "model request failed"},
+		{&fusionModelFallbackError{err: refuse(400, "provider_not_supported", "hidden/model has no route")}, 400, "model request failed"},
+		{refuse(503, "service_unavailable", "No host for hidden/model is available"), 503, "model request failed"},
+		{refuse(402, "insufficient_credits", " "), 402, "model request failed"},
+		{&adapter.AdapterError{Status: 400, Message: "hidden/model takes no images"}, 502, "model request failed"},
+		{&fusionRefundedProviderError{err: errors.New("hidden/model is overloaded")}, 502, "model request failed"},
+		{fmt.Errorf("the run: %w", errAdvisorDeadline), 504, "advisor request deadline exceeded"},
+	} {
+		if status, says := hiddenPresetFailure(tt.err); status != tt.status || says != tt.says {
+			t.Errorf("%v reads as %d %q, want %d %q", tt.err, status, says, tt.status, tt.says)
+		}
+	}
+}

@@ -772,6 +772,7 @@ func TestWebSearchStreamsSayWhyTheyAreRefused(t *testing.T) {
 		}{
 			{"no credits", runTerms{poor: "all"}, runScript{}, failure{402, "Insufficient credits"}, failure{402, "Insufficient credits"}},
 			{"no reason", runTerms{poor: "all", mute: true}, runScript{}, failure{402, "web search failed"}, failure{402, "web search failed"}},
+			{"no reply to the bill", runTerms{drops: "settle"}, runScript{}, failure{502, "web search failed"}, failure{502, "web search failed"}},
 			{"the provider fails", runTerms{}, runScript{fails: "all"}, failure{429, "slow down"}, failure{429, "web search failed"}},
 		} {
 			t.Run(strings.Trim(path, "/")+"/"+tc.name, func(t *testing.T) {

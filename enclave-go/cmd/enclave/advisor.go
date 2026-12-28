@@ -713,9 +713,11 @@ func advisorPromptsRequired() bool {
 		(os.Getenv("QUILL_GCP_PROJECT_ID") != "" && os.Getenv("TR_ALLOW_DEFAULT_ADVISOR_PROMPTS") != "1")
 }
 
+var errAdvisorDeadline = &adapter.AdapterError{Status: 504, Message: "advisor request deadline exceeded", Context: "advisor"}
+
 func advisorRequestError(ctx context.Context, err error) error {
 	if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		return &adapter.AdapterError{Status: 504, Message: "advisor request deadline exceeded", Context: "advisor"}
+		return errAdvisorDeadline
 	}
 	return err
 }
@@ -757,7 +759,7 @@ func serveAdvisorNonStreaming(
 			requestStarted,
 			req.Metadata,
 		)
-		if config.HidePublicMetadata && !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		if config.HidePublicMetadata {
 			headers := retryHeadersFromControlPlaneError(err)
 			if requestCharged(ctx) {
 				if headers == nil {
@@ -765,11 +767,8 @@ func serveAdvisorNonStreaming(
 				}
 				headers[shouldRetryHeader] = "false"
 			}
-			message := messageFromControlPlaneError(err, "model request failed")
-			if fusionCanTryNextModel(err) {
-				message = "model request failed" // the refusal of a model may name it
-			}
-			writeErrorWithSourceHeaders(conn, statusFromControlPlaneError(err), message, "router", headers)
+			status, message := hiddenPresetFailure(err)
+			writeErrorWithSourceHeaders(conn, status, message, "router", headers)
 			return
 		}
 		writeFusionError(ctx, conn, trGateway, advisorRequestError(ctx, err))

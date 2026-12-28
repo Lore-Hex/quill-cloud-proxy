@@ -13,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/adapter"
 )
 
 // allRuns begins a request for every model that makes an answer of several model
@@ -60,7 +62,7 @@ func chatBody(request string, stream bool) string {
 type responsesReply struct {
 	status   int
 	comments int
-	// events are those of a stream, with the deltas of a text as one, or else the
+	// events are those of a stream, with the deltas of one text as one, or else the
 	// object. Their IDs and sequence numbers are checked and then taken out, and so
 	// are the model and the usage, which have to differ between models.
 	events  []map[string]any
@@ -144,7 +146,7 @@ func readNextResponses(t *testing.T, connection *bufio.Reader) responsesReply {
 		if object, ok := event["response"].(map[string]any); ok {
 			take(object)
 		}
-		if last := len(reply.events) - 1; last >= 0 && strings.HasSuffix(name, "text.delta") && reply.events[last]["type"] == name {
+		if last := len(reply.events) - 1; last >= 0 && strings.HasSuffix(name, ".delta") && reply.events[last]["type"] == name && reply.events[last]["output_index"] == event["output_index"] {
 			reply.events[last]["delta"] = reply.events[last]["delta"].(string) + event["delta"].(string)
 			continue
 		}
@@ -321,7 +323,7 @@ func TestStreamsOfRunsAgreeWithWholeReplies(t *testing.T) {
 // chatReply is what a client reads in a reply of /v1/chat/completions.
 type chatReply struct {
 	text   string
-	calls  []any
+	calls  []map[string]any
 	finish string
 	usage  map[string]any
 }
@@ -340,8 +342,8 @@ func readChat(t *testing.T, raw string) (reply chatReply) {
 		var object struct {
 			Choices []struct {
 				Message, Delta struct {
-					Content   string `json:"content"`
-					ToolCalls []any  `json:"tool_calls"`
+					Content   string           `json:"content"`
+					ToolCalls []map[string]any `json:"tool_calls"`
 				}
 				FinishReason string `json:"finish_reason"`
 			}
@@ -352,7 +354,15 @@ func readChat(t *testing.T, raw string) (reply chatReply) {
 		}
 		for _, choice := range object.Choices {
 			reply.text += choice.Message.Content + choice.Delta.Content
-			reply.calls = append(append(reply.calls, choice.Message.ToolCalls...), choice.Delta.ToolCalls...)
+			reply.calls = append(reply.calls, choice.Message.ToolCalls...)
+			for _, call := range choice.Delta.ToolCalls {
+				if call["id"] != nil {
+					reply.calls = append(reply.calls, call)
+					continue
+				}
+				begun := reply.calls[int(call["index"].(float64))]["function"].(map[string]any)
+				begun["arguments"] = begun["arguments"].(string) + call["function"].(map[string]any)["arguments"].(string)
+			}
 			reply.finish = cmp.Or(choice.FinishReason, reply.finish)
 		}
 		if object.Usage != nil {
@@ -434,8 +444,8 @@ func TestRunsCountAPanelModelThatBreaksOff(t *testing.T) {
 // A run that fails ends its stream of /v1/responses with one response.failed and
 // one [DONE]. If a provider failed, the error is that of one model. What the router
 // itself or the control plane says reads as it does without streaming, where a
-// client gets what a chat gets. A hidden model gives no reason. The calls and their
-// bills are always those of a chat.
+// client gets what a chat gets. A hidden model gives no reason, unless its caller
+// has no credits. The calls and their bills are always those of a chat.
 func TestRunsFailResponsesLikeOneModel(t *testing.T) {
 	const begun = "created in_progress "
 	for _, tt := range []struct {
@@ -455,17 +465,23 @@ func TestRunsFailResponsesLikeOneModel(t *testing.T) {
 		{"hidden route", []string{runSynth}, runScript{fails: "all"}, runTerms{private: "model/panel"}, begun, 429, ""},
 		{"empty answer of a hidden route", []string{runSynth}, runScript{text: "  "}, runTerms{private: "model/panel"}, begun, 502, "trustedrouter/"},
 		{"no bill for a hidden route", []string{runSynth}, runScript{}, runTerms{private: "model/panel", unpaid: "fusion.panel"}, begun, 400, "upstream provider error"},
+		{"no bill for a hidden partner", []string{runPartner}, runScript{}, runTerms{private: "parasail/liberty-2.0", unpaid: "partner.parasail.liberty-2.0.top_level"}, begun, 400, "upstream provider error"},
 		{"broken answer", []string{runSynth}, runScript{thinks: true, fails: "final", partly: true}, runTerms{}, begun + "output_item.added content_part.added reasoning_text.delta output_item.added content_part.added output_text.delta ", 429, ""},
 		{"broken connection", []string{runSynth}, runScript{fails: "final", partly: true, hangup: true}, runTerms{}, begun + "output_item.added content_part.added output_text.delta ", 502, ""},
 		{"empty answer", oneOfEach, runScript{text: "  "}, runTerms{}, begun, 502, "trustedrouter/"},
 		{"no credits", allRuns(), runScript{}, runTerms{poor: "all"}, begun, 402, "Insufficient credits"},
 		{"no credits for the answer", []string{runSynth}, runScript{}, runTerms{poor: "fusion.final"}, begun, 402, "Insufficient credits"},
 		{"no such model", allRuns(), runScript{}, runTerms{closed: "all"}, begun, 400, " is not offered"},
+		{"not allowed", allRuns(), runScript{}, runTerms{bars: "all"}, begun, 403, " is not for this workspace"},
 		{"repeated", oneOfEach, runScript{}, runTerms{again: true}, begun, 409, "It has been answered"},
-		{"no bill", oneOfEach, runScript{}, runTerms{unpaid: "all"}, begun, 400, "The hold is gone"},
+		{"no bill", oneOfEach, runScript{}, runTerms{unpaid: "all"}, begun, 400, " is gone"},
 		{"no bill and no reason", []string{runSynth, runAdvised}, runScript{}, runTerms{unpaid: "all", mute: true}, begun, 400, "fusion failed"},
-		{"no bill for the answer", []string{runSynth}, runScript{}, runTerms{unpaid: "fusion.final"}, begun + "output_item.added content_part.added output_text.delta ", 400, "The hold is gone"},
-		{"no bill for the partner", []string{runPartner}, runScript{}, runTerms{unpaid: "partner.parasail.liberty-2.0.top_level"}, begun, 400, "The hold is gone"},
+		{"no bill for the answer", []string{runSynth}, runScript{}, runTerms{unpaid: "fusion.final"}, begun + "output_item.added content_part.added output_text.delta ", 400, " is gone"},
+		{"no bill for the partner", []string{runPartner}, runScript{}, runTerms{unpaid: "partner.parasail.liberty-2.0.top_level"}, begun, 400, " is gone"},
+		{"no reply to a call", oneOfEach, runScript{}, runTerms{drops: "authorize"}, begun, 502, "fusion failed"},
+		{"no reply to a bill", oneOfEach, runScript{}, runTerms{drops: "settle"}, begun, 502, "fusion failed"},
+		{"no reply to the bill for the answer", []string{runSynth}, runScript{}, runTerms{drops: "settle fusion.final"}, begun + "output_item.added content_part.added output_text.delta ", 502, "fusion failed"},
+		{"no reply to the bill for a broken answer", []string{runSynth}, runScript{fails: "final", partly: true, hangup: true}, runTerms{drops: "settle fusion.final"}, begun + "output_item.added content_part.added output_text.delta ", 502, "fusion failed"},
 	} {
 		for _, request := range tt.requests {
 			t.Run(tt.name+"/"+requestedModelOf(request), onTestClock(func(t *testing.T) {
@@ -484,10 +500,11 @@ func TestRunsFailResponsesLikeOneModel(t *testing.T) {
 				}
 				streamed, chat := ask(true)
 				got, want := readResponses(t, streamed), readResponses(t, whole)
-				if strings.Contains(request, "/athena") && strings.Contains(whole+streamed, "z-ai/") {
-					t.Fatalf("it says what serves it: %s%s", whole, streamed)
+				hides := strings.Contains(request, "/athena")
+				if all := whole + streamed + chat; hides && strings.Contains(all, "z-ai/") || tt.terms.private != "" && strings.Contains(all, "hidden") {
+					t.Fatalf("it says what serves it: %s", all)
 				}
-				if request == runPartner && (tt.terms.poor != "" || tt.terms.closed != "" || tt.terms.again) { // it has a hold before its stream begins
+				if request == runPartner && (tt.terms.poor+tt.terms.closed+tt.terms.bars != "" || tt.terms.again || tt.terms.drops == "authorize") { // it has a hold before its stream begins
 					if streamed != chat {
 						t.Fatalf("a chat gets another reply:\n got: %s\nwant: %s", streamed, chat)
 					}
@@ -497,8 +514,8 @@ func TestRunsFailResponsesLikeOneModel(t *testing.T) {
 					t.Fatalf("the stream of %q is %s", got.model, got.kinds())
 				}
 				text := tt.router
-				if strings.Contains(request, "/athena") {
-					text, want.fault["message"] = "model request failed", "model request failed"
+				if hides && tt.terms.poor == "" {
+					text = "model request failed"
 				} else if tt.terms.again { // the other reply has the form that it has for one model
 					want.fault = map[string]any{"status": 409.0, "code": "idempotency_replay", "message": want.fault["message"], "source": want.fault["source"]}
 				} else if text == "" {
@@ -513,6 +530,80 @@ func TestRunsFailResponsesLikeOneModel(t *testing.T) {
 				}
 				if got.fault["status"] != float64(tt.status) || !strings.Contains(fmt.Sprint(got.fault["message"]), text) || !reflect.DeepEqual(got.fault, want.fault) {
 					t.Fatalf("another error:\n got: %v\nwant: %v", got.fault, want.fault)
+				}
+			}))
+		}
+	}
+}
+
+// When the time for an answer with advice is up, the stream says so, as the whole
+// reply does. That is no secret of a hidden model.
+func TestRunsSayOnResponsesThatTheirTimeIsUp(t *testing.T) {
+	limit := advisorRequestTimeout
+	advisorRequestTimeout = time.Minute
+	t.Cleanup(func() { advisorRequestTimeout = limit })
+	for _, request := range []string{runAdvised, runHidden, runPartner} {
+		t.Run(requestedModelOf(request), onTestClock(func(t *testing.T) {
+			for _, stream := range []bool{false, true} {
+				got := readResponses(t, runRequests(t, &runPlane{}, &runProvider{runScript: runScript{pause: time.Hour}}, "/v1/responses", responsesBody(request, stream)))
+				if got.fault["status"] != 504.0 || got.fault["message"] != "advisor request deadline exceeded" || got.fault["source"] != "router" {
+					t.Errorf("stream=%t: the answer %d is %v", stream, got.status, got.fault)
+				}
+			}
+		}))
+	}
+}
+
+// A run gives a long answer in more deltas than one, for the relay and the encoder
+// behind it read no line without a limit. It cuts only between two letters, and what
+// a client puts together is the answer.
+func TestRunsGiveLongAnswersInParts(t *testing.T) {
+	limit := maxDeltaText
+	if frame := 1 << 10; 2*6*limit+frame > adapter.MaxSSEBlockBytes {
+		t.Fatalf("a delta of %d bytes can be too long in JSON", limit)
+	}
+	t.Cleanup(func() { maxDeltaText = limit })
+	for limit, script := range map[int]runScript{5: {thinks: true, text: "Gr\u00f6\u00dfe: 5 \u20ac \U0001f600\u20ac <b>"}, 3: {calls: true}} {
+		maxDeltaText = limit
+		for _, request := range oneOfEach {
+			t.Run(fmt.Sprintf("calls=%t/%s", script.calls, requestedModelOf(request)), onTestClock(func(t *testing.T) {
+				asked, functions := request, ""
+				if script.calls {
+					asked, functions = request+runTools, `"tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}],`
+				}
+				raw := runRequests(t, &runPlane{}, &runProvider{runScript: script}, "/v1/chat/completions", chatBody(asked, true))
+				longest := 0
+				for line := range strings.Lines(raw) {
+					var chunk struct {
+						Choices []struct{ Delta map[string]any }
+					}
+					if json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &chunk) != nil {
+						continue
+					}
+					for _, choice := range chunk.Choices {
+						said := []any{choice.Delta["content"], choice.Delta["reasoning_content"], choice.Delta["thinking"]}
+						if calls, _ := choice.Delta["tool_calls"].([]any); len(calls) > 0 {
+							said = append(said, calls[0].(map[string]any)["function"].(map[string]any)["arguments"])
+						}
+						for _, text := range said {
+							text, _ := text.(string)
+							longest = max(longest, len(text))
+						}
+					}
+				}
+				if longest != limit {
+					t.Fatalf("a delta has %d bytes: %s", longest, raw)
+				}
+				whole := readChat(t, runRequests(t, &runPlane{}, &runProvider{runScript: script}, "/v1/chat/completions", chatBody(asked, false)))
+				if stream := readChat(t, raw); !reflect.DeepEqual(stream, whole) {
+					t.Fatalf("a chat's stream says another thing:\n got: %+v\nwant: %+v", stream, whole)
+				}
+				one := &runProvider{runScript: script}
+				one.thinks = one.thinks && writesLive(request)
+				got := readResponses(t, runRequests(t, &runPlane{}, &runProvider{runScript: script}, "/v1/responses", responsesBody(request+functions, true)))
+				want := readResponses(t, runRequests(t, &runPlane{}, one, "/v1/responses", responsesBody(runModel+functions, true)))
+				if !reflect.DeepEqual(got.events, want.events) {
+					t.Fatalf("the answer differs from that of one model:\n got: %v\nwant: %v", got.events, want.events)
 				}
 			}))
 		}

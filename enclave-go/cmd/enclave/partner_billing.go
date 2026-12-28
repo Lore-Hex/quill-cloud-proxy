@@ -155,7 +155,7 @@ func settlePartnerTopLevel(
 		output,
 	)
 	if err != nil {
-		return nil, fmt.Errorf("partner top-level settlement: %w", err)
+		return nil, markHiddenUpstreamError(fmt.Errorf("partner top-level settlement: %w", err), auth)
 	}
 	return result, nil
 }
