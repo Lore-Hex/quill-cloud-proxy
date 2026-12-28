@@ -139,13 +139,15 @@ func refusesCaller(refusal *trustedrouter.ControlPlaneError) bool {
 	return refusal.Type == "insufficient_scope"
 }
 
-// providerFailed reports whether err is the failure of a provider in a run. The
-// other failures of a run's call are the router's own, or those of the control
-// plane, which may refuse a call or its bill, or give no reply.
+// providerFailed reports whether err is the failure of a provider in a run, or says
+// that no provider may be asked for now. The other failures of a run's call are the
+// router's own, or those of the control plane, which may refuse a call or its bill,
+// or give no reply.
 func providerFailed(err error) bool {
 	var call *orchestrationCallError
 	var refunded *fusionRefundedProviderError
-	return errors.As(err, &call) || errors.As(err, &refunded)
+	_, paused := providerCircuitOpenFrom(err)
+	return paused || errors.As(err, &call) || errors.As(err, &refunded)
 }
 
 func errorHidesUpstream(err error) bool {

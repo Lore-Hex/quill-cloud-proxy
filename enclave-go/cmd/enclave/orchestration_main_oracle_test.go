@@ -147,7 +147,7 @@ type runScript struct {
 	declines string        // the model that does not want to answer
 	pause    time.Duration // before each step says anything
 	fails    string        // the step or the model that does not succeed, or "all"
-	partly   bool          // it fails after the beginning of its answer
+	partly   bool          // it fails after 10 tokens of its answer
 	hangup   bool          // it fails as its provider ends the connection
 }
 
@@ -204,7 +204,8 @@ func (p *runProvider) InvokeStreaming(ctx context.Context, req *types.OpenAIChat
 	if p.hangup {
 		failure = fmt.Errorf("read the answer: %w", io.EOF)
 	}
-	fails := p.fails == step || p.fails == req.Model || p.fails == "all"
+	failing := strings.Fields(p.fails)
+	fails := slices.Contains(failing, step) || slices.Contains(failing, req.Model) || p.fails == "all"
 	if fails && !p.partly {
 		return failure
 	}
@@ -229,6 +230,9 @@ func (p *runProvider) InvokeStreaming(ctx context.Context, req *types.OpenAIChat
 				break
 			}
 		}
+	}
+	if fails {
+		events = append(events, `{"type":"message_delta","delta":{},"usage":{"output_tokens":10}}`)
 	}
 	if !fails {
 		events = append(events, `{"type":"content_block_stop","index":1}`)

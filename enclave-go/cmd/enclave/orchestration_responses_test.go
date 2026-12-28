@@ -162,6 +162,26 @@ func asChatBill(plane *runPlane) string {
 	return (&runPlane{asked: strings.Split(strings.TrimSuffix(asked, "\n"), "\n")}).bill()
 }
 
+// settled is what the control plane was asked to bill for the calls of a route type,
+// or for all calls if that is "".
+func settled(t *testing.T, plane *runPlane, routeType string) (bills []map[string]any) {
+	t.Helper()
+	for line := range strings.Lines(plane.bill()) {
+		asked, ok := strings.CutPrefix(line, "/internal/gateway/settle 200 ")
+		if !ok {
+			continue
+		}
+		var bill map[string]any
+		if err := json.Unmarshal([]byte(asked), &bill); err != nil {
+			t.Fatal(err)
+		}
+		if routeType == "" || bill["route_type"] == routeType {
+			bills = append(bills, bill)
+		}
+	}
+	return bills
+}
+
 // chatAccount is the usage in a reply of /v1/chat/completions, with the names that
 // /v1/responses has for the tokens, and what a reply without streaming says of its
 // run.
@@ -373,22 +393,44 @@ func readChat(t *testing.T, raw string) (reply chatReply) {
 }
 
 // A partner's answer is billed as one: the request and the answer. What the calls
-// within it read from a cache is no part of that, nor what the others thought.
+// within it read from a cache is no part of that, nor what the others thought. If a
+// synth model gives the answer, all its calls count, but not one that broke off.
 func TestPartnerRepliesHaveTheAccountOfTheirBill(t *testing.T) {
-	for _, script := range []runScript{{}, {advice: true}} {
+	for name, tt := range map[string]struct {
+		script         runScript
+		steps          string
+		output, thinks float64
+	}{
+		"alone":     {runScript{}, "worker", 40, 12},
+		"advised":   {runScript{advice: true}, "final judge panel worker", 40, 12},
+		"by others": {runScript{fails: "worker thinkingmachines/inkling-1m", partly: true}, "final judge panel worker", 120, 36},
+	} {
 		for _, stream := range []bool{false, true} {
-			t.Run(fmt.Sprintf("advice=%t/stream=%t", script.advice, stream), onTestClock(func(t *testing.T) {
-				plane, provider := &runPlane{}, &runProvider{runScript: script}
-				chat, _ := chatAccount(t, runRequests(t, plane, provider, "/v1/chat/completions", chatBody(runPartner, stream)))
-				responses := readResponses(t, runRequests(t, &runPlane{}, &runProvider{runScript: script}, "/v1/responses", responsesBody(runPartner, stream))).usage
-				if !strings.Contains(plane.bill(), `{"actual_input_tokens":7,"actual_output_tokens":40,`) || slices.Contains(provider.steps, "judge") != script.advice {
-					t.Fatalf("the steps are %v and the bill is %s", provider.steps, plane.bill())
-				}
-				for route, usage := range map[string]map[string]any{"chat": chat, "responses": responses} {
-					want := map[string]any{"input_tokens": 7.0, "input_tokens_details": map[string]any{"cached_tokens": 0.0}, "output_tokens": 40.0, "output_tokens_details": map[string]any{"reasoning_tokens": 12.0}, "total_tokens": 47.0}
-					for key := range want {
-						if !reflect.DeepEqual(usage[key], want[key]) {
-							t.Errorf("%s says %v, and not %v", route, usage, want)
+			t.Run(fmt.Sprintf("%s/stream=%t", name, stream), onTestClock(func(t *testing.T) {
+				for route, account := range map[string]func(string) map[string]any{
+					"/v1/chat/completions": func(raw string) map[string]any {
+						usage, _ := chatAccount(t, raw)
+						return usage
+					},
+					"/v1/responses": func(raw string) map[string]any { return readResponses(t, raw).usage },
+				} {
+					body := chatBody(runPartner, stream)
+					if route == "/v1/responses" {
+						body = responsesBody(runPartner, stream)
+					}
+					plane, provider := &runPlane{}, &runProvider{runScript: tt.script}
+					usage := account(runRequests(t, plane, provider, route, body))
+					slices.Sort(provider.steps)
+					if steps := strings.Join(slices.Compact(provider.steps), " "); steps != tt.steps {
+						t.Fatalf("the steps are %s", steps)
+					}
+					bill := settled(t, plane, "partner.parasail.liberty-2.0.top_level")
+					if len(bill) != 1 || bill[0]["actual_input_tokens"] != 7.0 || bill[0]["actual_output_tokens"] != tt.output || bill[0]["reasoning_tokens"] != tt.thinks {
+						t.Fatalf("%s: the bill is %v", route, bill)
+					}
+					for key, want := range map[string]any{"input_tokens": 7.0, "input_tokens_details": map[string]any{"cached_tokens": 0.0}, "output_tokens": tt.output, "output_tokens_details": map[string]any{"reasoning_tokens": tt.thinks}, "total_tokens": 7 + tt.output} {
+						if !reflect.DeepEqual(usage[key], want) {
+							t.Errorf("%s says %v, and not %v for %s", route, usage, want, key)
 						}
 					}
 				}
@@ -408,19 +450,11 @@ func TestRunsCountAPanelModelThatBreaksOff(t *testing.T) {
 				responses := readResponses(t, runRequests(t, plane, provider, "/v1/responses", responsesBody(request, stream))).usage
 				chat, _ := chatAccount(t, runRequests(t, &runPlane{}, &runProvider{runScript: script}, "/v1/chat/completions", chatBody(request, stream)))
 				var input, output float64
-				for line := range strings.Lines(plane.bill()) {
-					var bill struct {
-						Input  float64 `json:"actual_input_tokens"`
-						Output float64 `json:"actual_output_tokens"`
-					}
-					if settled, ok := strings.CutPrefix(line, "/internal/gateway/settle 200 "); ok {
-						if err := json.Unmarshal([]byte(settled), &bill); err != nil {
-							t.Fatal(err)
-						}
-						input, output = input+bill.Input, output+bill.Output
-					}
+				for _, bill := range settled(t, plane, "") {
+					input += bill["actual_input_tokens"].(float64)
+					output += bill["actual_output_tokens"].(float64)
 				}
-				if input != 80 || output != 120 { // of four calls, each with 5 more from a cache
+				if input != 80 || output != 130 { // of four calls, each with 5 more from a cache
 					t.Fatalf("the bill is %s", plane.bill())
 				}
 				for route, usage := range map[string]map[string]any{"chat": chat, "responses": responses} {
@@ -428,7 +462,7 @@ func TestRunsCountAPanelModelThatBreaksOff(t *testing.T) {
 						t.Errorf("%s says %v, but the bill is %v + %v", route, usage, input, output)
 					}
 					lost := usage["provider_usage"].(map[string]any)["panel"].([]any)[0].(map[string]any)
-					if lost["model"] != "model/lost" || lost["cost_microdollars"] != 20.0 || lost["usage_estimated"] != true {
+					if lost["model"] != "model/lost" || lost["cost_microdollars"] != 30.0 || lost["output_tokens"] != 10.0 || lost["usage_estimated"] != true {
 						t.Errorf("%s says of the model that broke off %v", route, lost)
 					}
 				}
@@ -474,6 +508,7 @@ func TestRunsFailResponsesLikeOneModel(t *testing.T) {
 		{"no such model", allRuns(), runScript{}, runTerms{closed: "all"}, begun, 400, " is not offered"},
 		{"not allowed", allRuns(), runScript{}, runTerms{bars: "all"}, begun, 403, " is not for this workspace"},
 		{"repeated", oneOfEach, runScript{}, runTerms{again: true}, begun, 409, "It has been answered"},
+		{"repeated and no reason", []string{runSynth, runAdvised}, runScript{}, runTerms{again: true, mute: true}, begun, 409, ""},
 		{"no bill", oneOfEach, runScript{}, runTerms{unpaid: "all"}, begun, 400, " is gone"},
 		{"no bill and no reason", []string{runSynth, runAdvised}, runScript{}, runTerms{unpaid: "all", mute: true}, begun, 400, "fusion failed"},
 		{"no bill for the answer", []string{runSynth}, runScript{}, runTerms{unpaid: "fusion.final"}, begun + "output_item.added content_part.added output_text.delta ", 400, " is gone"},

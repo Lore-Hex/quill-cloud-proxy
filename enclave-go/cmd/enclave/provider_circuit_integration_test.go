@@ -791,6 +791,10 @@ func TestProviderCircuitWebSearchRefusesBeforeAuthorize(t *testing.T) {
 			response, body = serveProviderCircuitRequest(t, plane, upstream, route.bearer, route.path, route.body)
 			assertProviderCircuitRefusal(t, fmt.Sprintf("%s fast fail %d", route.path, i), response, body, "60")
 		}
+		// The last event of a stream says the same.
+		if _, body = serveProviderCircuitRequest(t, plane, upstream, route.bearer, route.path, strings.Replace(route.body, `"stream":false`, `"stream":true`, 1)); !strings.Contains(string(body), `"status":503`) || !strings.Contains(string(body), providerCircuitOpenMessage) {
+			t.Fatalf("%s in a stream: %s", route.path, body)
+		}
 		if gotAuthorizes, gotRefunds, _ := plane.counts(); gotAuthorizes != authorizes+1 || gotRefunds != refunds+1 {
 			t.Fatalf("%s fast fail reached the control plane: authorizes %d->%d refunds %d->%d", route.path, authorizes, gotAuthorizes, refunds, gotRefunds)
 		}

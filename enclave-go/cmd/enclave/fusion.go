@@ -2404,13 +2404,19 @@ func runAuthorizedFusionCallAttempt(
 	if providerErr != nil {
 		// The metered partial generation was billed, so never reclassify it as
 		// a model fallback: the next model would bill the same work again.
+		err := newOrchestrationCallError(providerErr, routeType, req, authz, selectedRoute, options)
+		if req.InternalBillingProfile != "" {
+			// A partner's customer pays for the tokens of the answer. They are counted
+			// from the calls that gave it, and this one did not.
+			return fusionCallResult{}, err
+		}
 		return fusionCallResult{
 			Result:           adapter.StreamResult{Usage: result.Usage},
 			InputTokens:      inputTokens,
 			OutputTokens:     outputTokens,
 			UsageEstimated:   usageEstimated,
 			SettlementResult: settleResult,
-		}, newOrchestrationCallError(providerErr, routeType, req, authz, selectedRoute, options)
+		}, err
 	}
 	elapsedMS := time.Since(requestStarted).Milliseconds()
 	if selectedModel == "" && authz != nil {

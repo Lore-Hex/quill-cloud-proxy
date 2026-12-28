@@ -208,8 +208,8 @@ func orchestrationFailureBody(err error, hide bool) map[string]any {
 		return body
 	}
 	code := publicErrorCode(status, message)
-	if _, repeated := idempotencyReplayError(err); repeated && !hide {
-		code = "idempotency_replay"
+	if replay, repeated := idempotencyReplayError(err); repeated && !hide {
+		code, message = "idempotency_replay", messageFromControlPlaneError(err, replay.Message)
 	}
 	return map[string]any{"status": status, "message": message, "source": "router", "code": code}
 }
