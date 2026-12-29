@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -21,16 +23,23 @@ const authorizedReply = `{"data":{"authorization_id":"auth_once","workspace_id":
 
 // timeLeftPlane is a control plane whose nth reply takes the nth of takes and
 // is a 503, but for the last, which authorizes. A reply that its caller stops
-// waiting for never comes. told are the times left that each try told.
+// waiting for never comes. told are the times left that each try told, which
+// must be what its request really has, and signed whether each had a signature.
 type timeLeftPlane struct {
-	takes []time.Duration
-	told  [][]string
+	t      *testing.T
+	takes  []time.Duration
+	told   [][]string
+	signed []bool
 	// undialable are the hosts that nothing connects to, a second late.
 	undialable string
 }
 
 func (p *timeLeftPlane) RoundTrip(r *http.Request) (*http.Response, error) {
-	p.told = append(p.told, r.Header.Values(timeLeftHeader))
+	told := r.Header.Values(timeLeftHeader)
+	p.told, p.signed = append(p.told, told), append(p.signed, r.Header.Get(spendlease.BootAuthHeader) != "")
+	if deadline, ok := r.Context().Deadline(); !ok || !slices.Equal(told, []string{strconv.FormatInt(time.Until(deadline).Milliseconds(), 10)}) {
+		p.t.Errorf("a try told %q and has %v (a deadline: %v)", told, time.Until(deadline), ok)
+	}
 	if r.URL.Host == p.undialable {
 		time.Sleep(time.Second)
 		return nil, &dialFailure{err: errors.New("refused")}
@@ -82,12 +91,9 @@ func TestEachTryTellsHowLongTheClientStillWaits(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				plane := &timeLeftPlane{takes: tc.takes, undialable: tc.undialable}
+				plane := &timeLeftPlane{t: t, takes: tc.takes, undialable: tc.undialable}
 				client := New("http://127.0.0.1:1,http://127.0.0.1:2", "internal", &http.Client{Transport: plane})
-				client.authorizeRetry.sleep = func(ctx context.Context, _ time.Duration) error {
-					time.Sleep(second)
-					return ctx.Err()
-				}
+				client.authorizeRetry.sleep = aSecondLater
 				ctx := t.Context()
 				if tc.caller > 0 {
 					var cancel context.CancelFunc
@@ -107,10 +113,30 @@ func TestEachTryTellsHowLongTheClientStillWaits(t *testing.T) {
 	}
 }
 
+// withoutAsyncSwitches is for clients whose switches a test sets by itself: New
+// reads them from the environment.
+func withoutAsyncSwitches(t *testing.T) {
+	t.Helper()
+	for _, name := range []string{"TR_ASYNC_SETTLE_SHADOW", "TR_ASYNC_SETTLE_NEGOTIATE"} {
+		t.Setenv(name, "") // puts the old value back afterwards
+		if err := os.Unsetenv(name); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// aSecondLater is a retry policy's wait, always of one second.
+func aSecondLater(ctx context.Context, _ time.Duration) error {
+	time.Sleep(time.Second)
+	return ctx.Err()
+}
+
 // TestEveryKindOfAuthorizeTellsItsTime: a first try and a second one tell it for
-// each route, for a sealed item, for a video whose providers are named, and
-// whatever else a client has switched on, as the enclave's has.
+// each route, for a sealed item, for an item of a provider's own batch, for a
+// video whose providers are named, whatever else a client has switched on, as
+// the enclave's has, and whether the budget ends first or the caller.
 func TestEveryKindOfAuthorizeTellsItsTime(t *testing.T) {
+	withoutAsyncSwitches(t)
 	signer, err := receipt.NewSignerFromSeed(bootCapabilitiesFixtureSeed)
 	if err != nil {
 		t.Fatal(err)
@@ -128,8 +154,30 @@ func TestEveryKindOfAuthorizeTellsItsTime(t *testing.T) {
 			return auth, err
 		},
 	}
-	for _, route := range []string{"images", "decide", "audio.speech", "audio.transcriptions"} {
+	for _, route := range []string{"images", "audio.speech", "audio.transcriptions"} {
 		kinds[route] = authorizeChatRoute(route)
+	}
+	embeddings := func(route string) func(context.Context, *Client) (*Authorization, error) {
+		return func(ctx context.Context, c *Client) (*Authorization, error) {
+			return c.AuthorizeEmbeddingsWithRoute(ctx, "sk-test", &qtypes.EmbeddingRequest{Model: "test/model", IdempotencyKey: admissionKey}, 10, route)
+		}
+	}
+	kinds["decide"] = embeddings("decide")
+	kinds["decide with images"] = func(ctx context.Context, c *Client) (*Authorization, error) {
+		return c.AuthorizeEmbeddingsWithRouteSync(ctx, "sk-test", &qtypes.EmbeddingRequest{Model: "test/model", IdempotencyKey: admissionKey}, 10, "decide")
+	}
+	// The item of a provider's own batch has no key at hand, only its hash.
+	for route, authorize := range map[string]func(context.Context, *Client) (*Authorization, error){
+		"batch.native.chat.completions": authorizeChatRoute("batch.native.chat.completions"),
+		"batch.native.embeddings":       embeddings("batch.native.embeddings"),
+	} {
+		kinds[route] = func(ctx context.Context, c *Client) (*Authorization, error) {
+			ctx, err := WithAPIKeyLookupHash(ctx, strings.Repeat("ab", 32))
+			if err != nil {
+				return nil, err
+			}
+			return authorize(WithAuthorizationInvocation(ctx), c)
+		}
 	}
 	for name, authorize := range authorizeForItem {
 		kinds[name] = authorize
@@ -155,42 +203,74 @@ func TestEveryKindOfAuthorizeTellsItsTime(t *testing.T) {
 	}
 	for kind, authorize := range kinds {
 		for with, configure := range clients {
-			t.Run(kind+", "+with, onOwnClock(func(t *testing.T) {
-				plane := &timeLeftPlane{takes: []time.Duration{20 * time.Second, time.Second}}
-				client := New("http://127.0.0.1:1", "internal", &http.Client{Transport: plane})
-				client.authorizeRetry.sleep = func(ctx context.Context, _ time.Duration) error {
-					time.Sleep(time.Second)
-					return ctx.Err()
-				}
-				configure(client)
-				if _, err := authorize(t.Context(), client); err != nil {
-					t.Fatal(err)
-				}
-				if want := [][]string{{"28000"}, {"7000"}}; !slices.EqualFunc(plane.told, want, slices.Equal) {
-					t.Fatalf("told %q, want %q", plane.told, want)
-				}
-			}))
+			for caller, want := range map[time.Duration][][]string{
+				time.Hour:        {{"28000"}, {"7000"}},
+				26 * time.Second: {{"26000"}, {"5000"}},
+			} {
+				t.Run(fmt.Sprintf("%s, %s, %v", kind, with, caller), onOwnClock(func(t *testing.T) {
+					plane := &timeLeftPlane{t: t, takes: []time.Duration{20 * time.Second, time.Second}}
+					client := New("http://127.0.0.1:1", "internal", &http.Client{Transport: plane})
+					client.authorizeRetry.sleep = aSecondLater
+					configure(client)
+					ctx, cancel := context.WithTimeout(t.Context(), caller)
+					defer cancel()
+					if _, err := authorize(ctx, client); err != nil {
+						t.Fatal(err)
+					}
+					if !slices.EqualFunc(plane.told, want, slices.Equal) {
+						t.Fatalf("told %q, want %q", plane.told, want)
+					}
+				}))
+			}
 		}
+	}
+}
+
+// TestALeasesReserveTellsItsTime: the authorize behind a request that a lease
+// already let in ends with the lease, when that is sooner than the budget.
+func TestALeasesReserveTellsItsTime(t *testing.T) {
+	withoutAsyncSwitches(t)
+	for lease, want := range map[time.Duration][][]string{
+		41 * time.Second: {{"28000"}, {"7000"}},
+		26 * time.Second: {{"26000"}, {"5000"}},
+	} {
+		t.Run(lease.String(), onOwnClock(func(t *testing.T) {
+			client, _, _ := stageCAdmissionClient(t, "admission_accepted_response.json", http.StatusOK, nil)
+			ctx := fixedStageCContext()
+			plan, request := prepareReplayPlan(t, client, ctx)
+			plan.admission.Lease.Deadline = time.Now().Add(lease)
+			plane := &timeLeftPlane{t: t, takes: []time.Duration{20 * time.Second, time.Second}}
+			client.httpc.Transport = plane
+			client.authorizeRetry = defaultAuthorizeRetryPolicy()
+			client.authorizeRetry.sleep = aSecondLater
+			if _, _, err := client.ReserveSpendLeaseAdmission(ctx, plan, request); err != nil {
+				t.Fatal(err)
+			}
+			if !slices.EqualFunc(plane.told, want, slices.Equal) || !slices.Equal(plane.signed, []bool{true, true}) {
+				t.Fatalf("told %q, signed %v, want %q, both signed", plane.told, plane.signed, want)
+			}
+		}))
 	}
 }
 
 // TestADeliveredAnswersPaymentTellsItsTime: the authorize that pays for an
 // answer already on its way has two seconds, and one try.
 func TestADeliveredAnswersPaymentTellsItsTime(t *testing.T) {
+	withoutAsyncSwitches(t)
 	signer, err := receipt.NewSignerFromSeed(bootCapabilitiesFixtureSeed)
 	if err != nil {
 		t.Fatal(err)
 	}
 	synctest.Test(t, func(t *testing.T) {
-		plane := &timeLeftPlane{takes: []time.Duration{time.Second, time.Second}}
+		plane := &timeLeftPlane{t: t, takes: []time.Duration{time.Second, time.Second}}
 		client := New("http://127.0.0.1:1", "internal", &http.Client{Transport: plane})
 		client.ConfigureStageDBoot(signer)
 		delivered, err := client.peanutPayment(&opening{}, peanutGrant{}, map[string]any{}, "nonce", 0)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if paid := delivered.StartPeanutPayment()(); paid != nil || !slices.EqualFunc(plane.told, [][]string{{"2000"}}, slices.Equal) {
-			t.Fatalf("told %q (%v), want one try that tells 2000", plane.told, paid)
+		if paid := delivered.StartPeanutPayment()(); paid != nil || !slices.EqualFunc(plane.told, [][]string{{"2000"}}, slices.Equal) || !slices.Equal(plane.signed, []bool{true}) {
+			t.Fatalf("told %q, signed %v (%v), want one signed try that tells 2000", plane.told, plane.signed, paid)
 		}
 	})
 }
