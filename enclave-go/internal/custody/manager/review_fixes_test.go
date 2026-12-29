@@ -1629,7 +1629,7 @@ func TestRotationDelayUsesRandomSourceAcrossRange(t *testing.T) {
 			time.Sleep(time.Minute)
 			synctest.Wait()
 
-			// Switch randomness source and arm the recorder right before 6d00m00s.
+			// Switch randomness source and arm the recorder right before 3d00m00s.
 			sw.set(rotRand)
 			s.mu.Lock()
 			s.after = rotStart

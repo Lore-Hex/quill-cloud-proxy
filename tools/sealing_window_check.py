@@ -3,10 +3,11 @@
 
 A client seals to the key that a gateway's answer (GET /sealing-key) marks as
 preferred, and it checks that answer against the signed custody list. Both run
-out. A key can be sealed to until seven days after it was made; the next one is
-due during the last of them, and it is made only while the list names a single
-image, so a release that does not end can keep it from being made. A list is good
-for two weeks, and its renewal is scheduled for every day.
+out. A key can be sealed to until seven days after it was made. The next one is due
+after three, so that in steady state two or three are good, and it is made only
+while the list names a single image: a release that does not end can keep it from
+being made. A list is good for two weeks, and its renewal is scheduled for every
+day.
 
 This reads both without a credential:
 
@@ -67,10 +68,10 @@ WHAT_TO_DO = """
 Once the key that a gateway hands out has run out, a client that gets this
 gateway's answer cannot seal a new batch. Jobs that were accepted before go on.
 
-* A new key is due when the newest has a day left, and this can stall: it is made
-  only while the custody list names a single image. After a release that did not
-  end the list names more: read what the last run of deploy-enclave-gcp.yml left,
-  and let the next release end (docs/runbooks/enclave-deploy-debugging.md).
+* A new key is due when the newest has four days left, and this can stall: it is
+  made only while the custody list names a single image. After a release that did
+  not end the list names more: read what the last run of deploy-enclave-gcp.yml
+  left, and let the next release end (docs/runbooks/enclave-deploy-debugging.md).
 * A list that is too old was not renewed (custody-list-gcp.yml, every day), or not
   published (publish-trust-page.yml, publish-trust-s3.yml), or a cache in front of
   a trust host keeps an old file.

@@ -365,6 +365,7 @@ type nineView struct {
 	age                 time.Duration
 	held                map[string]bool
 	published, sealable bool
+	offered             int
 	preferred           string
 }
 
@@ -404,6 +405,17 @@ func nineCheckPreference(v nineView, newest *nineEpoch, now time.Time) error {
 		return fmt.Errorf("preference: %s prefers %q, want %s within %s of creation (and %s of boot)", v.name, v.preferred, newest.id, soakPreferenceGrace, nineSealGrace)
 	}
 	return nil
+}
+
+// From the first rotation on a client always finds two epochs to seal to: when
+// the older one ends, the next one has long been made. The same graces apply as
+// to the preference.
+func nineCheckOverlap(v nineView, epochs []*nineEpoch, now time.Time) error {
+	first := slices.IndexFunc(epochs, func(e *nineEpoch) bool { return !e.rotationRequest.IsZero() })
+	if first < 0 || now.Sub(epochs[first].at) < soakPreferenceGrace || v.age < nineSealGrace || v.offered >= 2 {
+		return nil
+	}
+	return fmt.Errorf("overlap: %s offers %d epochs to seal to, want two or more", v.name, v.offered)
 }
 
 func (f *nineFleet) inspect(allowLoss bool, coldBase time.Time) []nineView {
@@ -451,6 +463,7 @@ func (f *nineFleet) inspect(allowLoss bool, coldBase time.Time) []nineView {
 			for _, e := range n.doc.Epochs {
 				if now.Unix() < e.SealNotAfter {
 					v.sealable = true
+					v.offered++
 					f.advertised = true
 					if e.Preferred {
 						v.preferred = e.ID
@@ -490,6 +503,9 @@ func (f *nineFleet) inspect(allowLoss bool, coldBase time.Time) []nineView {
 		}
 		if !allowLoss {
 			if err := nineCheckPreference(v, newest, now); err != nil {
+				f.t.Fatalf("at %s: %v", now.Sub(f.start), err)
+			}
+			if err := nineCheckOverlap(v, f.epochs, now); err != nil {
 				f.t.Fatalf("at %s: %v", now.Sub(f.start), err)
 			}
 		}
@@ -581,10 +597,11 @@ func TestCustodyNineDays(t *testing.T) {
 				f.issue(false)
 				synctest.Wait()
 			}
-			// Eight releases at day 1..8 + 6h. Keeping rollouts away from day-six
-			// rotation gives its global preference deadline an unchanged fleet.
-			// Each ends ten minutes after its last replacement, when its list
-			// is narrowed: the rotation of day six needs a list of one image.
+			// Eight releases at day 1..8 + 6h. Keeping rollouts away from the
+			// rotations of days three and six gives their global preference
+			// deadlines an unchanged fleet. Each ends ten minutes after its last
+			// replacement, when its list is narrowed: a rotation needs a list of
+			// one image.
 			day, within := minute/(24*60), minute%(24*60)
 			if day >= 1 && day <= 8 && within >= 6*60 && within <= 6*60+40 && (within-6*60)%10 == 0 {
 				step := (within - 6*60) / 10
@@ -601,7 +618,7 @@ func TestCustodyNineDays(t *testing.T) {
 		if f.releases != 8 || len(f.added) != 9 || len(f.digests) != 1 {
 			t.Fatalf("releases=%d images=%d listed=%d, want 8, 9 and 1", f.releases, len(f.added), len(f.digests))
 		}
-		if err := nineCheckCreations(f.epochs, f.start); err != nil {
+		if err := nineCheckCreations(f.epochs, f.start, time.Now()); err != nil {
 			t.Error(err)
 		}
 		// Day seven ends sealing, not custody: the old epoch must still be in
@@ -827,29 +844,68 @@ func TestCustodyNineDaysSensitivity(t *testing.T) {
 			wantFailure(t, nineCheckList(issued, expires, issued-1, true, f.issued, now), "document has stale")
 			wantFailure(t, nineCheckList(issued, issued+1, issued, true, f.issued, now), "fourteen days")
 		})
-		check("CreationOccasions", func(t *testing.T) {
-			cold := *f.epochs[0]
-			rotation := cold
-			rotation.at = cold.at.Add(6*nineDay + ownRequestWatchDuration)
+		check("OneEpochOffered", func(t *testing.T) {
+			rotation := *newest
+			rotation.at = now.Add(-soakPreferenceGrace)
 			rotation.rotationRequest = rotation.at.Add(-ownRequestWatchDuration)
-			if err := nineCheckCreations([]*nineEpoch{&cold, &rotation}, f.start); err != nil {
+			broken := v
+			broken.age, broken.offered = nineSealGrace, 2
+			if err := nineCheckOverlap(broken, []*nineEpoch{newest, &rotation}, now); err != nil {
 				t.Fatal(err)
 			}
-			wantFailure(t, nineCheckCreations([]*nineEpoch{&cold}, f.start), "rotation=0")
-			wantFailure(t, nineCheckCreations([]*nineEpoch{&cold, &cold, &cold, &rotation}, f.start), "cold=3")
-			wantFailure(t, nineCheckCreations([]*nineEpoch{&cold, &rotation, &rotation, &rotation}, f.start), "rotation=3")
+			broken.offered = 1
+			wantFailure(t, nineCheckOverlap(broken, []*nineEpoch{newest, &rotation}, now), "overlap:")
+		})
+		check("CreationOccasions", func(t *testing.T) {
+			cold := *f.epochs[0]
+			// The epoch that is made in time after another one.
+			next := func(before nineEpoch) nineEpoch {
+				made := before
+				made.rotationRequest = before.at.Add(3 * nineDay)
+				made.at = made.rotationRequest.Add(ownRequestWatchDuration)
+				made.record.CreatedAt = made.at.Unix()
+				made.record.SealNotAfter = made.at.Add(7 * nineDay).Unix()
+				return made
+			}
+			rotation := next(cold)
+			second := next(rotation)
+			// The first end is before the second rotation is due, the other after.
+			end, later := rotation.at.Add(nineDay), second.at.Add(nineDay)
+			for _, good := range []error{
+				nineCheckCreations([]*nineEpoch{&cold}, f.start, cold.at.Add(nineDay)),
+				nineCheckCreations([]*nineEpoch{&cold, &rotation}, f.start, end),
+				nineCheckCreations([]*nineEpoch{&cold, &cold, &rotation, &rotation, &second, &second}, f.start, later),
+			} {
+				if good != nil {
+					t.Fatal(good)
+				}
+			}
+			wantFailure(t, nineCheckCreations(nil, f.start, end), "cold=0")
+			wantFailure(t, nineCheckCreations([]*nineEpoch{&cold}, f.start, end), "rotation=0")
+			wantFailure(t, nineCheckCreations([]*nineEpoch{&cold, &cold, &cold, &rotation}, f.start, end), "cold=3")
+			wantFailure(t, nineCheckCreations([]*nineEpoch{&cold, &rotation, &rotation, &rotation}, f.start, end), "rotation=3")
 			early := cold
 			early.at = f.start.Add(coldStartWait - time.Second)
-			wantFailure(t, nineCheckCreations([]*nineEpoch{&early, &rotation}, f.start), "before cold-start")
-			wrong := rotation
-			wrong.at = f.start.Add(nineDay)
-			wantFailure(t, nineCheckCreations([]*nineEpoch{&cold, &wrong}, f.start), "rotation request/watch")
-			wrong.at = rotation.rotationRequest
-			wantFailure(t, nineCheckCreations([]*nineEpoch{&cold, &wrong}, f.start), "rotation request/watch")
-			wrong.at = rotation.rotationRequest.Add(rotationMaxDelay + ownRequestWatchDuration + loopWaitFloor + time.Nanosecond)
-			wantFailure(t, nineCheckCreations([]*nineEpoch{&cold, &wrong}, f.start), "unexpected creation")
-			wrong.at = rotation.at.Add(time.Hour)
-			wantFailure(t, nineCheckCreations([]*nineEpoch{&cold, &wrong}, f.start), "unexpected creation")
+			wantFailure(t, nineCheckCreations([]*nineEpoch{&early, &rotation}, f.start, end), "before cold-start")
+			// The second rotation is held to the same as the first.
+			wantFailure(t, nineCheckCreations([]*nineEpoch{&cold, &rotation}, f.start, later), "rotation=0")
+			wantFailure(t, nineCheckCreations([]*nineEpoch{&cold, &rotation, &second, &second, &second}, f.start, later), "rotation=3")
+			wantFailure(t, nineCheckCreations([]*nineEpoch{&cold, &second}, f.start, later), "unexpected creation")
+			for _, c := range []struct {
+				before []*nineEpoch
+				right  nineEpoch
+			}{{[]*nineEpoch{&cold}, rotation}, {[]*nineEpoch{&cold, &rotation}, second}} {
+				fails := func(at time.Time, text string) {
+					t.Helper()
+					wrong := c.right
+					wrong.at = at
+					wantFailure(t, nineCheckCreations(append(slices.Clone(c.before), &wrong), f.start, later), text)
+				}
+				fails(c.right.at.Add(-2*nineDay), "rotation request/watch")
+				fails(c.right.rotationRequest, "rotation request/watch")
+				fails(c.right.rotationRequest.Add(rotationMaxDelay+ownRequestWatchDuration+loopWaitFloor+time.Nanosecond), "unexpected creation")
+				fails(c.right.at.Add(time.Hour), "unexpected creation")
+			}
 		})
 		check("MintFailure", func(t *testing.T) {
 			f.launcher.mu.Lock()
@@ -916,35 +972,50 @@ func nineCheckList(issued, expires, documentIssued int64, published bool, latest
 	return nil
 }
 
-func nineCheckCreations(epochs []*nineEpoch, start time.Time) error {
-	var cold, rotation int
-	var due time.Time
+// One cold start, and from then on a rotation whenever the newest epoch comes to
+// the rotation margin, until end. An epoch that is made at any other time fails,
+// and so does a rotation that is missing.
+func nineCheckCreations(epochs []*nineEpoch, start, end time.Time) error {
+	var made, rest []*nineEpoch
 	for _, e := range epochs {
-		if e.at.Sub(start) <= coldStartWait+nineJoinGrace {
-			cold++
-			if e.at.Before(start.Add(coldStartWait)) {
-				return fmt.Errorf("epoch made before cold-start wait")
-			}
-			d := time.Unix(e.record.SealNotAfter, 0).Add(-rotationMargin)
-			if d.After(due) {
-				due = d
-			}
-		}
-	}
-	for _, e := range epochs {
-		if e.at.Sub(start) <= coldStartWait+nineJoinGrace {
+		if e.at.Sub(start) > coldStartWait+nineJoinGrace {
+			rest = append(rest, e)
 			continue
 		}
-		rotation++
-		if e.rotationRequest.Before(due) || e.rotationRequest.After(due.Add(rotationMaxDelay+loopWaitFloor)) || e.at.Sub(e.rotationRequest) < ownRequestWatchDuration {
-			return fmt.Errorf("rotation request/watch missing or short: request=%s creation=%s due=%s", e.rotationRequest.Sub(start), e.at.Sub(start), due.Sub(start))
+		if e.at.Before(start.Add(coldStartWait)) {
+			return fmt.Errorf("epoch made before cold-start wait")
 		}
-		if e.at.Before(due.Add(ownRequestWatchDuration)) || e.at.After(due.Add(rotationMaxDelay+ownRequestWatchDuration+loopWaitFloor)) {
-			return fmt.Errorf("unexpected creation at %s: rotation due %s, allow 10m delay + 2m watch + 10ms loop floor", e.at.Sub(start), due.Sub(start))
+		made = append(made, e)
+	}
+	if cold := len(made); cold < 1 || cold > 2 {
+		return fmt.Errorf("creation occasions: cold=%d, want one or at most two with honest storage", cold)
+	}
+	for {
+		var newest int64
+		for _, e := range made {
+			newest = max(newest, e.record.SealNotAfter)
 		}
+		due := time.Unix(newest, 0).Add(-rotationMargin)
+		last := due.Add(rotationMaxDelay + ownRequestWatchDuration + loopWaitFloor)
+		rotation := 0
+		for _, e := range rest {
+			if e.at.After(last) {
+				break
+			}
+			rotation++
+			if e.rotationRequest.Before(due) || e.rotationRequest.After(due.Add(rotationMaxDelay+loopWaitFloor)) || e.at.Sub(e.rotationRequest) < ownRequestWatchDuration {
+				return fmt.Errorf("rotation request/watch missing or short: request=%s creation=%s due=%s", e.rotationRequest.Sub(start), e.at.Sub(start), due.Sub(start))
+			}
+		}
+		if rotation == 0 && len(rest) > 0 {
+			return fmt.Errorf("unexpected creation at %s: rotation due %s, allow 10m delay + 2m watch + 10ms loop floor", rest[0].at.Sub(start), due.Sub(start))
+		}
+		if rotation == 0 && !end.After(last) {
+			return nil
+		}
+		if rotation < 1 || rotation > 2 {
+			return fmt.Errorf("creation occasions: rotation=%d at %s, want one or at most two with honest storage", rotation, due.Sub(start))
+		}
+		made, rest = append(made, rest[:rotation]...), rest[rotation:]
 	}
-	if cold < 1 || cold > 2 || rotation < 1 || rotation > 2 {
-		return fmt.Errorf("creation occasions: cold=%d rotation=%d, want one or at most two per occasion with honest storage", cold, rotation)
-	}
-	return nil
 }
