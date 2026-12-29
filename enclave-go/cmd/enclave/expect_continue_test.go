@@ -113,6 +113,8 @@ func TestContinueIsSentOnlyWhenTheClientWaitsForIt(t *testing.T) {
 		{"did not ask", "1.1", "Content-Length: 6\r\n", []string{"", "abcdef"}, false, 200},
 		{"after a quoted comma", "1.1", "Expect: note=\"a\\\",b\", 100-continue\r\nContent-Length: 6\r\n", []string{"", "abcdef"}, true, 200},
 		{"inside a quoted value", "1.1", "Expect: note=\"a,100-continue,b\"\r\nContent-Length: 6\r\n", []string{"", "abcdef"}, false, 200},
+		{"no HTTP white space", "1.1", "Expect: \u00a0100-continue\r\nContent-Length: 6\r\n", []string{"", "abcdef"}, false, 200},
+		{"tab", "1.1", "Expect: other,\t100-continue\t\r\nContent-Length: 6\r\n", []string{"", "abcdef"}, true, 200},
 		{"second field", "1.1", "Expect: other\r\nExpect: 100-continue\r\nContent-Length: 6\r\n", []string{"", "abcdef"}, true, 200},
 		{"quote across fields", "1.1", "Expect: note=\"a\r\nExpect: b\", 100-continue\r\nContent-Length: 6\r\n", []string{"", "abcdef"}, true, 200},
 		{"unfinished quote", "1.1", "Expect: note=\"a,100-continue\\\r\nContent-Length: 6\r\n", []string{"", "abcdef"}, false, 200},
@@ -198,8 +200,10 @@ func TestAFailedContinueEndsTheConnection(t *testing.T) {
 		t.Fatalf("%d writes, %d chunks left, closed %v; want one write, the body unread, the connection closed",
 			conn.writes, len(conn.chunks), conn.closed)
 	}
-	if !strings.Contains(logs, "enclave.request_end") || !strings.Contains(logs, " status=0 ") {
-		t.Fatalf("logged %q, want an end without a status", logs)
+	// This one request's end, and no other's, is logged, without a status.
+	_, end, ended := strings.Cut(logs, "enclave.request_end ")
+	if !ended || strings.Contains(end, "enclave.request_end ") || !strings.Contains(end, " status=0 ") {
+		t.Fatalf("logged %q, want one end without a status", logs)
 	}
 }
 

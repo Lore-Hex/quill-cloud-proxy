@@ -210,7 +210,7 @@ func expectsContinue(field string) bool {
 	start, quoted := 0, false
 	for i := 0; i <= len(field); i++ {
 		if i == len(field) || (field[i] == ',' && !quoted) {
-			if strings.EqualFold(strings.TrimSpace(field[start:i]), "100-continue") {
+			if strings.EqualFold(strings.Trim(field[start:i], " \t"), "100-continue") {
 				return true
 			}
 			start = i + 1
