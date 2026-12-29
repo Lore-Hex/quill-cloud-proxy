@@ -3,6 +3,7 @@ package trustedrouter
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"slices"
@@ -16,7 +17,7 @@ import (
 	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 )
 
-const authorizedReply = `{"data":{"authorization_id":"auth_once","workspace_id":"ws_1","api_key_hash":"key_1","model":"openai/gpt-4o-mini","endpoint_id":"endpoint_1","provider":"openai","usage_type":"Credits","limit_usage_type":"Credits","route_candidates":[]}}`
+const authorizedReply = `{"data":{"authorization_id":"auth_once","workspace_id":"ws_1","api_key_hash":"key_1","model":"openai/gpt-4o-mini","endpoint_id":"endpoint_1","provider":"openai","usage_type":"Credits","limit_usage_type":"Credits","additional_cost_reservation_microdollars":100,"route_candidates":[]}}`
 
 // timeLeftPlane is a control plane whose nth reply takes the nth of takes and
 // is a 503, but for the last, which authorizes. A reply that its caller stops
@@ -33,6 +34,9 @@ func (p *timeLeftPlane) RoundTrip(r *http.Request) (*http.Response, error) {
 	if r.URL.Host == p.undialable {
 		time.Sleep(time.Second)
 		return nil, &dialFailure{err: errors.New("refused")}
+	}
+	if len(p.takes) == 0 {
+		return nil, fmt.Errorf("one request too many, to %s", r.URL.Path)
 	}
 	takes := p.takes[0]
 	p.takes = p.takes[1:]
@@ -104,8 +108,8 @@ func TestEachTryTellsHowLongTheClientStillWaits(t *testing.T) {
 }
 
 // TestEveryKindOfAuthorizeTellsItsTime: a first try and a second one tell it for
-// each route, for a sealed item, and whatever else a client has switched on, as
-// the enclave's has.
+// each route, for a sealed item, for a video whose providers are named, and
+// whatever else a client has switched on, as the enclave's has.
 func TestEveryKindOfAuthorizeTellsItsTime(t *testing.T) {
 	signer, err := receipt.NewSignerFromSeed(bootCapabilitiesFixtureSeed)
 	if err != nil {
@@ -115,6 +119,17 @@ func TestEveryKindOfAuthorizeTellsItsTime(t *testing.T) {
 		"rerank": func(ctx context.Context, c *Client) (*Authorization, error) {
 			return c.AuthorizeEmbeddingsWithRouteSync(ctx, "sk-test", &qtypes.EmbeddingRequest{Model: "test/rerank"}, 3, "rerank")
 		},
+		"video": func(ctx context.Context, c *Client) (*Authorization, error) {
+			auth, _, err := c.AuthorizeVideo(ctx, "sk-test", "test/video", "720p", admissionKey, "", nil, 100)
+			return auth, err
+		},
+		"video of named providers": func(ctx context.Context, c *Client) (*Authorization, error) {
+			auth, _, err := c.AuthorizeVideo(WithVideoAllowedProviders(ctx, []string{"openai"}), "sk-test", "test/video", "720p", admissionKey, "", nil, 100)
+			return auth, err
+		},
+	}
+	for _, route := range []string{"images", "decide", "audio.speech", "audio.transcriptions"} {
+		kinds[route] = authorizeChatRoute(route)
 	}
 	for name, authorize := range authorizeForItem {
 		kinds[name] = authorize
@@ -122,16 +137,20 @@ func TestEveryKindOfAuthorizeTellsItsTime(t *testing.T) {
 			return authorize(WithSealedItem(ctx, admissionBatch, 4), c)
 		}
 	}
+	negotiate := func(c *Client) {
+		c.asyncNegotiate, c.asyncTicketKeys = true, map[string]asyncTicketKey{"test": {}}
+	}
 	clients := map[string]func(*Client){
 		"plain":         func(*Client) {},
 		"signed":        func(c *Client) { c.ConfigureStageDBoot(signer) },
 		"OpenAI safety": func(c *Client) { c.EnableOpenAISafetyIdentifiers() },
-		"negotiating":   func(c *Client) { c.asyncNegotiate = true },
+		"negotiating":   negotiate,
 		"shadowing":     func(c *Client) { c.asyncShadow = true },
 		"all": func(c *Client) {
 			c.ConfigureStageDBoot(signer)
 			c.EnableOpenAISafetyIdentifiers()
-			c.asyncNegotiate, c.asyncShadow = true, true
+			negotiate(c)
+			c.asyncShadow = true
 		},
 	}
 	for kind, authorize := range kinds {
@@ -155,9 +174,30 @@ func TestEveryKindOfAuthorizeTellsItsTime(t *testing.T) {
 	}
 }
 
+// TestADeliveredAnswersPaymentTellsItsTime: the authorize that pays for an
+// answer already on its way has two seconds, and one try.
+func TestADeliveredAnswersPaymentTellsItsTime(t *testing.T) {
+	signer, err := receipt.NewSignerFromSeed(bootCapabilitiesFixtureSeed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		plane := &timeLeftPlane{takes: []time.Duration{time.Second, time.Second}}
+		client := New("http://127.0.0.1:1", "internal", &http.Client{Transport: plane})
+		client.ConfigureStageDBoot(signer)
+		delivered, err := client.peanutPayment(&opening{}, peanutGrant{}, map[string]any{}, "nonce", 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if paid := delivered.StartPeanutPayment()(); paid != nil || !slices.EqualFunc(plane.told, [][]string{{"2000"}}, slices.Equal) {
+			t.Fatalf("told %q (%v), want one try that tells 2000", plane.told, paid)
+		}
+	})
+}
+
 // TestOnlyAnAuthorizeWithADeadlineTellsItsTime: a request without a deadline
 // says nothing, one whose deadline has passed says 0, and no other request
-// says anything.
+// says anything, whether it is signed or not and whichever way it goes.
 func TestOnlyAnAuthorizeWithADeadlineTellsItsTime(t *testing.T) {
 	for _, tc := range []struct {
 		path     string
@@ -175,25 +215,35 @@ func TestOnlyAnAuthorizeWithADeadlineTellsItsTime(t *testing.T) {
 		{HeartbeatPath, 5 * time.Second, nil},
 		{"/internal/gateway/validate", 5 * time.Second, nil},
 	} {
-		synctest.Test(t, func(t *testing.T) {
-			ctx := t.Context()
-			if tc.deadline != 0 {
-				var cancel context.CancelFunc
-				ctx, cancel = context.WithTimeout(ctx, tc.deadline)
-				defer cancel()
+		for _, signature := range []string{"", "kid=boot,sig=x"} {
+			for _, around := range []bool{false, true} {
+				synctest.Test(t, func(t *testing.T) {
+					ctx := t.Context()
+					if around {
+						ctx = aroundNodesContext(ctx)
+					}
+					if tc.deadline != 0 {
+						var cancel context.CancelFunc
+						ctx, cancel = context.WithTimeout(ctx, tc.deadline)
+						defer cancel()
+					}
+					var told [][]string
+					client := New("http://127.0.0.1:1", "internal", &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+						if r.URL.Path != sentPath(ctx, tc.path) || r.Header.Get(spendlease.BootAuthHeader) != signature {
+							t.Errorf("%s (around %v) was sent to %s with signature %q", tc.path, around, r.URL.Path, r.Header.Get(spendlease.BootAuthHeader))
+						}
+						told = append(told, r.Header.Values(timeLeftHeader))
+						return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Request: r, Body: http.NoBody}, nil
+					})})
+					resp, _, err := client.postToControlPlaneWithBootAuth(ctx, tc.path, []byte("{}"), -1, signature)
+					if err == nil {
+						resp.Body.Close()
+					}
+					if len(told) != 1 || !slices.Equal(told[0], tc.want) {
+						t.Errorf("%s with %v left (signature %q, around %v) told %q, want %q (%v)", tc.path, tc.deadline, signature, around, told, tc.want, err)
+					}
+				})
 			}
-			var told [][]string
-			client := New("http://127.0.0.1:1", "internal", &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-				told = append(told, r.Header.Values(timeLeftHeader))
-				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Request: r, Body: http.NoBody}, nil
-			})})
-			resp, err := client.postToFirstDialable(ctx, tc.path, []byte("{}"))
-			if err == nil {
-				resp.Body.Close()
-			}
-			if len(told) != 1 || !slices.Equal(told[0], tc.want) {
-				t.Errorf("%s with %v left told %q, want %q (%v)", tc.path, tc.deadline, told, tc.want, err)
-			}
-		})
+		}
 	}
 }
