@@ -507,7 +507,7 @@ func readRequestWithSealedRead(
 	contentLengthSeen := false
 	hostSeen := false
 	transferEncodingSeen := false
-	expect := ""
+	var expect strings.Builder
 	headerCount := 0
 	// The app's public name: the first non-empty of X-NYTE-Title,
 	// X-OpenRouter-Title and X-Title, resolved after every field is read so
@@ -670,10 +670,10 @@ func readRequestWithSealedRead(
 		case "expect":
 			// Repeated fields combine as one comma-separated list; the header
 			// byte limit above bounds the total.
-			if expect != "" {
-				expect += ", "
+			if expect.Len() > 0 {
+				expect.WriteString(", ")
 			}
-			expect += v
+			expect.WriteString(v)
 		}
 	}
 	for _, title := range []string{nyteTitle, openRouterTitle, legacyTitle} {
@@ -700,7 +700,7 @@ func readRequestWithSealedRead(
 	// HTTP/1.0 has no interim responses. Any other expectation is ignored, as it
 	// always was.
 	if sendContinue != nil && contentLength > 0 && br.Buffered() == 0 &&
-		attribution.httpVersion == "HTTP/1.1" && expectsContinue(expect) {
+		attribution.httpVersion == "HTTP/1.1" && expectsContinue(expect.String()) {
 		if err := sendContinue(); err != nil {
 			return "", "", "", "", attribution, batchapi.SealedReadHeaders{}, nil, err
 		}

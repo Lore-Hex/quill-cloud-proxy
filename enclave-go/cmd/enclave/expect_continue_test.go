@@ -128,7 +128,7 @@ func TestContinueIsSentOnlyWhenTheClientWaitsForIt(t *testing.T) {
 		{"two framings", "1.1", expect + "Content-Length: 6\r\nTransfer-Encoding: chunked\r\n", nil, false, 400},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			head := "GET /health HTTP/" + tc.version + "\r\nConnection: close\r\n" + tc.headers + "\r\n"
+			head := "GET /health HTTP/" + tc.version + "\r\nHost: test\r\nConnection: close\r\n" + tc.headers + "\r\n"
 			conn := &chunkConn{scriptedConn: newScriptedConn("", nil), chunks: []string{head}}
 			if len(tc.chunks) > 0 {
 				conn.chunks = append([]string{head + tc.chunks[0]}, tc.chunks[1:]...)
@@ -181,7 +181,7 @@ func (c *deadlineConn) Close() error {
 	return nil
 }
 
-const waitingRequest = "GET /health HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: 6\r\n\r\n"
+const waitingRequest = "GET /health HTTP/1.1\r\nHost: test\r\nExpect: 100-continue\r\nContent-Length: 6\r\n\r\n"
 
 func newWaitingConn() *deadlineConn {
 	return &deadlineConn{chunkConn: &chunkConn{
@@ -193,17 +193,20 @@ func newWaitingConn() *deadlineConn {
 func TestAFailedContinueEndsTheConnection(t *testing.T) {
 	conn := newWaitingConn()
 	conn.writeErr = errors.New("connection reset")
-	logs := captureStderr(t, func() {
-		serveOne(t.Context(), conn, auth.New(nil), &panicStreamingLLM{t: t}, nil, nil, nil, nil)
-	})
+	serveOne(t.Context(), conn, auth.New(nil), &panicStreamingLLM{t: t}, nil, nil, nil, nil)
 	if conn.writes != 1 || len(conn.chunks) != 1 || !conn.closed {
 		t.Fatalf("%d writes, %d chunks left, closed %v; want one write, the body unread, the connection closed",
 			conn.writes, len(conn.chunks), conn.closed)
 	}
-	// This one request's end, and no other's, is logged, without a status.
-	_, end, ended := strings.Cut(logs, "enclave.request_end ")
-	if !ended || strings.Contains(end, "enclave.request_end ") || !strings.Contains(end, " status=0 ") {
-		t.Fatalf("logged %q, want one end without a status", logs)
+	// The log gets no status for it: nothing was answered. (Read from the
+	// connection, since other connections write to the same log.)
+	conn = newWaitingConn()
+	conn.writeErr = errors.New("connection reset")
+	stats := &responseStatsConn{Conn: conn}
+	stats.BeginRequest("request")
+	err := stats.WriteContinue(t.Context())
+	if status, sent := stats.Snapshot(); !errors.Is(err, errContinueNotSent) || !errors.Is(err, conn.writeErr) || status != 0 || sent != 0 {
+		t.Fatalf("error %v, status %d, %d bytes; want the write's error and no answer recorded", err, status, sent)
 	}
 }
 
