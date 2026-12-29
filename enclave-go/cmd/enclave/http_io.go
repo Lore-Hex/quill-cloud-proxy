@@ -175,6 +175,24 @@ func (c *responseStatsConn) Write(p []byte) (int, error) {
 	return callerBytes, err
 }
 
+// WriteContinue tells a client that waits for it to send its body (RFC 9110,
+// section 10.1.1). It is not the response: the status, the byte count, the
+// request ID and the reuse of the connection are left for the response.
+func (c *responseStatsConn) WriteContinue() error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if responseWriteTimeout > 0 {
+		if err := c.Conn.SetWriteDeadline(time.Now().Add(responseWriteTimeout)); err != nil {
+			return err
+		}
+		defer func() {
+			_ = c.Conn.SetWriteDeadline(time.Time{})
+		}()
+	}
+	_, err := io.WriteString(c.Conn, "HTTP/1.1 100 Continue\r\n\r\n")
+	return err
+}
+
 func (c *responseStatsConn) Snapshot() (status int, responseBytes int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -420,16 +438,22 @@ func readRequestWithTiming(
 	headersRead func(),
 	phases *requesttiming.Timer,
 ) (method, path, bearer, idempotencyKey string, attribution requestAttributionHeaders, body []byte, err error) {
-	method, path, bearer, idempotencyKey, attribution, _, body, err = readRequestWithSealedRead(br, headersRead, phases)
+	method, path, bearer, idempotencyKey, attribution, _, body, err = readRequestWithSealedRead(br, headersRead, nil, phases)
 	return method, path, bearer, idempotencyKey, attribution, body, err
 }
 
 // readRequestWithSealedRead keeps the two sealed read headers separate from
 // attribution. No other route, log line or upstream request needs them.
 // Return neither header on a malformed or incomplete request.
+//
+// sendContinue asks a client that sent "Expect: 100-continue" for its body.
+// Such a client may wait for that without end. It is called only once the
+// headers are accepted, so a request refused for its headers gets the refusal
+// alone, and only if none of the body has arrived.
 func readRequestWithSealedRead(
 	br *bufio.Reader,
 	headersRead func(),
+	sendContinue func() error,
 	phases *requesttiming.Timer,
 ) (method, path, bearer, idempotencyKey string, attribution requestAttributionHeaders, sealedRead batchapi.SealedReadHeaders, body []byte, err error) {
 	statusLineBytes, err := readBoundedHTTPLine(br)
@@ -451,6 +475,7 @@ func readRequestWithSealedRead(
 	contentLengthSeen := false
 	hostSeen := false
 	transferEncodingSeen := false
+	expectContinue := false
 	headerCount := 0
 	// The app's public name: the first non-empty of X-NYTE-Title,
 	// X-OpenRouter-Title and X-Title, resolved after every field is read so
@@ -610,6 +635,14 @@ func readRequestWithSealedRead(
 			contentLength = parsed
 		case "transfer-encoding":
 			transferEncodingSeen = true
+		case "expect":
+			// HTTP/1.0 has no interim responses. Any other expectation is
+			// ignored, as it always was.
+			for _, expectation := range strings.Split(v, ",") {
+				if attribution.httpVersion == "HTTP/1.1" && strings.EqualFold(strings.TrimSpace(expectation), "100-continue") {
+					expectContinue = true
+				}
+			}
 		}
 	}
 	for _, title := range []string{nyteTitle, openRouterTitle, legacyTitle} {
@@ -632,6 +665,11 @@ func readRequestWithSealedRead(
 	}
 	if headersRead != nil {
 		headersRead()
+	}
+	if expectContinue && contentLength > 0 && br.Buffered() == 0 && sendContinue != nil {
+		if err := sendContinue(); err != nil {
+			return "", "", "", "", attribution, batchapi.SealedReadHeaders{}, nil, err
+		}
 	}
 	if contentLength > 0 {
 		// Authentication happens after the request has been parsed. Keep the

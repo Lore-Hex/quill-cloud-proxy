@@ -901,6 +901,7 @@ func serveOneRequest(
 			// timeout: authenticated clients may upload large prompt payloads.
 			_ = conn.SetReadDeadline(time.Time{})
 		},
+		statsConn.WriteContinue,
 		phases,
 	)
 	processingStartedAt := time.Now()
