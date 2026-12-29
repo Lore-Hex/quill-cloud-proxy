@@ -634,11 +634,8 @@ if api_hosts[0] == "api-azure-syd.trustedrouter.com" and "api-azure.trustedroute
 # TR_ASYNC_SETTLE_TICKET_PUBLIC_KEYS: JSON {"kid":"issuer~base64url_key"}; empty disables negotiation.
 # Azure negotiates async settlement as the GCP regions do (2026-11-21): its
 # billing authority is the same router, which signs the tickets this keyring
-# verifies. Shadow and negotiation exclude each other, so shadow is off. The
-# way back is these two pins as they were (shadow on, negotiate off) and a
-# new measured deployment.
+# verifies. The way back is negotiate off and a new measured deployment.
 env = {
-    "TR_ASYNC_SETTLE_SHADOW": "off",
     "TR_ASYNC_SETTLE_NEGOTIATE": "on",
     "TR_ASYNC_SETTLE_TICKET_PUBLIC_KEYS": '{"tr-async-settle-2026-10a":"https://api.trustedrouter.com~7zJCBn9dfwXC1cTBqLYY0rGzvuESaM-JxHBQ66oRzzQ"}',
     # --- Azure boot path (bootstrap_azure.go) -----------------------------
@@ -1217,7 +1214,7 @@ phase_build() {
   # moves during a long build. A build whose source cannot be named does not
   # happen: under `set -e` a failed rev-parse stops here, before any mutation.
   # (tools/test_rollout_safety.py pins this exact assignment in every build
-  # script, so the shadow build revision is always supplied from git.)
+  # script, so the build revision is always supplied from git.)
   local SOURCE_REVISION
   SOURCE_REVISION=$(git -C "$REPO_ROOT" rev-parse HEAD)
   log "phase build: $ACR/$IMAGE_REPO:$IMAGE_TAG (linux/amd64, single-arch)"

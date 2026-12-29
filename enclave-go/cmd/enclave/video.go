@@ -543,7 +543,7 @@ func (s *videoService) queueVideoJob(
 	ctx context.Context,
 	request *video.ResolvedRequest,
 	routes []authorizedVideoRoute,
-	shadowAuth ...*trustedrouter.Authorization,
+	authorizations ...*trustedrouter.Authorization,
 ) (authorizedVideoRoute, *video.QueueResult, error) {
 	var lastErr error
 	for _, route := range routes {
@@ -557,9 +557,6 @@ func (s *videoService) queueVideoJob(
 		routed := *request
 		routed.UpstreamModel = route.UpstreamModel
 		queueCtx, cancel := context.WithTimeout(ctx, video.QueueTimeout(provider))
-		for _, auth := range shadowAuth {
-			auth.RecordShadowInvocation(route.EndpointID, route.Provider)
-		}
 		started := time.Now()
 		queued, err := provider.QueueResolved(queueCtx, &routed)
 		cancel()
@@ -581,8 +578,8 @@ func (s *videoService) queueVideoJob(
 			}
 		}
 		if route.Provider == "fal" && errors.As(err, &rejection) && rejection.Provider == "fal" && rejection.Status == http.StatusPaymentRequired &&
-			s.providers.IsPairedFALPrimary(route.ManagedKeyGeneration) && len(shadowAuth) > 0 {
-			s.control.ReportFALPrimary402(ctx, shadowAuth[0], route.EndpointID, route.ManagedKeyGeneration)
+			s.providers.IsPairedFALPrimary(route.ManagedKeyGeneration) && len(authorizations) > 0 {
+			s.control.ReportFALPrimary402(ctx, authorizations[0], route.EndpointID, route.ManagedKeyGeneration)
 		}
 		if !video.IsRetryableProviderError(err) {
 			break

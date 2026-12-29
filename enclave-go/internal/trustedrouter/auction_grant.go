@@ -38,9 +38,7 @@ type AuctionGrantOutcome struct {
 	Settled    bool
 	Failed     bool
 	// Usage is the usage Settle was given: every count and plain member,
-	// and a copy of each of its two lists. Three members are left out. The
-	// ShadowObservation is bookkeeping for the control plane's shadow
-	// comparison, which a granted item takes no part in. Trace and Metadata
+	// and a copy of each of its two lists. Two members are left out: Trace and Metadata
 	// are free-form objects that nothing reads from a run. Without them the
 	// record holds no memory that the caller of Settle, or the holder of an
 	// earlier snapshot, can still reach. For an item of a sealed batch it is
@@ -506,11 +504,10 @@ func sealedAuctionUsage(usage Usage) Usage {
 }
 
 // cloneAuctionUsage is the usage a run keeps and the usage a snapshot hands
-// out: every plain member, a copy of each list, and none of the three
+// out: every plain member, a copy of each list, and neither of the two
 // members that could carry memory shared with someone else.
 func cloneAuctionUsage(usage Usage) Usage {
 	cloned := usage
-	cloned.ShadowObservation = ShadowObservation{}
 	cloned.Trace = nil
 	cloned.Metadata = nil
 	cloned.RouteFailures = slices.Clone(usage.RouteFailures)

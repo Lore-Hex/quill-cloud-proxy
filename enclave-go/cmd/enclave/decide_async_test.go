@@ -37,7 +37,6 @@ const decideSyncGolden = `{"model":"typesafe-ai/jev","answers":{"ok":{"type":"bo
 
 func TestHostedDecideAsyncResponse(t *testing.T) {
 	t.Setenv("TR_ASYNC_SETTLE_NEGOTIATE", "on")
-	t.Setenv("TR_ASYNC_SETTLE_SHADOW", "off")
 	for _, scenario := range []string{"pending", "not_offered", "absent", "images"} {
 		t.Run(scenario, func(t *testing.T) {
 			raw, err := os.ReadFile("../../internal/trustedrouter/testdata/async_settlement/decide_v1.json")

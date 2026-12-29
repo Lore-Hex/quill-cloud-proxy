@@ -80,10 +80,9 @@ TOOLCHAIN_LITERALS = [
     ("docs/evidence/privatemode-v164-build-review.sh", "GOTOOLCHAIN=local"),
     ("tools/check_e0_mutations.py", 'GOTOOLCHAIN="auto"'),
     (".github/actions/osv-scanner/action.yml", "GOTOOLCHAIN=auto"),
-    ("tools/check_async_settle_mutations.py", 'GOTOOLCHAIN="go1.24.13"'),
+    ("tools/check_async_settle_mutations.py", 'GOTOOLCHAIN="go1.26.12"'),
     ("enclave-go/internal/speculation/testdata/eligibility_mutations.py", 'GOTOOLCHAIN="go1.24.13"'),
     ("enclave-go/internal/shadowcoord/testdata/mutate.py", 'GOTOOLCHAIN="go1.24.13"'),
-    ("enclave-go/internal/trustedrouter/testdata/async_live_main/source.txt", "GOTOOLCHAIN=go1.24.13"),
 ]
 IMAGE_LITERALS = [
     (name, image.rsplit("/", 1)[-1]) for (name, stage), image in STAGE_PINS.items()

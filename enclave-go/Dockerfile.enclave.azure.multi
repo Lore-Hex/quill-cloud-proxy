@@ -74,7 +74,7 @@ ARG PQ_POLICY=optional
 ENV CGO_ENABLED=0 GOOS=linux GOARCH=amd64
 RUN case "$PQ_POLICY" in optional) pq='' ;; required) pq=',pq_required' ;; *) exit 2 ;; esac \
     && go build -trimpath -tags "cloud_azure,llm_multi${pq}" \
-      -ldflags="-s -w -extldflags=-static -X github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter.ShadowBuildRevision=${SOURCE_REVISION}" \
+      -ldflags="-s -w -extldflags=-static -X github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter.BuildRevision=${SOURCE_REVISION}" \
       -o /out/quill-enclave ./cmd/enclave
 
 # ─── /tmp ────────────────────────────────────────────────────────────────────

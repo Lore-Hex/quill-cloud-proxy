@@ -360,7 +360,6 @@ func invokeProviderStream(
 			}
 			candidateWriter.invocation = phases.InvokeStart()
 			redactedCtx, redactError := upstreamerror.WithCredentialRedaction(attemptCtx, option.ProviderAPIKey)
-			authorization.RecordShadowInvocation(option.EndpointID, option.Provider)
 			// A granted request notes whether this invocation asked the
 			// network for a connection, so that a refusal the adapter made
 			// before sending anything is not held against the provider.

@@ -595,8 +595,8 @@ func compactSettlementRetryJob(job settlementRetryJob) settlementRetryJob {
 // settle or refund the request path would send for the job's compacted
 // authorization and usage, on a context carrying only its audit id and client
 // context. Compaction has already dropped the user, session, trace, metadata,
-// refund metadata and the authorization's async and shadow state, so none of
-// it reaches the frozen bytes.
+// refund metadata and the authorization's async state, so none of it
+// reaches the frozen bytes.
 func freezeSettlementRetry(job settlementRetryJob) (*trustedrouter.FrozenTerminal, error) {
 	ctx := trustedrouter.WithRequestLogID(context.Background(), job.requestLogID)
 	ctx = trustedrouter.WithClientContext(ctx, job.clientContext)

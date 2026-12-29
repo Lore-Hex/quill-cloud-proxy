@@ -519,7 +519,7 @@ func TestSealedCustodySwitchAndWiringSourcePins(t *testing.T) {
 		}
 
 		// Verify ordering in main(): after productionBatchConfig and before
-		// newRawListener (listener creation) and serveWithShadowV2Startup.
+		// newRawListener (listener creation) and serveUntilCanceled.
 		fset := token.NewFileSet()
 		mainFile, err := parser.ParseFile(fset, "main.go", nil, parser.SkipObjectResolution)
 		if err != nil {
@@ -544,7 +544,7 @@ func TestSealedCustodySwitchAndWiringSourcePins(t *testing.T) {
 						custodyPos = call.Pos()
 					case "newRawListener":
 						listenerPos = call.Pos()
-					case "serveWithShadowV2Startup":
+					case "serveUntilCanceled":
 						servePos = call.Pos()
 					}
 				}

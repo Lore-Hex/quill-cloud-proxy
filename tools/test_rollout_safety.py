@@ -153,24 +153,18 @@ class RolloutSafetyTests(unittest.TestCase):
     def test_async_settlement_rollout_pins_and_keyring_allowlist(self) -> None:
         # Step 8 enabled negotiation for the four GCP pilot-serving regions,
         # after router gates were verified. AWS and Azure settle against the
-        # same router and negotiate too since 2026-11-21. Every plane pins
-        # shadow off with negotiation on, because shadow suppresses
-        # negotiation. The shared public verification material is unchanged.
+        # same router and negotiate too since 2026-11-21. The shared public
+        # verification material is unchanged.
         keyring = ASYNC_SETTLE_KEYRING
         aws = (ROOT / "enclave-go/Dockerfile.enclave").read_text()
         self.assertIn("ENV TR_ASYNC_SETTLE_NEGOTIATE=on\n", aws)
-        self.assertIn("ENV TR_ASYNC_SETTLE_SHADOW=off\n", aws)
         self.assertNotIn("TR_ASYNC_SETTLE_NEGOTIATE=off", aws)
-        self.assertNotIn("TR_ASYNC_SETTLE_SHADOW=on", aws)
         self.assertIn("ENV TR_ASYNC_SETTLE_TICKET_PUBLIC_KEYS='" + keyring + "'\n", aws)
         gcp = (ROOT / "tools/deploy-gcp-mig.sh").read_text()
         self.assertIn("tee-env-TR_ASYNC_SETTLE_NEGOTIATE=on|tee-env-TR_ASYNC_SETTLE_TICKET_PUBLIC_KEYS="
                       + keyring.replace('"', '\\"') + "|", gcp)
-        self.assertIn("tee-env-TR_ASYNC_SETTLE_SHADOW=off|", gcp)
         azure = (ROOT / "tools/deploy-azure-aci.sh").read_text()
-        self.assertIn('"TR_ASYNC_SETTLE_SHADOW": "off"', azure)
         self.assertIn('"TR_ASYNC_SETTLE_NEGOTIATE": "on"', azure)
-        self.assertNotIn('"TR_ASYNC_SETTLE_SHADOW": "on"', azure)
         self.assertNotIn('"TR_ASYNC_SETTLE_NEGOTIATE": "off"', azure)
         self.assertIn('"TR_ASYNC_SETTLE_TICKET_PUBLIC_KEYS": ' + repr(keyring) + ",", azure)
         for source in (aws, gcp, azure):
@@ -186,12 +180,11 @@ class RolloutSafetyTests(unittest.TestCase):
             self.assertIn(keyring_format, docker)
             policy = next(line for line in docker.splitlines() if "tee.launch_policy.allow_env_override" in line)
             if suffix == "gcp.multi":
-                for name, value in (("TR_ASYNC_SETTLE_TICKET_PUBLIC_KEYS", repr(keyring)), ("TR_ASYNC_SETTLE_SHADOW", "off"), ("TR_ASYNC_SETTLE_NEGOTIATE", "on")):
+                for name, value in (("TR_ASYNC_SETTLE_TICKET_PUBLIC_KEYS", repr(keyring)), ("TR_ASYNC_SETTLE_NEGOTIATE", "on")):
                     self.assertNotIn(name, policy)
                     self.assertIn(f"ENV {name}={value}", docker.splitlines())
                 continue
             self.assertIn("TR_ASYNC_SETTLE_TICKET_PUBLIC_KEYS", policy)
-            self.assertIn("TR_ASYNC_SETTLE_SHADOW", policy)
             self.assertIn("TR_ASYNC_SETTLE_NEGOTIATE", policy)
 
     def test_rerank_rollout_is_gcp_multi_only(self) -> None:
@@ -251,11 +244,11 @@ class RolloutSafetyTests(unittest.TestCase):
         self.assertEqual(len(raw), 32)
         self.assertEqual(base64.urlsafe_b64encode(raw).rstrip(b"=").decode(), encoded)
 
-    def test_shadow_build_revision_is_measured_and_supplied(self) -> None:
+    def test_build_revision_is_measured_and_supplied(self) -> None:
         for suffix in ("", ".gcp", ".gcp.multi", ".gcp.anthropic", ".azure.multi"):
             docker = (ROOT / ("enclave-go/Dockerfile.enclave" + suffix)).read_text()
             self.assertIn("ARG SOURCE_REVISION", docker)
-            self.assertIn("trustedrouter.ShadowBuildRevision=${SOURCE_REVISION}", docker)
+            self.assertIn("trustedrouter.BuildRevision=${SOURCE_REVISION}", docker)
         for name in ("release-gcp.sh", "deploy-azure-aci.sh",
                      "verify-pcr0.sh", "verify-build.sh"):
             self.assertIn('SOURCE_REVISION=$(git -C "$REPO_ROOT" rev-parse HEAD)',

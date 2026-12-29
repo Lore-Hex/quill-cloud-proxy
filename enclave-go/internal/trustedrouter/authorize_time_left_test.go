@@ -196,12 +196,10 @@ func TestEveryKindOfAuthorizeTellsItsTime(t *testing.T) {
 		"signed":        func(c *Client) { c.ConfigureStageDBoot(signer) },
 		"OpenAI safety": func(c *Client) { c.EnableOpenAISafetyIdentifiers() },
 		"negotiating":   negotiate,
-		"shadowing":     func(c *Client) { c.asyncShadow = true },
 		"all": func(c *Client) {
 			c.ConfigureStageDBoot(signer)
 			c.EnableOpenAISafetyIdentifiers()
 			negotiate(c)
-			c.asyncShadow = true
 		},
 	}
 	for kind, authorize := range kinds {

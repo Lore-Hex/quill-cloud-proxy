@@ -133,7 +133,7 @@ func TestAuctionGrantTransportsRefuseAGrantContext(t *testing.T) {
 
 func TestAuctionGrantIsNeverSettledThroughTheAsyncPath(t *testing.T) {
 	c := New("https://trustedrouter.com", "internal-token", nil)
-	c.asyncNegotiate, c.asyncShadow = true, false
+	c.asyncNegotiate = true
 	ordinary := &Authorization{async: &asyncAuthorization{}}
 	if !c.AsyncSettlementNegotiated(ordinary) {
 		t.Fatal("control: a negotiated ordinary authorization must report true")
@@ -242,13 +242,12 @@ func TestAuctionGrantRecordedUsageSharesNoMemory(t *testing.T) {
 	}
 	var usage Usage
 	fillAuctionTestValue(t, reflect.ValueOf(&usage).Elem(), "Usage")
-	usage.ShadowObservation = ObserveShadowUsage(true, "default")
 	usage.Trace = map[string]any{"list": []map[string]any{{"value": "kept"}}}
 	usage.Metadata = map[string]any{"labels": map[string][]string{"value": {"kept"}}}
 
 	// Control: the walk sees the memory the given usage would share.
 	givenShared, givenLists := sharedMemoryIn(reflect.ValueOf(usage), "Usage")
-	for _, name := range []string{"Usage.ShadowObservation.retries", "Usage.Trace", "Usage.Metadata"} {
+	for _, name := range []string{"Usage.Trace", "Usage.Metadata"} {
 		if !slices.Contains(givenShared, name) {
 			t.Fatalf("control: the walk missed %s in the given usage: %v", name, givenShared)
 		}
@@ -273,7 +272,7 @@ func TestAuctionGrantRecordedUsageSharesNoMemory(t *testing.T) {
 		for i := 0; i < given.NumField(); i++ {
 			member := given.Type().Field(i).Name
 			switch member {
-			case "ShadowObservation", "Trace", "Metadata", "RouteFailures", "AppCategories":
+			case "Trace", "Metadata", "RouteFailures", "AppCategories":
 				// Checked by name and by the walk below.
 				continue
 			}
@@ -286,7 +285,7 @@ func TestAuctionGrantRecordedUsageSharesNoMemory(t *testing.T) {
 				t.Fatalf("%s is a %s: say here how the record keeps it", member, given.Field(i).Kind())
 			}
 		}
-		if got.ShadowObservation != (ShadowObservation{}) || got.Trace != nil || got.Metadata != nil {
+		if got.Trace != nil || got.Metadata != nil {
 			t.Fatalf("%s: the record kept a member it leaves out: %#v", snapshot, got)
 		}
 		shared, lists := sharedMemoryIn(recorded, "Usage")

@@ -62,7 +62,7 @@ type asyncSettlementRequest struct {
 
 func asyncCohort(route string) bool { return route == "chat.completions" || route == "responses" }
 
-// liveAsyncRoute includes hosted decisions; shadow admission stays on asyncCohort.
+// liveAsyncRoute includes hosted decisions.
 func liveAsyncRoute(route string) bool { return asyncCohort(route) || route == "decide" }
 
 func asyncFlag(boot *qtypes.BootstrapData) bool {
@@ -81,11 +81,11 @@ func (c *Client) asyncNow() time.Time {
 // AsyncSettlementNegotiated is enclave-local provenance; parsed wire fields
 // alone cannot activate settlement or change streaming behavior.
 func (c *Client) AsyncSettlementNegotiated(a *Authorization) bool {
-	return c != nil && !c.asyncShadow && c.asyncNegotiate && a != nil && a.async != nil && a.auctionRun == nil
+	return c != nil && c.asyncNegotiate && a != nil && a.async != nil && a.auctionRun == nil
 }
 
 func (c *Client) bindAsyncAuthorization(a *Authorization, req *qtypes.OpenAIChatRequest, route string) {
-	if c.asyncShadow || !c.asyncNegotiate || !liveAsyncRoute(route) || !bool(a.AsyncEligible) {
+	if !c.asyncNegotiate || !liveAsyncRoute(route) || !bool(a.AsyncEligible) {
 		return
 	}
 	if a.SettlementStatusURL != "/v1/settlements/"+url.PathEscape(a.AuthorizationID+".settle") {
