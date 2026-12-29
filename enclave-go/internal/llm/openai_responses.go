@@ -364,6 +364,10 @@ type responsesStreamEvent struct {
 	} `json:"response"`
 }
 
+// maxResponsesEventBytes bounds one event. The closing events repeat the whole
+// answer, JSON-escaped: 128,000 output tokens can pass 1 MiB.
+const maxResponsesEventBytes = 16 << 20
+
 // Emit the same internal events as every other provider. Settlement, refunds,
 // public Chat/Responses/Messages output, and cache accounting remain shared.
 func translateOpenAIResponsesStream(r io.Reader, w io.Writer) error {
@@ -372,7 +376,7 @@ func translateOpenAIResponsesStream(r io.Reader, w io.Writer) error {
 
 func translateNativeResponsesStream(r io.Reader, w io.Writer, custom *qtypes.NativeCustomTools) error {
 	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 0, 64*1024), 1<<20)
+	scanner.Buffer(make([]byte, 0, 64*1024), maxResponsesEventBytes)
 	tools := make(map[int]bool)
 	customCalls := make(map[int]*nativeCustomStreamCall)
 	thinkingStarted := false
@@ -382,7 +386,7 @@ func translateNativeResponsesStream(r io.Reader, w io.Writer, custom *qtypes.Nat
 		if strings.HasPrefix(line, "data:") {
 			data.WriteString(strings.TrimPrefix(strings.TrimPrefix(line, "data:"), " "))
 			data.WriteByte('\n')
-			if data.Len() > 1<<20 {
+			if data.Len() > maxResponsesEventBytes {
 				return fmt.Errorf("llm/openai-responses: oversized event")
 			}
 			continue

@@ -92,18 +92,18 @@ func TestUltrafastStandardRouteIsUnchanged(t *testing.T) {
 // reasoning control that worked: the plain model answers these on Chat.
 func TestUltrafastTakesTheReasoningControlsOfThePlainModel(t *testing.T) {
 	for name, tc := range map[string]struct {
-		req             qtypes.OpenAIChatRequest
-		thinking        any
-		native          bool
-		effort, summary any
-		refused         bool
+		req      qtypes.OpenAIChatRequest
+		thinking any
+		native   bool
+		effort   any
+		refused  bool
 	}{
-		"none":             {summary: "auto"},
-		"switch":           {req: qtypes.OpenAIChatRequest{Reasoning: true}, effort: "medium", summary: "auto"},
-		"enabled":          {req: qtypes.OpenAIChatRequest{Reasoning: map[string]any{"enabled": true}}, effort: "medium", summary: "auto"},
-		"effort":           {req: qtypes.OpenAIChatRequest{ReasoningEffort: "high"}, effort: "high", summary: "auto"},
-		"summary":          {req: qtypes.OpenAIChatRequest{Reasoning: map[string]any{"effort": "low", "summary": "detailed"}}, effort: "low", summary: "detailed"},
-		"adaptive message": {thinking: map[string]any{"type": "adaptive"}, native: true, summary: "auto"},
+		"none":             {},
+		"switch":           {req: qtypes.OpenAIChatRequest{Reasoning: true}, effort: "medium"},
+		"enabled":          {req: qtypes.OpenAIChatRequest{Reasoning: map[string]any{"enabled": true}}, effort: "medium"},
+		"effort":           {req: qtypes.OpenAIChatRequest{ReasoningEffort: "high"}, effort: "high"},
+		"summary":          {req: qtypes.OpenAIChatRequest{Reasoning: map[string]any{"effort": "low", "summary": "detailed"}}, effort: "low"},
+		"adaptive message": {thinking: map[string]any{"type": "adaptive"}, native: true},
 		"off":              {req: qtypes.OpenAIChatRequest{Reasoning: map[string]any{"enabled": false}}, refused: true},
 		"budget":           {req: qtypes.OpenAIChatRequest{Reasoning: map[string]any{"max_tokens": float64(2000)}}, refused: true},
 	} {
@@ -129,7 +129,7 @@ func TestUltrafastTakesTheReasoningControlsOfThePlainModel(t *testing.T) {
 				continue
 			}
 			var wire struct{ Reasoning map[string]any }
-			if err := json.Unmarshal(got.Bytes, &wire); err != nil || wire.Reasoning["effort"] != tc.effort || wire.Reasoning["summary"] != tc.summary {
+			if err := json.Unmarshal(got.Bytes, &wire); err != nil || wire.Reasoning["effort"] != tc.effort || wire.Reasoning["summary"] != nil {
 				t.Fatalf("%s %s: %s %v", name, model, got.Bytes, err)
 			}
 		}
@@ -157,5 +157,24 @@ func TestUltrafastIgnoresChatOptionsLeftAtTheirDefault(t *testing.T) {
 		if (err == nil) != tc.ok || bytes.Contains(got.Bytes, []byte("penalty")) || bytes.Contains(got.Bytes, []byte("logprobs")) {
 			t.Errorf("%+v: %s %v", tc, got.Bytes, err)
 		}
+	}
+}
+
+// The closing events repeat the whole answer in one event.
+func TestResponsesStreamTakesALongAnswer(t *testing.T) {
+	part := strings.Repeat("long answer ", 1000)
+	var events []string
+	for range 200 {
+		events = append(events, `{"type":"response.output_text.delta","delta":"`+part+`"}`)
+	}
+	events = append(events, `{"type":"response.output_text.done","text":"`+strings.Repeat(part, 200)+`"}`,
+		strings.Replace(responsesTestTerminal, `"default"`, `"ultrafast"`, 1))
+	var out bytes.Buffer
+	if err := translateOpenAIResponsesStream(strings.NewReader(responsesTestSSE(events...)), &out); err != nil {
+		t.Fatal(err)
+	}
+	result, err := adapter.CollectAnthropicText(&out)
+	if err != nil || len(result.Text) != 200*len(part) || result.Usage == nil || result.Usage.ServiceTier != "ultrafast" {
+		t.Fatalf("%d bytes, usage %+v, err %v", len(result.Text), result.Usage, err)
 	}
 }

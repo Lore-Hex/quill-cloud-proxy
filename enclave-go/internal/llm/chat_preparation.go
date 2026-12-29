@@ -172,26 +172,31 @@ func PrepareChatRequest(provider, upstreamModel string, req *qtypes.OpenAIChatRe
 		if chatRules {
 			// The plain model would answer this one on Chat Completions: read its
 			// reasoning controls as that route does, so both names take the same
-			// requests. Only Responses can also honor a summary preference.
+			// requests and get the same answer.
 			if err := applyOpenAIChatReasoning(upstreamID, req, &reqBody); err != nil {
 				return PreparedChatRequest{}, err
 			}
 			dropUnsetChatOptions(&reqBody)
-			if req != nil {
-				if values, ok := req.Reasoning.(map[string]any); ok && values["summary"] != nil {
-					reqBody.Reasoning = map[string]any{"summary": values["summary"]}
-				}
-			}
 		} else if req != nil {
 			reqBody.Reasoning = req.Reasoning
 		}
 		// Responses has no thinking field. The reasoning object above carries
 		// the switch; a native thinking configuration still fails closed.
 		dropSynthesizedThinkingBudget(body, &reqBody)
-		payload, err = buildOpenAIResponsesRequest(reqBody)
+		wire, err := buildOpenAIResponsesRequest(reqBody)
 		if err != nil {
 			return PreparedChatRequest{}, err
 		}
+		if chatRules {
+			// Chat Completions returns no reasoning summary.
+			if reasoning, ok := wire["reasoning"].(map[string]any); ok {
+				delete(reasoning, "summary")
+				if len(reasoning) == 0 {
+					delete(wire, "reasoning")
+				}
+			}
+		}
+		payload = wire
 		path = "/responses"
 	} else if normalizeDirectProvider(provider) == "openai" {
 		if err := applyOpenAIChatReasoning(upstreamID, req, &reqBody); err != nil {
