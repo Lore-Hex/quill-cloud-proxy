@@ -35,6 +35,9 @@ func TestAsyncBuilderRefusesALoweredUltrafastTier(t *testing.T) {
 				if err != nil || body.Terminal.ChargeMicro != *tc.Charge {
 					t.Fatalf("%s on %s, caller named %q: charge %d err %v, want %d", tc.Name, endpoint, named, body.Terminal.ChargeMicro, err, *tc.Charge)
 				}
+				if endpoint == ultrafast && body.Observed.ServiceTier != nil {
+					t.Fatalf("%s: the envelope says tier %q served", tc.Name, *body.Observed.ServiceTier)
+				}
 				usage.ServiceTier = "default"
 				_, err = buildAsyncSettlement(a.async, usage)
 				if want := endpoint == ultrafast; errors.Is(err, errServiceTierLowered) != want || (!want && err != nil) {

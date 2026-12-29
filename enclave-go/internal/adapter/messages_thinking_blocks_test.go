@@ -82,3 +82,61 @@ func TestRelayStopsATranslatedThinkingBlockBeforeTheNextBlock(t *testing.T) {
 		})
 	}
 }
+
+// Chat translators number thinking and the first tool alike, and parallel tools
+// stay open together: more thinking must not take over a tool's block.
+func TestRelayKeepsAnOpenToolApartFromMoreThinking(t *testing.T) {
+	event := func(kind, body string) string {
+		return "event: " + kind + "\ndata: {\"type\":\"" + kind + "\"," + body + "}\n\n"
+	}
+	think := event("content_block_delta", `"index":0,"delta":{"type":"thinking_delta","thinking":"hm"}`)
+	stream := event("content_block_start", `"index":0,"content_block":{"type":"thinking"}`) + think +
+		event("content_block_start", `"index":0,"content_block":{"type":"tool_use","id":"a","name":"a"}`) +
+		event("content_block_start", `"index":1,"content_block":{"type":"tool_use","id":"b","name":"b"}`) + think +
+		event("content_block_delta", `"index":0,"delta":{"type":"input_json_delta","partial_json":"{}"}`) +
+		event("content_block_stop", `"index":0`) + event("content_block_stop", `"index":1`) +
+		event("message_delta", `"delta":{"stop_reason":"tool_use"},"usage":{"input_tokens":1,"output_tokens":1}`) +
+		"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+	var out bytes.Buffer
+	if _, err := RelayAnthropicStream(strings.NewReader(stream), &out, "msg_1", "m"); err != nil {
+		t.Fatal(err)
+	}
+	kinds, stops := map[int]string{}, map[int]int{}
+	for _, line := range strings.Split(out.String(), "\n") {
+		data, found := strings.CutPrefix(line, "data: ")
+		if !found {
+			continue
+		}
+		var e struct {
+			Type  string `json:"type"`
+			Index int    `json:"index"`
+			Block struct {
+				Type string `json:"type"`
+			} `json:"content_block"`
+			Delta struct {
+				Type string `json:"type"`
+			} `json:"delta"`
+		}
+		if err := json.Unmarshal([]byte(data), &e); err != nil {
+			t.Fatal(err)
+		}
+		switch e.Type {
+		case "content_block_start":
+			kinds[e.Index] = e.Block.Type
+		case "content_block_delta":
+			if (e.Delta.Type == "thinking_delta") != (kinds[e.Index] == "thinking") {
+				t.Fatalf("%s went to a %s block:\n%s", e.Delta.Type, kinds[e.Index], out.String())
+			}
+		case "content_block_stop":
+			stops[e.Index]++
+		}
+	}
+	if len(kinds) != 4 {
+		t.Fatalf("blocks = %v", kinds)
+	}
+	for index := range kinds {
+		if stops[index] != 1 {
+			t.Fatalf("block %d stopped %d times:\n%s", index, stops[index], out.String())
+		}
+	}
+}

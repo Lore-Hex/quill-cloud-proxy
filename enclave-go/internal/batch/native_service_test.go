@@ -139,6 +139,7 @@ func TestNativeRetentionEligibilityFailsClosed(t *testing.T) {
 		{name: "direct", job: baseJob, body: `{"messages":[{"role":"user","content":"hi"}]}`, eligible: true},
 		{name: "zdr alias", job: job{Batch: Batch{Endpoint: "/v1/chat/completions", Model: "trustedrouter/zdr"}}, body: `{}`},
 		{name: "ultrafast in the job", job: job{Batch: Batch{Endpoint: "/v1/chat/completions", Model: "openai/gpt-6.2-astra-ultrafast"}}, body: `{"messages":[]}`},
+		{name: "ultrafast without its publisher", job: job{Batch: Batch{Endpoint: "/v1/chat/completions", Model: "gpt-6-astra-ultrafast"}}, body: `{"messages":[]}`},
 		{name: "ultrafast in the line", job: baseJob, body: `{"model":"openai/gpt-6-astra-ultrafast","messages":[]}`},
 		{name: "model variant suffix", job: baseJob, body: `{"model":"openai/gpt-5.5:zdr"}`},
 		{name: "orchestration alias", job: job{Batch: Batch{Endpoint: "/v1/chat/completions", Model: "trustedrouter/synth"}}, body: `{}`},

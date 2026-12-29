@@ -99,20 +99,25 @@ func TestUltrafastRouteSettlesTheTierThatServed(t *testing.T) {
 }
 
 func TestWebSearchReportsTheTierThatServed(t *testing.T) {
-	for reported, want := range map[string]string{
-		"ultrafast": "ultrafast", "default": "default", "standard": "default", "priority": "priority", "secret-host-tier": "", "": "",
+	for _, tc := range []struct{ model, reported, want string }{
+		{"openai/gpt-6.2-astra-ultrafast", "ultrafast", "ultrafast"}, {"gpt-6.2-astra-ultrafast", "default", "default"},
+		{"openai/gpt-6.2-astra-ultrafast", "", ""},
+		// Other models, and names that hide the provider, answer as before.
+		{"anthropic/claude-opus-5.6", "standard", ""}, {"private/proxy", "ultrafast", ""},
 	} {
-		meta := &types.ResponseRequestMeta{ServiceTier: "default"}
-		setWebSearchServiceTier(meta, adapter.StreamResult{Usage: &adapter.StreamUsage{ServiceTier: reported}})
-		if meta.ActualServiceTier != want {
-			t.Errorf("reported %q: answer says %q, want %q", reported, meta.ActualServiceTier, want)
+		req := &types.OpenAIChatRequest{Model: tc.model, Response: &types.ResponseRequestMeta{ServiceTier: "default"}}
+		setWebSearchServiceTier(req, adapter.StreamResult{Usage: &adapter.StreamUsage{ServiceTier: tc.reported}})
+		if got := req.Response.ActualServiceTier; got != tc.want {
+			t.Errorf("%s reported %q: answer says %q, want %q", tc.model, tc.reported, got, tc.want)
 		}
+		setWebSearchServiceTier(req, adapter.StreamResult{})
 	}
-	setWebSearchServiceTier(&types.ResponseRequestMeta{}, adapter.StreamResult{})
 }
 
 func TestAdvisorGivesUltrafastItsModelsOwnContext(t *testing.T) {
-	if got, want := advisorContextLimitTokens("openai/gpt-6-astra-ultrafast"), advisorContextLimitTokens("openai/gpt-6-astra"); got != want {
-		t.Errorf("limit %d, want %d", got, want)
+	for _, model := range []string{"openai/gpt-6-astra-ultrafast", "gpt-6-astra-ultrafast"} {
+		if got, want := advisorContextLimitTokens(model), advisorContextLimitTokens("openai/gpt-6-astra"); got != want {
+			t.Errorf("%s: limit %d, want %d", model, got, want)
+		}
 	}
 }

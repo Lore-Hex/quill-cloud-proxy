@@ -1547,6 +1547,9 @@ func advisorNeedsCompactedContext(advisorModel string, messages []types.OpenAICh
 }
 
 func advisorContextLimitTokens(model string) int {
+	if base, ok := types.OpenAIUltrafastBase(model); ok {
+		model = base // a tier of the same model
+	}
 	if isLongContextCombo(model) {
 		return 1_000_000
 	}
@@ -1555,7 +1558,7 @@ func advisorContextLimitTokens(model string) int {
 		return 1_048_576
 	case "qwen/qwen3.8-2.4t-a95b", "anthropic/claude-fable-5.1":
 		return 1_000_000
-	case "openai/gpt-6-astra", "openai/gpt-6-astra-ultrafast":
+	case "openai/gpt-6-astra":
 		return 922_000 // The separate maximum input limit, not its total window.
 	case "google/gemini-3.8-flash":
 		return 1_048_576

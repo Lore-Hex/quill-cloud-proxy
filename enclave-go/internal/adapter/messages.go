@@ -889,22 +889,25 @@ func RelayAnthropicStreamWithOptions(r io.Reader, w io.Writer, messageID, model 
 					}
 				}
 				pub["index"] = textIndex
-			} else if mapped, ok := toolIndexMap[getInt(pub, "index")]; ok {
-				if delta != nil && getString(delta, "type") == "thinking_delta" && mapped != thinkingIndex {
+			} else if delta != nil && getString(delta, "type") == "thinking_delta" {
+				// The translators number thinking and the first tool alike, so
+				// thinking goes by its own open block, never by the index map.
+				if thinkingIndex < 0 {
 					// More thinking after its block was closed for text or a tool.
 					if err := closeOpenBlock(); err != nil {
 						return StreamResult{}, err
 					}
-					mapped = nextIndex
+					thinkingIndex = nextIndex
 					nextIndex++
-					toolIndexMap[getInt(pub, "index")], thinkingIndex = mapped, mapped
 					if err := writeEvent("content_block_start", map[string]any{
-						"type": "content_block_start", "index": mapped,
+						"type": "content_block_start", "index": thinkingIndex,
 						"content_block": map[string]any{"type": "thinking", "thinking": ""},
 					}); err != nil {
 						return StreamResult{}, err
 					}
 				}
+				pub["index"] = thinkingIndex
+			} else if mapped, ok := toolIndexMap[getInt(pub, "index")]; ok {
 				pub["index"] = mapped
 			}
 			if err := writeEvent(eventName, pub); err != nil {

@@ -27,7 +27,7 @@ func serveResponsesWebSearchJSON(
 	text, annotations := ensureWebSearchCitations(outcome.Final.Result.Text, outcome.WebCalls, responseTextConfig(req))
 	req.Response.WebSearchCalls = outcome.WebCalls
 	req.Response.OutputAnnotations = annotations
-	setWebSearchServiceTier(req.Response, outcome.Final.Result)
+	setWebSearchServiceTier(req, outcome.Final.Result)
 	var body bytes.Buffer
 	if err := adapter.WriteResponsesResponse(
 		&body,
@@ -54,19 +54,12 @@ func serveResponsesWebSearchJSON(
 	writeJSONResponse(conn, http.StatusOK, annotated)
 }
 
-// setWebSearchServiceTier reports the tier that served the answer, in place of
-// the one the caller asked for. A tier word that would name a hidden provider
-// is left out.
-func setWebSearchServiceTier(meta *types.ResponseRequestMeta, final adapter.StreamResult) {
-	if final.Usage == nil {
-		return
-	}
-	tier := adapter.NeutralServiceTier(final.Usage.ServiceTier, false)
-	if strings.EqualFold(final.Usage.ServiceTier, types.ServiceTierUltrafast) {
-		tier = types.ServiceTierUltrafast
-	}
-	if tier != "" {
-		meta.ActualServiceTier = tier
+// setWebSearchServiceTier reports the tier that served an Ultrafast model, in
+// place of the one the caller asked for. Only a caller who named the model is
+// told: elsewhere the tier could tell which provider served.
+func setWebSearchServiceTier(req *types.OpenAIChatRequest, final adapter.StreamResult) {
+	if _, ultrafast := types.OpenAIUltrafastBase(req.Model); ultrafast && final.Usage != nil && final.Usage.ServiceTier != "" {
+		req.Response.ActualServiceTier = final.Usage.ServiceTier
 	}
 }
 
@@ -452,7 +445,7 @@ func (emitter *responsesWebSearchEmitter) Finish(outcome responsesWebSearchOutco
 	text, annotations := ensureWebSearchCitations(outcome.Final.Result.Text, outcome.WebCalls, responseTextConfig(emitter.req))
 	emitter.req.Response.WebSearchCalls = outcome.WebCalls
 	emitter.req.Response.OutputAnnotations = annotations
-	setWebSearchServiceTier(emitter.req.Response, outcome.Final.Result)
+	setWebSearchServiceTier(emitter.req, outcome.Final.Result)
 	completed := adapter.BuildResponsesObject(
 		emitter.responseID, emitter.model, text, outcome.Final.Result.ToolCalls,
 		outcome.InputTokens, outcome.OutputTokens, outcome.CachedTokens, outcome.ReasoningTokens,

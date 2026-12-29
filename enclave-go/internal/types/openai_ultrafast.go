@@ -16,8 +16,10 @@ var openAIUltrafastModels = map[string]string{
 }
 
 // OpenAIUltrafastBase returns the plain model of an Ultrafast catalog model.
+// Callers may leave out the publisher, as the catalog lets them.
 func OpenAIUltrafastBase(model string) (string, bool) {
-	base, ok := openAIUltrafastModels[strings.ToLower(strings.TrimSpace(model))]
+	name := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(model)), "openai/")
+	base, ok := openAIUltrafastModels["openai/"+name]
 	return base, ok
 }
 
