@@ -720,6 +720,11 @@ func translateGeminiHostStream(r io.Reader, w io.Writer, strict bool, signatureD
 				return err
 			}
 		}
+		if len(calls) > 0 && !sawTool {
+			var response struct{ ResponseID string }
+			_ = json.Unmarshal([]byte(payload), &response) // Read above already.
+			tools.turn = response.ResponseID
+		}
 		for _, call := range calls {
 			sawTool = true
 			if err := tools.write(w, call); err != nil {

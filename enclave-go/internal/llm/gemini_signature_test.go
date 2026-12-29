@@ -374,6 +374,25 @@ func TestStudioParallelCallsAreSeparateBlocks(t *testing.T) {
 	}
 }
 
+// Gemini 2.5 signs nothing. Its calls must not repeat an ID in the next turn.
+func TestVertexUnsignedCallsDifferBetweenTurns(t *testing.T) {
+	seen := map[string]bool{}
+	ids := regexp.MustCompile(`"id":"(call_[^"]*)"`)
+	for _, turn := range []string{"response-1", "response-2"} {
+		var native bytes.Buffer
+		stream := `data: {"responseId":"` + turn + `","candidates":[{"content":{"parts":[{"functionCall":{"name":"f","args":{}}},{"functionCall":{"name":"f","args":{}}}]},"finishReason":"STOP"}]}` + "\n\n"
+		if err := translateGeminiStreamToAnthropic(strings.NewReader(stream), &native); err != nil {
+			t.Fatal(err)
+		}
+		for _, match := range ids.FindAllStringSubmatch(native.String(), -1) {
+			seen[match[1]] = true
+		}
+	}
+	if len(seen) != 4 {
+		t.Fatalf("IDs of two turns with two calls each: %v", seen)
+	}
+}
+
 // AI Studio may leave IDs out. Ours must not repeat in the next turn.
 func TestStudioCallsWithoutIDsDifferBetweenTurns(t *testing.T) {
 	seen := map[string]bool{}

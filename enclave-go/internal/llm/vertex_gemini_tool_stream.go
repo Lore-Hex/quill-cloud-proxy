@@ -18,7 +18,7 @@ type geminiToolStream struct {
 	index           int
 	name, signature string
 	delimiter       string // names the host that signs
-	first           string // the response's first signature
+	turn            string // the response's ID or first signature
 	args            *geminiArgumentStream
 }
 
@@ -30,11 +30,11 @@ func (s *geminiToolStream) write(w io.Writer, call geminiFunctionCall) error {
 		id := fmt.Sprintf("call_%d", s.index)
 		if call.Signature != "" {
 			id += s.delimiter + call.Signature
-			if s.first == "" {
-				s.first = call.Signature
+			if s.turn == "" {
+				s.turn = call.Signature
 			}
 		} else {
-			id = geminiParallelCallID(s.index, s.first)
+			id = geminiUnsignedCallID(s.index, s.turn)
 		}
 		if err := writeAnthropicToolStart(w, s.index, id, call.Name); err != nil {
 			return err

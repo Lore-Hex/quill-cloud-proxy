@@ -417,7 +417,7 @@ func translateChatStreamWithLines(r io.Reader, w io.Writer, provider string, pol
 					if len(toolCalls) == 0 {
 						firstCall = cmp.Or(signature, delta.ID)
 					} else if delta.ID == "" {
-						id = geminiParallelCallID(delta.Index, firstCall)
+						id = geminiUnsignedCallID(delta.Index, firstCall)
 					}
 					if signature != "" {
 						id += geminiStudioSignatureDelimiter + signature
