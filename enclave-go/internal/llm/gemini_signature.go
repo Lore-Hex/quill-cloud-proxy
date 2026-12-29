@@ -29,27 +29,12 @@ const (
 // neither a real signature nor this (checked live 2026-12-29).
 const geminiSkipSignature = "skip_thought_signature_validator"
 
-func geminiSplitToolID(id string) (cleanID string, signature string) {
-	cleanID, signature, _ = splitSignedToolID(id)
-	return cleanID, signature
-}
-
-// splitSignedToolID returns the ID without its marker and signature. Only one of
-// the two signatures can be set: the one for the host that issued it.
-func splitSignedToolID(id string) (cleanID, vertex, studio string) {
-	if clean, signature, ok := strings.Cut(id, geminiSignatureDelimiter); ok {
-		return clean, signature, ""
-	}
-	if clean, signature, ok := strings.Cut(id, geminiStudioSignatureDelimiter); ok {
-		return clean, "", signature
-	}
-	return id, "", ""
-}
-
-// geminiCallSignature is the signature to send with the call at position in its
-// message. Google signs only the first of several parallel calls and checks only
-// that one, so a later call without a signature goes back without one.
-func geminiCallSignature(signature string, position int) string {
+// geminiCallSignature is the signature to send, to the host that delimiter names,
+// with the call at position in its message. Google signs only the first of several
+// parallel calls and checks only that one, so a later call without a signature
+// goes back without one.
+func geminiCallSignature(id, delimiter string, position int) string {
+	_, signature, _ := strings.Cut(id, delimiter)
 	if signature == "" && position == 0 {
 		return geminiSkipSignature
 	}
@@ -82,6 +67,17 @@ func readsGeminiToolIDs(provider string, req *qtypes.OpenAIChatRequest, upstream
 		return req != nil && !strings.HasPrefix(directModelID(provider, req.Model, upstreamModel), "claude-")
 	}
 	return false
+}
+
+// forRoute returns the request with tool call IDs that the route can read. Every
+// dispatcher that picks a provider calls it.
+func forRoute(
+	req *qtypes.OpenAIChatRequest, body *qtypes.AnthropicMessagesRequest, option InvokeOptions,
+) (*qtypes.OpenAIChatRequest, *qtypes.AnthropicMessagesRequest) {
+	if readsGeminiToolIDs(normalizeDirectProvider(option.Provider), req, option.UpstreamModel) {
+		return req, body
+	}
+	return withPlainToolIDs(req, body)
 }
 
 // withPlainToolIDs prepares a conversation that Gemini took part in for another
@@ -247,9 +243,9 @@ func studioToolCalls(modelID string, messages []chatMessage) []chatMessage {
 		calls := make([]map[string]any, len(out[i].ToolCalls))
 		for j, call := range out[i].ToolCalls {
 			id := stringValue(call["id"])
-			_, _, signature := splitSignedToolID(id)
-			if geminiRequiresSignature(modelID) {
-				signature = geminiCallSignature(signature, j)
+			signature := geminiCallSignature(id, geminiStudioSignatureDelimiter, j)
+			if signature == geminiSkipSignature && !geminiRequiresSignature(modelID) {
+				signature = ""
 			}
 			calls[j] = maps.Clone(call)
 			calls[j]["id"] = studioToolID(id)
@@ -265,7 +261,7 @@ func studioToolCalls(modelID string, messages []chatMessage) []chatMessage {
 // studioToolID gives AI Studio its own IDs back, and a short one for any other
 // signed ID.
 func studioToolID(id string) string {
-	if clean, _, signature := splitSignedToolID(id); signature != "" {
+	if clean, signature, _ := strings.Cut(id, geminiStudioSignatureDelimiter); signature != "" {
 		return clean
 	}
 	return plainToolID(id)

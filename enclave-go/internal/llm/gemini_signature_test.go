@@ -257,7 +257,10 @@ func TestSignedToolIDsArePlainForOtherModels(t *testing.T) {
 		{"anthropic", "anthropic", "anthropic/claude-haiku-4.5", "claude-haiku-4-5"},
 		{"claude on vertex", "google-vertex", "anthropic/claude-haiku-4.5", "claude-haiku-4-5"},
 	} {
-		for _, shape := range []string{"chat", "messages"} {
+		for _, shape := range []string{"chat", "messages", "strict chat"} {
+			if shape == "strict chat" && tc.provider != "openai" && tc.provider != "anthropic" {
+				continue
+			}
 			t.Run(tc.name+" "+shape, func(t *testing.T) {
 				var wire string
 				httpc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
@@ -286,7 +289,16 @@ func TestSignedToolIDsArePlainForOtherModels(t *testing.T) {
 					t.Fatal(err)
 				}
 				before, _ := json.Marshal([]any{req, body})
-				_ = m.InvokeStreaming(t.Context(), req, body, io.Discard, InvokeOptions{Provider: tc.provider, UpstreamModel: tc.upstream})
+				var client Client = m
+				if shape == "strict chat" { // The post-quantum route picks the provider's adapter itself.
+					client = pqClient{tc.provider, func(provider string) Client {
+						if provider == "anthropic" {
+							return m.anthropic
+						}
+						return compatible
+					}}
+				}
+				_ = client.InvokeStreaming(t.Context(), req, body, io.Discard, InvokeOptions{Provider: tc.provider, UpstreamModel: tc.upstream, UsageType: "Credits"})
 				if after, _ := json.Marshal([]any{req, body}); !bytes.Equal(before, after) {
 					t.Fatal("the caller's request was changed")
 				}
@@ -308,6 +320,51 @@ func TestSignedToolIDsArePlainForOtherModels(t *testing.T) {
 					t.Fatalf("an unsigned ID changed to %q", ids[6])
 				}
 			})
+		}
+	}
+}
+
+// AI Studio's native API, which serves the image models, signs for AI Studio.
+func TestNativeAIStudioUsesItsOwnSignatures(t *testing.T) {
+	var sent map[string]any
+	m := &multiClient{aiStudioNative: &aiStudioGeminiClient{apiKey: "fixture", baseURL: googleAIStudioNativeBaseURL,
+		httpc: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			err := json.NewDecoder(r.Body).Decode(&sent)
+			return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(
+				geminiCallEvent(`"thoughtSignature":"c2ln","functionCall":{"name":"a","args":{}}`) + geminiToolFinish))}, err
+		})}}}
+	for id, want := range map[string]string{
+		"x" + geminiStudioSignatureDelimiter + "STUDIO": "STUDIO",
+		"x" + geminiSignatureDelimiter + "VERTEX":       geminiSkipSignature,
+	} {
+		messages := answered([]qtypes.OpenAIChatMessage{{Role: "user", Content: "go"}}, []qtypes.ToolCall{{ID: id, Name: "a", Arguments: "{}"}}, sameID)
+		result, err := invokeChat(t, m, messages, "google/gemini-3.1-flash-image", InvokeOptions{Provider: "google-ai-studio", UpstreamModel: "gemini-3.1-flash-image"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		part := sent["contents"].([]any)[1].(map[string]any)["parts"].([]any)[0].(map[string]any)
+		if part["thoughtSignature"] != want {
+			t.Errorf("sent %v for %q, want %q", part["thoughtSignature"], id, want)
+		}
+		if len(result.ToolCalls) != 1 || result.ToolCalls[0].ID != "call_1"+geminiStudioSignatureDelimiter+"c2ln" {
+			t.Errorf("calls %+v do not name AI Studio", result.ToolCalls)
+		}
+	}
+}
+
+// Results are matched on the whole ID, so two IDs that differ only in their
+// signature don't share a name.
+func TestVertexMatchesResultsOnTheWholeID(t *testing.T) {
+	req := &qtypes.OpenAIChatRequest{Messages: answered([]qtypes.OpenAIChatMessage{{Role: "user", Content: "go"}}, []qtypes.ToolCall{
+		{ID: "x" + geminiStudioSignatureDelimiter + "U0lH", Name: "weather", Arguments: "{}"}, {ID: "x", Name: "temperature", Arguments: "{}"}}, sameID)}
+	payload, err := vertexGeminiPayload(t.Context(), req, nil, "gemini-3.8-flash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	parts := payload["contents"].([]map[string]any)[2]["parts"].([]map[string]any)
+	for i, want := range []string{"weather", "temperature"} {
+		if got := parts[i]["functionResponse"].(map[string]any)["name"]; got != want {
+			t.Errorf("result %d is labelled %v, want %s", i, got, want)
 		}
 	}
 }

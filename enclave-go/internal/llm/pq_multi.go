@@ -184,6 +184,7 @@ func (c pqClient) InvokeStreaming(ctx context.Context, req *qtypes.OpenAIChatReq
 	if err != nil {
 		return err
 	}
+	req, body = forRoute(req, body, firstOptions(options))
 	return pqSetupError(client.InvokeStreaming(ctx, req, body, out, options...))
 }
 

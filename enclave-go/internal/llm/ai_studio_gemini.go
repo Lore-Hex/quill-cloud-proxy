@@ -60,7 +60,7 @@ func (c *aiStudioGeminiClient) InvokeStreaming(
 	if modelID == "" {
 		return fmt.Errorf("llm/google-ai-studio: missing upstream model")
 	}
-	payload, err := geminiPayload(ctx, req, body, modelID, false)
+	payload, err := geminiPayload(ctx, req, body, modelID, false, geminiStudioSignatureDelimiter)
 	if err != nil {
 		return err
 	}
@@ -101,7 +101,7 @@ func (c *aiStudioGeminiClient) InvokeStreaming(
 		return &upstreamHTTPError{status: resp.StatusCode, body: string(errBody), requestID: providerRequestID(resp.Header)}
 	}
 	upstreamerror.Open(out)
-	return translateGeminiStreamToAnthropicMode(resp.Body, out, req.ImageGeneration)
+	return translateGeminiHostStream(resp.Body, out, req.ImageGeneration, geminiStudioSignatureDelimiter)
 }
 
 func googleAIStudioNeedsNativeImage(req *qtypes.OpenAIChatRequest, option InvokeOptions) bool {

@@ -17,6 +17,7 @@ import (
 type geminiToolStream struct {
 	index           int
 	name, signature string
+	delimiter       string // names the host that signs
 	first           string // the response's first signature
 	args            *geminiArgumentStream
 }
@@ -28,7 +29,7 @@ func (s *geminiToolStream) write(w io.Writer, call geminiFunctionCall) error {
 		}
 		id := fmt.Sprintf("call_%d", s.index)
 		if call.Signature != "" {
-			id += geminiSignatureDelimiter + call.Signature
+			id += s.delimiter + call.Signature
 			if s.first == "" {
 				s.first = call.Signature
 			}

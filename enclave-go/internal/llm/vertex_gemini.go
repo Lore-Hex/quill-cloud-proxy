@@ -109,7 +109,7 @@ func vertexGeminiPayload(
 	id := strings.TrimPrefix(strings.ToLower(modelID), "google/")
 	streamArgs := req.Stream && strings.HasPrefix(id, "gemini-") && geminiVersionAtLeast(id, 3, 0) &&
 		!strings.HasPrefix(id, "gemini-3.1-flash-lite") && !vertexGeminiImageModel(id) && !req.ImageGeneration
-	return geminiPayload(ctx, req, body, modelID, streamArgs)
+	return geminiPayload(ctx, req, body, modelID, streamArgs, geminiSignatureDelimiter)
 }
 
 func vertexStreamsToolArgs(payload map[string]any) bool {
@@ -124,6 +124,7 @@ func geminiPayload(
 	body *qtypes.AnthropicMessagesRequest,
 	modelID string,
 	streamArgs bool,
+	signatureDelimiter string,
 ) (map[string]any, error) {
 	if body != nil && body.NativeContent {
 		// The Messages shim retains Anthropic client tool blocks. Reuse the
@@ -174,8 +175,7 @@ func geminiPayload(
 			// OpenAI tool result -> Gemini functionResponse part. Gemini needs
 			// the function NAME; OpenAI tool messages only carry tool_call_id, so
 			// correlate it from the assistant tool_calls seen earlier.
-			cleanID, _ := geminiSplitToolID(message.ToolCallID)
-			name := toolNameByID[cleanID]
+			name := toolNameByID[message.ToolCallID]
 			if name == "" {
 				name = strings.TrimSpace(message.Name)
 			}
@@ -208,15 +208,14 @@ func geminiPayload(
 				parts = append(parts, map[string]any{"text": text})
 			}
 			for i, call := range message.ToolCalls {
-				cleanID, signature := geminiSplitToolID(call.ID)
-				toolNameByID[cleanID] = call.Function.Name
+				toolNameByID[call.ID] = call.Function.Name
 				part := map[string]any{
 					"functionCall": map[string]any{
 						"name": call.Function.Name,
 						"args": geminiToolArgs(call.Function.Arguments),
 					},
 				}
-				if signature = geminiCallSignature(signature, i); signature != "" {
+				if signature := geminiCallSignature(call.ID, signatureDelimiter, i); signature != "" {
 					part["thoughtSignature"] = signature
 				}
 				parts = append(parts, part)
@@ -658,12 +657,16 @@ func translateGeminiStreamToAnthropic(r io.Reader, w io.Writer) error {
 }
 
 func translateGeminiStreamToAnthropicMode(r io.Reader, w io.Writer, strict bool) error {
+	return translateGeminiHostStream(r, w, strict, geminiSignatureDelimiter)
+}
+
+func translateGeminiHostStream(r io.Reader, w io.Writer, strict bool, signatureDelimiter string) error {
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, 64*1024), 64<<20)
 
 	stopReason := "end_turn"
 	var usage *openAIStreamUsage
-	tools := geminiToolStream{index: 1} // index 0 is reserved for text
+	tools := geminiToolStream{index: 1, delimiter: signatureDelimiter} // index 0 is reserved for text
 	sawTool := false
 	sawTerminal := false
 	var errorTail string

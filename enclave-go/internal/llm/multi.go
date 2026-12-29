@@ -192,9 +192,7 @@ func (m *multiClient) InvokeStreaming(
 		}
 		return invokePeanut(ctx, req, out, option)
 	}
-	if !readsGeminiToolIDs(provider, req, option.UpstreamModel) {
-		req, body = withPlainToolIDs(req, body)
-	}
+	req, body = forRoute(req, body, option)
 	if provider == "stealth" {
 		return m.invokeStealthPreview(ctx, req, body, out, option)
 	}
