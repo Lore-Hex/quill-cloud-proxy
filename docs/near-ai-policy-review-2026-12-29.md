@@ -34,9 +34,9 @@ not a local rebuild.
 [Eight commits](https://github.com/nearai/cloud-api/compare/9b16f5ffc82e481a6e1480be8920cf486f9fad0d...c02b2605f6ecd4f6fe3235846e4a7b3751e011a1).
 What was looked at is the part a v4 chat request passes through:
 
-- The NEAR backend client: embeddings are now sent to one chosen backend and not
-  repeated after a possible run. For v4 the retry rule is the same as before: only
-  after a 429 or a 503.
+- The NEAR backend client: requests with an ephemeral model key, which ours are,
+  take a path of their own that makes one attempt. That file is unchanged. The
+  changes are to embeddings and to requests without such a key.
 - The certificate pins of NEAR's backends: instances may share a certificate. The
   set is replaced only when every probe was verified and came over a connection
   with the attested certificate. Only verified certificates enter it, as before.
@@ -44,9 +44,10 @@ What was looked at is the part a v4 chat request passes through:
 - No changed line names the cache salt, so the partitioning described in the
   December 19 review stands.
 
-The rest is mostly Chutes and Tinfoil verification inside NEAR's gateway, whose
-accepted measurements now come from NEAR's runtime configuration. Our policy
-accepts only the dedicated NEAR worker, so our requests cannot use those.
+The rest is mostly Chutes and Tinfoil verification inside NEAR's gateway. Accepted
+Chutes measurements now come from NEAR's runtime configuration, and Tinfoil models
+are accepted by registry project, without a check of the model's measurements. Our
+policy accepts only the dedicated NEAR worker, so our requests cannot use either.
 
 ## Dedicated worker
 
