@@ -377,8 +377,8 @@ func TestStudioParallelCallsAreSeparateBlocks(t *testing.T) {
 // AI Studio may leave IDs out. Ours must not repeat in the next turn.
 func TestStudioCallsWithoutIDsDifferBetweenTurns(t *testing.T) {
 	seen := map[string]bool{}
-	for _, signature := range []string{"U0lH", "U0lI"} {
-		stream := `data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"type":"function","function":{"name":"f","arguments":"{}"},"extra_content":{"google":{"thought_signature":"` + signature + `"}}},{"index":0,"type":"function","function":{"name":"f","arguments":"{}"}}]}}]}` +
+	for _, first := range []string{`"extra_content":{"google":{"thought_signature":"U0lH"}}`, `"extra_content":{"google":{"thought_signature":"U0lI"}}`, `"id":"a"`, `"id":"b"`} {
+		stream := `data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"type":"function","function":{"name":"f","arguments":"{}"},` + first + `},{"index":0,"type":"function","function":{"name":"f","arguments":"{}"}}]}}]}` +
 			"\n\n" + `data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}` + "\n\ndata: [DONE]\n\n"
 		var native bytes.Buffer
 		if err := translateChatStreamForModel(strings.NewReader(stream), &native, "google-ai-studio", standardChatStream, "m"); err != nil {
@@ -393,8 +393,8 @@ func TestStudioCallsWithoutIDsDifferBetweenTurns(t *testing.T) {
 			}
 		}
 	}
-	if len(seen) != 4 || !seen["call_0::gas::U0lH"] {
-		t.Fatalf("IDs of two turns with two calls each: %v", seen)
+	if len(seen) != 8 || !seen["call_0::gas::U0lH"] || !seen["a"] {
+		t.Fatalf("IDs of four turns with two calls each: %v", seen)
 	}
 }
 

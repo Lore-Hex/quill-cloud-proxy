@@ -2,6 +2,7 @@ package llm
 
 import (
 	"bufio"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -145,7 +146,7 @@ func translateChatStreamWithLines(r io.Reader, w io.Writer, provider string, pol
 	var toolOrder []int
 	studio := isGoogleGeminiProvider(provider)
 	var studioIndexes studioToolIndexes
-	firstSignature := ""
+	firstCall := "" // its signature or ID
 	var usage *openAIStreamUsage
 	serviceTier := ""
 	thinkingStarted := false
@@ -414,9 +415,9 @@ func translateChatStreamWithLines(r io.Reader, w io.Writer, provider string, pol
 				if studio {
 					signature := studioSignature(delta.ExtraContent)
 					if len(toolCalls) == 0 {
-						firstSignature = signature
+						firstCall = cmp.Or(signature, delta.ID)
 					} else if delta.ID == "" {
-						id = geminiParallelCallID(delta.Index, firstSignature)
+						id = geminiParallelCallID(delta.Index, firstCall)
 					}
 					if signature != "" {
 						id += geminiStudioSignatureDelimiter + signature

@@ -39,14 +39,14 @@ func plainToolID(id string) string { return qtypes.PlainToolID(id) }
 func shortToolHash(value string, size int) string { return qtypes.ShortToolHash(value, size) }
 
 // geminiParallelCallID names a call that came without an ID or a signature.
-// Google signs only the first of several parallel calls. Without a mark of their
-// own the others would have the same ID in every turn, and Anthropic refuses a
-// conversation that repeats an ID.
-func geminiParallelCallID(index int, firstSignature string) string {
-	if firstSignature == "" {
+// Google signs only the first of several parallel calls. Without a mark of that
+// first call the others would have the same ID in every turn, and Anthropic
+// refuses a conversation that repeats an ID.
+func geminiParallelCallID(index int, firstCall string) string {
+	if firstCall == "" {
 		return fmt.Sprintf("call_%d", index)
 	}
-	return fmt.Sprintf("call_%d_%s", index, shortToolHash(firstSignature, 4))
+	return fmt.Sprintf("call_%d_%s", index, shortToolHash(firstCall, 4))
 }
 
 // readsGeminiToolIDs reports whether the route reads signatures out of tool call
@@ -95,6 +95,13 @@ func withPlainToolIDs(
 		}
 	}
 	return req, body
+}
+
+// PlainChatToolIDs returns the conversation as models other than Gemini get it,
+// for code that measures it or sends it on itself.
+func PlainChatToolIDs(messages []qtypes.OpenAIChatMessage) []qtypes.OpenAIChatMessage {
+	plain, _ := plainChatToolIDs(messages)
+	return plain
 }
 
 func plainChatToolIDs(messages []qtypes.OpenAIChatMessage) ([]qtypes.OpenAIChatMessage, bool) {
