@@ -67,7 +67,24 @@ func CanonicalModel(model string) string {
 	if canonical, ok := ModelAliases[model]; ok {
 		return canonical
 	}
+	if native := MigratedDecisionNative(model); native != "" {
+		return "decisionmodelsio-eu/" + native
+	}
 	return model
+}
+
+// MigratedDecisionNative mirrors the router's four Global-to-EU cutovers.
+// Never substitute a rolling profile for a retired pin or rewrite a new SKU.
+func MigratedDecisionNative(model string) string {
+	publisher, native, _ := strings.Cut(model, "/")
+	switch publisher {
+	case "decisionmodelsio", "system1models", "decisionmodelsio-eu", "system1models-eu":
+		switch native {
+		case "s1-fast", "s1-fast-2", "s1-pro", "s1-pro-3":
+			return native
+		}
+	}
+	return ""
 }
 
 func IsTinfoilModel(model string) bool {

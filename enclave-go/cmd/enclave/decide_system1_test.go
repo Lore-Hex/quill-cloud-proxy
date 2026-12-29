@@ -166,6 +166,44 @@ func TestHostedSettlementUsesReportedInputExactlyOnce(t *testing.T) {
 	}
 }
 
+func TestSystem1MigrationAuthorizesAndSettlesOnlyEU(t *testing.T) {
+	probability := 0.9
+	for _, native := range []string{"s1-fast", "s1-fast-2", "s1-pro", "s1-pro-3"} {
+		model := "decisionmodelsio-eu/" + native
+		endpoint := model + "@decisionmodelsio-eu/prepaid"
+		for _, prefix := range []string{"decisionmodelsio", "system1models", "system1models-eu", "decisionmodelsio-eu"} {
+			requested := prefix + "/" + native
+			for _, provider := range []string{"decisionmodelsio-eu", "decisionmodelsio"} {
+				log := &controlPlaneLog{authorizationResponses: []string{fmt.Sprintf(
+					`{"data":{"authorization_id":"a","model":%q,"provider":%q,"endpoint_id":%q,"upstream_model":%q,"usage_type":"Credits"}}`,
+					model, provider, model+"@"+provider+"/prepaid", native)}}
+				server := fakeDecideControlPlane(t, log, provider)
+				client := &fakeDecider{answers: map[string]decide.Answer{"q": {Type: decide.TypeBoolean, Probability: &probability}}}
+				body := `{"model":"` + requested + `","state":"PRIVATE-STATE","questions":{"q":{"type":"boolean","instructions":"Red?"}}}`
+				status, _ := rawDecide(t.Context(), client, trustedrouter.New(server.URL, "test", server.Client()), body)
+				if len(log.authorize) != 1 || log.authorize[0]["model"] != model {
+					t.Fatalf("%s: did not authorize the EU model", requested)
+				}
+				if provider != "decisionmodelsio-eu" {
+					if status != 503 || client.calls != 0 || log.refund != 1 || len(log.settle) != 0 {
+						t.Fatalf("%s: accepted a Global route or failed to refund", requested)
+					}
+					continue
+				}
+				if status != 200 || client.calls != 1 || client.seen.Model != model || log.refund != 0 || len(log.settle) != 1 ||
+					log.settle[0]["selected_model"] != model || log.settle[0]["selected_endpoint"] != endpoint {
+					t.Fatalf("%s: incorrect EU invocation or settlement (HTTP %d)", requested, status)
+				}
+			}
+		}
+	}
+	for _, id := range []string{"decisionmodelsio/s1-pro-2", "decisionmodelsio/reax-1.5", "another/s1-pro", "decisionmodelsio/s1-fast-3"} {
+		if decide.CanonicalModel(id) != id || decide.MigratedDecisionNative(id) != "" {
+			t.Errorf("unexpected migration of %q", id)
+		}
+	}
+}
+
 func TestSystem1UsesVerifiedHostedPath(t *testing.T) {
 	probability := 0.9
 	for _, model := range []string{"system1models/s1-fast", "system1models-eu/s1-pro", "system1models/s1-future", "decisionmodelsio/s1-fast", "decisionmodelsio-eu/s1-pro", "decisionmodelsio/s1-future", "decisionmodelsio-eu/reax-1.5", "decisionmodelsio/another-lab/decision-4b", "cloudflare/clef-flash"} {
