@@ -860,7 +860,7 @@ block is opened, run and answered sealed.
 
 - 3b has ended.
 - The vectors of step 3 pass in the gateway and in the reference client.
-- The rotation constant of step 1 is at 72 hours (step 3, "Epochs"), in
+- The rotation constant of step 1 is at four days (step 3, "Epochs"), in
   an image that has rolled out.
 
 **The first sealed batches are ours.** With the owner's yes for each paid
@@ -939,7 +939,7 @@ observations.
 | --- | --- | --- |
 | The end of 1a | two real releases after `dark` rolls out, every instance holding the epochs that existed before each; the fleet tests stand in for the first rotation | a few days |
 | `shadow` rolls out | the end of 1a, image 1, the acceptance test, safe reporting for the internal checks | one release later, if that work is ready |
-| `held` may roll out | every disqualifying fact from `shadow` investigated and its cause found or recorded as unexplained; the last passing load run, whose batch and custody code `held` ships, whose boots all started after the sample that first reported each fact that needs a run, and whose internal conditions are established; the admission and possession gates blocking; and one real rotation of the epoch seen in production. Step 1 makes the next epoch when the newest has 24 hours of its 7-day seal window left (72 hours once step 3's constant is in), so the first rotation comes about 6 days after the first epoch | the later of the passing run and the first real rotation |
+| `held` may roll out | every disqualifying fact from `shadow` investigated and its cause found or recorded as unexplained; the last passing load run, whose batch and custody code `held` ships, whose boots all started after the sample that first reported each fact that needs a run, and whose internal conditions are established; the admission and possession gates blocking; and one real rotation of the epoch seen in production. Step 1 makes the next epoch when the newest has four days of its 7-day seal window left, so a rotation comes about every three days | the later of the passing run and the first real rotation |
 | Step 3's reader, deleting, then `accept` | one release each, and deletions seen in production between the second and the third; the code can be reviewed and merged during `shadow` | about a week |
 
 The earlier **four to five weeks** from `dark` to the first sealed batch

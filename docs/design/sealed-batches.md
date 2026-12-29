@@ -774,8 +774,8 @@ and an epoch leaves it only at `open_not_after`.
 - An epoch whose rule this build does not implement is not imported.
 - **Capacity is 256 epochs, and a held epoch is never dropped to make
   room.** At capacity, a new epoch is neither created nor imported, and one
-  error line says so. (Weekly rotation keeps about seven epochs alive; the
-  rest of the room is for duplicates from separate cold starts.)
+  error line says so. (A new epoch every three days keeps about fourteen
+  alive; the rest of the room is for duplicates from separate cold starts.)
 
 **An epoch is advertised for sealing only once it has spread.** An
 instance learns where an epoch is held from other instances' signed
@@ -793,12 +793,12 @@ of these hold:
 The 30 minutes are the time that a new epoch is given to spread. An epoch
 made 12 hours ago has had that time, and a new instance that imports it
 does not wait it out again. The next epoch is due when the newest one has
-24 hours of its seal window left, and is normally made within minutes. It is
+four days of its seal window left, and is normally made within minutes. It is
 then old long before that window ends, so an instance that holds both has an
 old one to offer. There can be a time without one in the first 12 hours
-after a cold start, and when the next epoch is made about 12 hours late or
-later (while the list is a release's transitional one, no epoch is made). A
-client also wants a minute of the window left.
+after a cold start, and when the next epoch is made about three and a half
+days late or later (while the list is a release's transitional one, no epoch
+is made). A client also wants a minute of the window left.
 
 Once it advertises an epoch it keeps doing so. Until then the epoch is
 `pending`: held, usable to open what a peer's client sealed, and not
@@ -1102,10 +1102,13 @@ requester's hand-off key. A response is bound to one request hash.
   If two instances each make one, both epochs spread and the preference
   rule picks the same one wherever both are held. No job is lost by that,
   because each job names its epoch.
-- **Rotation.** When no held epoch has more than 24 hours of seal window
+- **Rotation.** When no held epoch has more than four days of seal window
   left, a holder waits a random time up to 10 minutes, publishes a request
   and reads its answers, checks again, and only then makes the next epoch
-  under the lock.
+  under the lock. In steady state one is made every three days, and two or
+  three are inside their seal window. An older one takes no new batch once
+  its window has ended, stays for the batches it has, and is destroyed at
+  its `open_not_after`.
 - Making an epoch needs an accepted, unexpired list that names the
   instance's own image and no other, and room in the keyring. A list
   that names a second image is a release's transitional list: while an

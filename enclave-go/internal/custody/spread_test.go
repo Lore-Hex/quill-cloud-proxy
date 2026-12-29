@@ -257,14 +257,14 @@ func TestADrainAndABootHoldKeepAnOldEpochBack(t *testing.T) {
 }
 
 // Why an epoch is old at 12 hours: the next one is due while the newest one
-// has 24 hours of its seal window left. Made in the first 12 of them, it is
-// old when that window ends, and an instance that holds both has an old epoch
-// to offer at every second. These are cases of the keyring alone: a client
-// also wants a minute of the seal window left, which is not part of them.
+// has 4 days of its seal window left. Made in the first three and a half of
+// them, it is old when that window ends, and an instance that holds both has an
+// old epoch to offer at every second. These are cases of the keyring alone: a
+// client also wants a minute of the seal window left, which is not part of them.
 func TestAnInstanceThatStartsAtAnyTimeFindsAnOldEpochToOffer(t *testing.T) {
 	const halfDay = 12 * 60 * 60
 	newest := recordAt(testStart, 0x01)
-	due := newest.SealNotAfter - 2*halfDay
+	due := newest.SealNotAfter - 8*halfDay
 
 	// offers is the epoch that an instance prefers which starts at the given
 	// time and takes the newest epoch and the next one, or no id.
@@ -274,11 +274,11 @@ func TestAnInstanceThatStartsAtAnyTimeFindsAnOldEpochToOffer(t *testing.T) {
 		a.keyring.merge([]epochHandle{handleFor(t, newest, seedBytes(1))}, "europe-west4", testStart)
 		fleet.clock.Set(due - 1)
 		if a.keyring.NeedsRotation() {
-			t.Fatalf("setup: the next epoch is due earlier than 24 hours before the seal window ends")
+			t.Fatalf("setup: the next epoch is due earlier than 4 days before the seal window ends")
 		}
 		fleet.clock.Set(due)
 		if !a.keyring.NeedsRotation() {
-			t.Fatalf("setup: the next epoch is not due 24 hours before the seal window ends")
+			t.Fatalf("setup: the next epoch is not due 4 days before the seal window ends")
 		}
 		fresh := fleet.start("new", testDigest("a"), "us-central1-a")
 		fleet.clock.Set(at)
@@ -287,7 +287,7 @@ func TestAnInstanceThatStartsAtAnyTimeFindsAnOldEpochToOffer(t *testing.T) {
 		return id
 	}
 
-	for _, late := range []int64{0, 12 * 60, halfDay} {
+	for _, late := range []int64{0, 12 * 60, halfDay, 7 * halfDay} {
 		next := recordAt(due+late, 0x02)
 		old := next.CreatedAt + halfDay
 		for _, c := range []struct {
@@ -306,7 +306,7 @@ func TestAnInstanceThatStartsAtAnyTimeFindsAnOldEpochToOffer(t *testing.T) {
 		}
 	}
 	// One second more, and there is a second without an old epoch.
-	if got := offers(newest.SealNotAfter, recordAt(due+halfDay+1, 0x02)); got != (EpochID{}) {
+	if got := offers(newest.SealNotAfter, recordAt(due+7*halfDay+1, 0x02)); got != (EpochID{}) {
 		t.Errorf("an epoch that is not old is offered at once: %v", got)
 	}
 }

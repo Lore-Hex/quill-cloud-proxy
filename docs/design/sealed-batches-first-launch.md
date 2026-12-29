@@ -105,8 +105,10 @@ Consequences, each of which S or R said otherwise:
   deletion marker, `410 batch_deleted` or fourth task to remove jobs
   after seven days. The delete switch stays `off`.
   Unlike S's `off` row, this still enforces the 28-day read limit.
-- **The rotation constant stays at 24 hours.** S changes it to 72 for the
-  longest Pool orders; a managed job never needs it (S, "Epochs").
+- **The rotation constant is four days.** The launch itself kept the 24
+  hours of step 1. With four days there are two epochs or three to seal to
+  in steady state, and what keeps the next one from being made has to last
+  four days, not one, before sealed creates are refused ("What it costs").
 - **A lost marker without a final summary** gives the owner
   `410 sealing_key_lost`. The gateway serves no partial answers and
   omits `"partial":true`. It treats a read with `partial=1` just like
@@ -819,9 +821,9 @@ only then does the interlock count.
 
 **What it costs.** While a list names more than one image, no epoch is
 made. A release that fails leaves it so until a later release ends. An
-epoch's seal window is seven days, and its successor is made during the
-last of them. If the list names more than one image through all of that
-day, no client can seal to an epoch after the window's end, until an
+epoch's seal window is seven days, and its successor is due when four of
+them are left. If the list names more than one image through all of those
+four days, no client can seal to an epoch after the window's end, until an
 instance has accepted a list of one image and made the next epoch, and
 a holder has advertised it. A create that was sealed in time is still
 accepted for two minutes (S, "Epochs"); after that sealed creates are
@@ -1085,7 +1087,7 @@ can proceed side by side; so can the work at the control plane.
 | D, "Decisions", "What step 3 will need" and "Later steps" (retention and deletion of finished answers) | "The scope of the first launch". Ordinary batches keep their existing retention |
 | S, "The switches", "Reading", "Finishing a sealed job" and "The seven days" (deletion markers, delete route, fourth task and read window) | "The scope of the first launch" and "The switches". Delete stays `off`. Finished reads end at 28 days |
 | S, "Running a sealed job", "The item's state": the separate state object that stays as an index; "Finishing a sealed job", step 4, and every other place that names a sealed managed job's state objects | "Sealed managed execution": the state stands in the answer alone |
-| S, "Epochs": the change from 24 hours to 72 | Deferred with sealed Pool |
+| S, "Epochs": the change of the rotation constant from 24 hours | Made after the launch, for every sealed job ("The scope of the first launch") |
 | S, "The hard end", "A lost key and a sealed job" and every offer of `partial=1` or `"partial":true` | No partial read. Giving up leaves objects for bucket lifecycle cleanup |
 | S, "The hard end": of a job whose epoch is lost, "its summary is never written" | A holder that comes back can write it. The summary then decides ("The scope of the first launch") |
 | S, "What the enclave does with a sealed create", step 4: a lost marker answers `410 sealing_key_lost` whatever else is stored | The final summary is looked for before the lost marker, as in a read with valid headers. Deletion markers are deferred from the first launch |
@@ -1099,7 +1101,7 @@ can proceed side by side; so can the work at the control plane.
 | R, "Readers before writers", for the first `test` release | "How far back": the first image with the capabilities may carry `test`. `accept` still waits for one release |
 | R, 1c, "The way back": before `held` the gate can be put back to reporting; "When something goes wrong", the column "In `dark`": nothing depends on an epoch, and a release is taken back to the image before it | From the first `test` release on, sealed jobs depend on the epochs. The interlock's checks stay blocking, the column "In `held` and after" is the one that applies to sealed jobs, and a release is taken back no further than "How far back" allows. One row of that column changes: if format 3 storage misbehaves, the way back is the current image with create at `off`, and the storage switch stays where it is |
 | R, 3b (live deletion checks and public text for jobs created under `held`) | Deferred. "Conditions" requires policy readback, finishing evidence and read-window tests before `accept` |
-| R, 3c: the Pool batch among the first sealed batches, and the 72-hour constant | Managed only |
+| R, 3c: the Pool batch among the first sealed batches, and the longer rotation margin as a condition | Managed only. The margin was changed after the launch |
 | L as a whole, as the gate of stage 2b | "Qualification". L's driver limits are used as written, from the test workspace of "The switches". Its stand-in provider and that provider's commitment, prices, key and receipts are not built for the first launch: test jobs run on real providers at real prices. Its `shadow` facts are not a condition |
 | L, the forced cases: "for both managed and Pool"; the signed `closed=yes` facts and the verified archived closure of the stopped boot; the `ok[..]` witness cells | Managed jobs only. The stopped boot is shown by the cloud's own record of the orderly stop and by a lease that is not renewed after it. The takeover by a different verified boot, the store's generations and the reconciliation are as written |
 | R, stage 4, and `sealed-batches-step-4.md`, "What ships, and in what order" | Unchanged: previews before `accept`; the labels come off after the runs that "Conditions" asks under `accept` |
