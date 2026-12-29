@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -434,7 +435,7 @@ func (c cacheCall) run(t *testing.T, ingress bool) (body, settled string) {
 // asyncAuthorizeResponse is the fixture's authorization for a request of route
 // by provider. Only Anthropic's input count leaves out the cached tokens, and
 // the price snapshot must agree for a stream to settle async.
-func asyncAuthorizeResponse(t *testing.T, route, provider string, stream, stageD bool) any {
+func asyncAuthorizeResponse(t *testing.T, route, provider string, stream, stageD bool, fallbacks ...string) any {
 	t.Helper()
 	key := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{1}, 32))
 	t.Setenv("TR_ASYNC_SETTLE_TICKET_PUBLIC_KEYS", `{"test":"router-fixture~`+base64.RawURLEncoding.EncodeToString(key.Public().(ed25519.PublicKey))+`"}`)
@@ -455,14 +456,27 @@ func asyncAuthorizeResponse(t *testing.T, route, provider string, stream, stageD
 	model := provider + "/billing-v1"
 	endpoint := model + "@" + provider + "/prepaid"
 	if provider == "anthropic" {
-		candidate := data["billing_snapshot"].(map[string]any)["candidates"].([]any)[0].(map[string]any)
+		snapshot := data["billing_snapshot"].(map[string]any)
+		candidates := snapshot["candidates"].([]any)
+		routes := []any{map[string]any{"provider": provider, "model": model, "endpoint_id": endpoint, "usage_type": "Credits"}}
+		for _, next := range fallbacks {
+			route := map[string]any{"provider": next, "model": next + "/billing-v1", "endpoint_id": next + "/billing-v1@" + next + "/prepaid", "usage_type": "Credits"}
+			candidate := maps.Clone(candidates[0].(map[string]any))
+			candidate["provider"], candidate["model_id"], candidate["endpoint_id"] = route["provider"], route["model"], route["endpoint_id"]
+			candidates, routes = append(candidates, candidate), append(routes, route)
+		}
+		candidate := candidates[0].(map[string]any)
 		candidate["provider"], candidate["model_id"], candidate["endpoint_id"], candidate["prompt_convention"] = provider, model, endpoint, "excludes_cache"
-		raw, _ := json.Marshal(data["billing_snapshot"])
-		snapshot, err := billingv1.ParseSnapshot(raw)
+		snapshot["candidates"] = candidates
+		if len(fallbacks) > 0 {
+			data["route_candidates"] = routes
+		}
+		raw, _ := json.Marshal(snapshot)
+		parsed, err := billingv1.ParseSnapshot(raw)
 		if err != nil {
 			t.Fatal(err)
 		}
-		hash, err := billingv1.CanonicalHash(snapshot)
+		hash, err := billingv1.CanonicalHash(parsed)
 		if err != nil {
 			t.Fatal(err)
 		}

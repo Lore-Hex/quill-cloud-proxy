@@ -383,7 +383,7 @@ func decodeFinalSettlement(data []byte, hash string, charge int64, auth *Authori
 		if f.V != 1 || f.ID != auth.AuthorizationID+".settle" || f.URL != auth.SettlementStatusURL || f.Cost == nil || (f.Status != "settled" && f.Status != "refunded") || a.Status != "duplicate" || a.PayloadHash == nil || *a.PayloadHash != hash || a.SettlementStatus == nil || *a.SettlementStatus != f.Status {
 			return nil, errors.New("snapshot sync invalid finalization")
 		}
-		result = &SettleResult{Settled: f.Status == "settled", AlreadySettled: true, FinalizationOutcome: f.Status, CostMicrodollars: int(*f.Cost), CostMicrodollarsKnown: true}
+		result = &SettleResult{ByTicket: true, Settled: f.Status == "settled", AlreadySettled: true, FinalizationOutcome: f.Status, CostMicrodollars: int(*f.Cost), CostMicrodollarsKnown: true}
 	}
 	if (!result.Settled && !result.AlreadySettled) || !result.HasCost() {
 		return nil, errors.New("snapshot sync incomplete result")
@@ -448,7 +448,7 @@ func (c *Client) asyncSettlementAttempt(ctx context.Context, endpoint int, raw [
 			return nil, false, "amount_mismatch"
 		}
 		asyncLog(a.Status, "")
-		return &SettleResult{TrustedRouterSettlement: p, CostMicrodollars: int(p.CostMicrodollars), CostMicrodollarsKnown: true}, false, ""
+		return &SettleResult{ByTicket: true, TrustedRouterSettlement: p, CostMicrodollars: int(p.CostMicrodollars), CostMicrodollarsKnown: true}, false, ""
 	}
 	return nil, true, "unknown"
 }

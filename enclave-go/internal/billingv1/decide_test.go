@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"slices"
 	"testing"
 )
 
@@ -62,6 +63,15 @@ func TestDecideEligibilityAndEnvelope(t *testing.T) {
 				if _, err = ParseEnvelope(encoded); err != nil {
 					t.Fatal("eligible envelope cannot round trip")
 				}
+			}
+			// The parser knows the names of the routes, whichever may be streamed.
+			encoded, err := json.Marshal(terminal)
+			if err != nil {
+				t.Fatal(err)
+			}
+			known := slices.Contains([]string{"chat.completions", "responses", "messages", "decide"}, tc.route)
+			if _, err = ParseEnvelope(encoded); (err == nil) != known {
+				t.Errorf("the envelope parses: %t, want %t", err == nil, known)
 			}
 		})
 	}

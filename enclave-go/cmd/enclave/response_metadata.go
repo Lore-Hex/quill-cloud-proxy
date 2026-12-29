@@ -162,23 +162,18 @@ func selectedRouteUsage(authorization *trustedrouter.Authorization, settlement *
 	return routeUsage
 }
 
-// namingTheRoute is the settlement with what served and how it was paid. The
-// answer to a settle with a ticket gives neither, and annotateMessagesUsage
-// takes both from the settlement.
+// namingTheRoute is the settlement as annotateMessagesUsage needs it: with what
+// served and how that was paid. Only the answer to a settle with a ticket gives
+// neither; a settlement of another kind stays as it is, also one that has
+// nothing but a cost worked out here.
 func namingTheRoute(settlement *trustedrouter.SettleResult, authorization *trustedrouter.Authorization, selectedRoute *selectedRouteTracker) *trustedrouter.SettleResult {
-	if settlement == nil {
-		return nil
+	if settlement == nil || !settlement.ByTicket {
+		return settlement
 	}
 	named := *settlement
-	if named.Model == "" {
-		named.Model = selectedRoute.Model("", authorization)
-	}
-	if named.Provider == "" {
-		named.Provider = selectedRoute.Provider("", authorization)
-	}
-	if named.UsageType == "" {
-		named.UsageType = authorization.UsageType
-	}
+	named.Model = selectedRoute.Model("", authorization)
+	named.Provider = selectedRoute.Provider("", authorization)
+	named.UsageType = authorization.UsageType
 	return &named
 }
 

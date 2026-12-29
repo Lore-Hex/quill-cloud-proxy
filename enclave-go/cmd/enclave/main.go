@@ -3219,9 +3219,7 @@ func serveMessages(
 			writeAnthropicError(conn, 502, "settlement failed")
 			return
 		}
-		if trGateway.AsyncSettlementNegotiated(authorization) {
-			settlement = namingTheRoute(settlement, authorization, selectedRoute)
-		}
+		settlement = namingTheRoute(settlement, authorization, selectedRoute)
 		responseBody, err := annotateMessagesUsage(envelope.Bytes(), settlement, authorization, result.Usage, cacheRequestFor(ctx, anthropicReq), usage)
 		if err != nil {
 			writeAnthropicError(conn, 500, "messages encoding error")
