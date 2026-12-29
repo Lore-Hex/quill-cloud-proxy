@@ -27,6 +27,7 @@ func serveResponsesWebSearchJSON(
 	text, annotations := ensureWebSearchCitations(outcome.Final.Result.Text, outcome.WebCalls, responseTextConfig(req))
 	req.Response.WebSearchCalls = outcome.WebCalls
 	req.Response.OutputAnnotations = annotations
+	setWebSearchServiceTier(req.Response, outcome.Final.Result)
 	var body bytes.Buffer
 	if err := adapter.WriteResponsesResponse(
 		&body,
@@ -51,6 +52,22 @@ func serveResponsesWebSearchJSON(
 		return
 	}
 	writeJSONResponse(conn, http.StatusOK, annotated)
+}
+
+// setWebSearchServiceTier reports the tier that served the answer, in place of
+// the one the caller asked for. A tier word that would name a hidden provider
+// is left out.
+func setWebSearchServiceTier(meta *types.ResponseRequestMeta, final adapter.StreamResult) {
+	if final.Usage == nil {
+		return
+	}
+	tier := adapter.NeutralServiceTier(final.Usage.ServiceTier, false)
+	if strings.EqualFold(final.Usage.ServiceTier, types.ServiceTierUltrafast) {
+		tier = types.ServiceTierUltrafast
+	}
+	if tier != "" {
+		meta.ActualServiceTier = tier
+	}
 }
 
 func annotateResponsesWebSearchUsage(body []byte, outcome responsesWebSearchOutcome) ([]byte, error) {
@@ -435,6 +452,7 @@ func (emitter *responsesWebSearchEmitter) Finish(outcome responsesWebSearchOutco
 	text, annotations := ensureWebSearchCitations(outcome.Final.Result.Text, outcome.WebCalls, responseTextConfig(emitter.req))
 	emitter.req.Response.WebSearchCalls = outcome.WebCalls
 	emitter.req.Response.OutputAnnotations = annotations
+	setWebSearchServiceTier(emitter.req.Response, outcome.Final.Result)
 	completed := adapter.BuildResponsesObject(
 		emitter.responseID, emitter.model, text, outcome.Final.Result.ToolCalls,
 		outcome.InputTokens, outcome.OutputTokens, outcome.CachedTokens, outcome.ReasoningTokens,

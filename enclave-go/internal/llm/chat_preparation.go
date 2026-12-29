@@ -155,7 +155,7 @@ func PrepareChatRequest(provider, upstreamModel string, req *qtypes.OpenAIChatRe
 	path := directChatCompletionsPath(provider)
 	if ultrafast {
 		// The route is the tier: a tier the caller names does not change it.
-		reqBody.Model, reqBody.ServiceTier = upstreamID, ServiceTierUltrafast
+		reqBody.Model, reqBody.ServiceTier = upstreamID, qtypes.ServiceTierUltrafast
 	}
 	nativeResponses := ultrafast || useOpenAIResponses(provider, reqBody)
 	if req != nil && req.Response != nil && req.Response.NativeCustom != nil {

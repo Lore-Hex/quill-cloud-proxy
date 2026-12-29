@@ -652,7 +652,19 @@ func RelayAnthropicStreamWithOptions(r io.Reader, w io.Writer, messageID, model 
 			},
 		})
 	}
-	closeTextBlock := func() error {
+	// thinkingIndex is the public index of an open thinking block, or -1. A
+	// translated stream starts one and does not always stop it.
+	thinkingIndex := -1
+	closeOpenBlock := func() error {
+		if thinkingIndex >= 0 {
+			index := thinkingIndex
+			thinkingIndex = -1
+			if err := writeEvent("content_block_stop", map[string]any{
+				"type": "content_block_stop", "index": index,
+			}); err != nil {
+				return err
+			}
+		}
 		if !textBlockOpen {
 			return nil
 		}
@@ -795,7 +807,7 @@ func RelayAnthropicStreamWithOptions(r io.Reader, w io.Writer, messageID, model 
 				if err := ensureStarted(); err != nil {
 					return StreamResult{}, err
 				}
-				if err := closeTextBlock(); err != nil {
+				if err := closeOpenBlock(); err != nil {
 					return StreamResult{}, err
 				}
 				if delta := getMap(pub, "delta"); getString(delta, "stop_reason") != "" {
@@ -841,7 +853,7 @@ func RelayAnthropicStreamWithOptions(r io.Reader, w io.Writer, messageID, model 
 			if err := ensureStarted(); err != nil {
 				return StreamResult{}, err
 			}
-			if err := closeTextBlock(); err != nil {
+			if err := closeOpenBlock(); err != nil {
 				return StreamResult{}, err
 			}
 			origIndex := getInt(pub, "index")
@@ -849,6 +861,9 @@ func RelayAnthropicStreamWithOptions(r io.Reader, w io.Writer, messageID, model 
 			nextIndex++
 			toolIndexMap[origIndex] = outIndex
 			pub["index"] = outIndex
+			if getString(getMap(pub, "content_block"), "type") == "thinking" {
+				thinkingIndex = outIndex
+			}
 			if err := writeEvent(eventName, pub); err != nil {
 				return StreamResult{}, err
 			}
@@ -859,6 +874,9 @@ func RelayAnthropicStreamWithOptions(r io.Reader, w io.Writer, messageID, model 
 			delta := getMap(pub, "delta")
 			if delta != nil && getString(delta, "type") == "text_delta" {
 				if !textBlockOpen {
+					if err := closeOpenBlock(); err != nil {
+						return StreamResult{}, err
+					}
 					textBlockOpen = true
 					textIndex = nextIndex
 					nextIndex++
@@ -872,6 +890,21 @@ func RelayAnthropicStreamWithOptions(r io.Reader, w io.Writer, messageID, model 
 				}
 				pub["index"] = textIndex
 			} else if mapped, ok := toolIndexMap[getInt(pub, "index")]; ok {
+				if delta != nil && getString(delta, "type") == "thinking_delta" && mapped != thinkingIndex {
+					// More thinking after its block was closed for text or a tool.
+					if err := closeOpenBlock(); err != nil {
+						return StreamResult{}, err
+					}
+					mapped = nextIndex
+					nextIndex++
+					toolIndexMap[getInt(pub, "index")], thinkingIndex = mapped, mapped
+					if err := writeEvent("content_block_start", map[string]any{
+						"type": "content_block_start", "index": mapped,
+						"content_block": map[string]any{"type": "thinking", "thinking": ""},
+					}); err != nil {
+						return StreamResult{}, err
+					}
+				}
 				pub["index"] = mapped
 			}
 			if err := writeEvent(eventName, pub); err != nil {
@@ -881,6 +914,9 @@ func RelayAnthropicStreamWithOptions(r io.Reader, w io.Writer, messageID, model 
 			if mapped, ok := toolIndexMap[getInt(pub, "index")]; ok {
 				pub["index"] = mapped
 			}
+			if getInt(pub, "index") == thinkingIndex {
+				thinkingIndex = -1
+			}
 			if err := writeEvent(eventName, pub); err != nil {
 				return StreamResult{}, err
 			}
@@ -888,7 +924,7 @@ func RelayAnthropicStreamWithOptions(r io.Reader, w io.Writer, messageID, model 
 			if err := ensureStarted(); err != nil {
 				return StreamResult{}, err
 			}
-			if err := closeTextBlock(); err != nil {
+			if err := closeOpenBlock(); err != nil {
 				return StreamResult{}, err
 			}
 			if delta := getMap(pub, "delta"); delta != nil {
@@ -903,7 +939,7 @@ func RelayAnthropicStreamWithOptions(r io.Reader, w io.Writer, messageID, model 
 			if err := ensureStarted(); err != nil {
 				return StreamResult{}, err
 			}
-			if err := closeTextBlock(); err != nil {
+			if err := closeOpenBlock(); err != nil {
 				return StreamResult{}, err
 			}
 			if pub != nil {

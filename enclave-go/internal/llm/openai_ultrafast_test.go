@@ -74,14 +74,6 @@ func TestUltrafastIsOnlyTheReviewedOpenAIRoutes(t *testing.T) {
 			t.Errorf("%s %s became %s", tc.provider, tc.model, got)
 		}
 	}
-	for model, want := range map[string]bool{
-		"openai/gpt-6.2-astra-ultrafast": true, " OpenAI/GPT-6-Astra-Ultrafast ": true,
-		"openai/gpt-6.2-astra": false, "gpt-6.2-astra-ultrafast": false, "z-ai/glm-5.3-flash-ultrafast": false, "": false,
-	} {
-		if OpenAIUltrafastModel(model) != want {
-			t.Errorf("OpenAIUltrafastModel(%q) != %v", model, want)
-		}
-	}
 }
 
 func TestUltrafastStandardRouteIsUnchanged(t *testing.T) {

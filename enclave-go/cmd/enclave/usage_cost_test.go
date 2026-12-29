@@ -629,6 +629,28 @@ func TestSnapshotPromiseIgnoresReportedServiceTier(t *testing.T) {
 	}
 }
 
+// OpenAI served an Ultrafast route at the standard tier: the settle charges the
+// plain model's price, so the frozen Ultrafast one is neither reported as the
+// cost nor compared with the charge.
+func TestLoweredUltrafastTierReportsNoFrozenPrice(t *testing.T) {
+	const model = "openai/gpt-6.2-astra-ultrafast"
+	const endpoint = model + "@openai/prepaid"
+	auth := costReportingAuthorization()
+	auth.Model, auth.Provider, auth.EndpointID, auth.CandidatePrices[0].EndpointID = model, "openai", endpoint, endpoint
+	usage := trustedrouter.Usage{RouteType: "responses", SelectedEndpoint: endpoint, SelectedModel: model, InputTokens: 2, OutputTokens: 2}
+	if got := reportedSettlement(nil, auth, usage, nil); !got.HasCost() || got.CostMicrodollars != 15 {
+		t.Fatalf("served at Ultrafast: %+v", got)
+	}
+	usage.ServiceTier = "default"
+	if got := reportedSettlement(nil, auth, usage, context.DeadlineExceeded); got.HasCost() {
+		t.Fatalf("a lowered tier reported the frozen price: %+v", got)
+	}
+	settled := &trustedrouter.SettleResult{CostMicrodollars: 5, CostMicrodollarsKnown: true}
+	if log := captureStderr(t, func() { reportedSettlement(settled, auth, usage, nil) }); log != "" {
+		t.Fatalf("a correct charge was logged as a mismatch: %q", log)
+	}
+}
+
 func TestOldControlPlaneOmitsPricePromise(t *testing.T) {
 	encoded, err := json.Marshal(costReportingAuthorization())
 	if err != nil {

@@ -3406,6 +3406,12 @@ func applyCacheUsage(usage *trustedrouter.Usage, result adapter.StreamResult) {
 		providerTier = result.Usage.ServiceTier
 	}
 	usage.ShadowObservation = trustedrouter.ObserveShadowUsage(result.Usage != nil, providerTier)
+	if types.OpenAIUltrafastEndpoint(usage.SelectedEndpoint) {
+		// This route's own price is the Ultrafast price, whatever tier the
+		// caller named. Only another tier that OpenAI reports, below, tells the
+		// control plane that the request was served and is priced at that one.
+		usage.ServiceTier = ""
+	}
 	if result.Usage == nil {
 		return
 	}
@@ -3418,12 +3424,7 @@ func applyCacheUsage(usage *trustedrouter.Usage, result adapter.StreamResult) {
 	// than were written.
 	usage.CacheCreation1hInputTokens = max(min(result.Usage.CacheCreation1hInputTokens, result.Usage.CacheCreationInputTokens), 0)
 	usage.InputExcludesCache = result.Usage.InputExcludesCache
-	if strings.EqualFold(result.Usage.ServiceTier, llm.ServiceTierUltrafast) {
-		// Only an Ultrafast route is served at this tier, and its own price is
-		// the tier's. "default" on such a route tells the control plane that
-		// the provider served the request at the standard tier instead.
-		usage.ServiceTier = ""
-	} else if tier, ok := canonicalServiceTier(result.Usage.ServiceTier); ok {
+	if tier, ok := canonicalServiceTier(result.Usage.ServiceTier); ok {
 		usage.ServiceTier = tier
 	}
 }
@@ -3455,8 +3456,7 @@ func canonicalServiceTier(reported string) (string, bool) {
 }
 
 func requestedServiceTierForSettlement(req *types.OpenAIChatRequest) string {
-	if req == nil || llm.OpenAIUltrafastModel(req.Model) {
-		// What the caller asked for says nothing about the tier that served.
+	if req == nil {
 		return ""
 	}
 	switch strings.ToLower(strings.TrimSpace(req.ServiceTier)) {
