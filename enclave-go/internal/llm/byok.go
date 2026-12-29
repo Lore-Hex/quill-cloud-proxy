@@ -575,6 +575,9 @@ func buildOpenAICompatibleRequest(
 	}
 	applyFireworksReasoningContract(provider, upstreamID, req, body, &reqBody)
 	applyGeminiParameterContract(provider, upstreamID, &reqBody)
+	if isGoogleGeminiProvider(provider) {
+		reqBody.Messages = studioToolCalls(upstreamID, msgs)
+	}
 	applyMistral5ParameterContract(provider, upstreamID, req, body, &reqBody)
 	applyRiverReasoningContract(provider, upstreamID, req, body, &reqBody)
 	applySubquadraticParameterContract(provider, req, body, &reqBody)

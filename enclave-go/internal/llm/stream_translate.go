@@ -143,6 +143,8 @@ func translateChatStreamWithLines(r io.Reader, w io.Writer, provider string, pol
 	stopReason := "end_turn"
 	toolCalls := map[int]*openAIToolCallAccumulator{}
 	var toolOrder []int
+	studio := isGoogleGeminiProvider(provider)
+	var studioIndexes studioToolIndexes
 	var usage *openAIStreamUsage
 	serviceTier := ""
 	thinkingStarted := false
@@ -209,6 +211,8 @@ func translateChatStreamWithLines(r io.Reader, w io.Writer, provider string, pol
 							Name      string `json:"name"`
 							Arguments string `json:"arguments"`
 						} `json:"function"`
+						// Raw, because only Google's shape is known.
+						ExtraContent json.RawMessage `json:"extra_content"`
 					} `json:"tool_calls"`
 				} `json:"delta"`
 				FinishReason *string `json:"finish_reason"`
@@ -383,6 +387,9 @@ func translateChatStreamWithLines(r io.Reader, w io.Writer, provider string, pol
 			}
 		}
 		for _, delta := range choice.Delta.ToolCalls {
+			if studio {
+				delta.Index = studioIndexes.resolve(delta.Index, delta.ID, delta.Function.Name)
+			}
 			call := toolCalls[delta.Index]
 			if strict && (delta.Index < 0 || (delta.Type != "" && delta.Type != "function") ||
 				(call == nil && (delta.ID == "" || delta.Function.Name == "")) ||
@@ -394,6 +401,9 @@ func translateChatStreamWithLines(r io.Reader, w io.Writer, provider string, pol
 				id := delta.ID
 				if id == "" {
 					id = fmt.Sprintf("call_%d", delta.Index)
+				}
+				if signature := studioSignature(delta.ExtraContent); studio && signature != "" {
+					id += geminiStudioSignatureDelimiter + signature
 				}
 				call = &openAIToolCallAccumulator{ID: id, Name: delta.Function.Name}
 				toolCalls[delta.Index] = call
@@ -457,7 +467,9 @@ func translateChatStreamWithLines(r io.Reader, w io.Writer, provider string, pol
 	}
 	// A Maple worker can finish a named call with "stop".
 	// Only upgrade a validated call after authenticated EOF.
-	if policy == mapleToolStream && stopReason == "end_turn" && len(toolCalls) > 0 {
+	// AI Studio finishes every call that way, so there the finish must have come:
+	// a stream that was cut off is not a finished call.
+	if (policy == mapleToolStream || (studio && sawFinish)) && stopReason == "end_turn" && len(toolCalls) > 0 {
 		stopReason = "tool_use"
 	}
 	if provider == "tencent" && (!sawDone || !sawFinish || usage == nil || usage.PromptTokens <= 0 || usage.CompletionTokens < 0) {
