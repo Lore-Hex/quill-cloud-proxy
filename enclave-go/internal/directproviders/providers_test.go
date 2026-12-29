@@ -136,6 +136,23 @@ func TestCloudConfigurationsCoverEverySpec(t *testing.T) {
 		t.Fatalf("AWS parent direct providers = %d, want %d", len(parent), len(specs))
 	}
 
+	// GCP-only additions are absent from the shared registry below. The
+	// serving profile rejects even one unmeasured secret resource name.
+	for _, spec := range GCP() {
+		if _, shared := Lookup(spec.Provider); shared {
+			continue
+		}
+		pin := spec.SecretName
+		if spec.Provider == "inference-net" {
+			pin = `""` // Deliberately disabled in the measured image.
+		} else if !strings.Contains(gcpMIG, "\nconfigure_optional_provider_secret "+spec.SecretEnv+" "+pin+"\n") {
+			t.Errorf("GCP deploy missing binding for %s", spec.Provider)
+		}
+		if !strings.Contains(dockerPolicy, "\nENV "+spec.SecretEnv+"="+pin+"\n") {
+			t.Errorf("GCP measured image missing binding for %s", spec.Provider)
+		}
+	}
+
 	for _, spec := range specs {
 		if parent[spec.Provider] != spec.SecretName {
 			t.Errorf("AWS parent %s secret = %q, want %q", spec.Provider, parent[spec.Provider], spec.SecretName)
