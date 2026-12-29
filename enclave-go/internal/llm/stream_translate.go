@@ -123,7 +123,13 @@ func translateChatStreamWithLines(r io.Reader, w io.Writer, provider string, pol
 		// The serving checkpoint is returned on every chunk, including usage.
 		expectedModel = relicNative + "/lc7chat-s3r400-step425"
 	}
-	if normalized == "river" {
+	edition := managedEditionID(normalized)
+	if edition != "" {
+		if native != edition {
+			return invalid()
+		}
+		expectedModel = edition
+	} else if normalized == "river" {
 		if !riverChatID(native) {
 			return invalid()
 		}
@@ -250,7 +256,10 @@ func translateChatStreamWithLines(r io.Reader, w io.Writer, provider string, pol
 			// Check every event, including the usage trailer. A different
 			// upstream ID is not an alias just because the text looks valid.
 			var model string
-			if json.Unmarshal(chunk.Model, &model) != nil || model != expectedModel {
+			// Some direct editions omit the model on their usage-only trailer.
+			// Never allow that exception on an answer or a conflicting ID.
+			meterOnly := edition != "" && sawFinish && len(chunk.Model) == 0 && len(chunk.Choices) == 0 && chunk.Usage != nil
+			if !meterOnly && (json.Unmarshal(chunk.Model, &model) != nil || model != expectedModel) {
 				return invalid()
 			}
 			// Only chat text and metering are part of the preview contract.

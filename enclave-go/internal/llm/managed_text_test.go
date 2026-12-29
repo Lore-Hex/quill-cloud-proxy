@@ -101,6 +101,10 @@ func TestHetznerManagedEmbeddings(t *testing.T) {
 
 func TestManagedTextDispatch(t *testing.T) {
 	for _, tc := range []struct{ slug, host, path, native string }{
+		{"heabsy", "api.heabsy.com", "/v1", "qwen38-unc"},
+		{"refuseless", "api.refuseless.com", "/v1", "glm-5.3-flash-abliterated"},
+		{"openuncensored", "api.openuncensored.com", "/v1", "deepseek-v4.1-flash-1214-uncensored"},
+		{"lebrel", "attested.lebrel.ai", "/v1", "lebrel/deepseek-v4.1-flash-uncensored"},
 		{"particle", "api.particle.ai", "/v1", "deepseek-ai/deepseek-v41-flash-1017"},
 		{"primalabs", "api.primalabs.ai", "/v1", "primalabs-ai/Kimi-K3.1-Pro"},
 		{"liquid", "api.liquid.ai", "/openai/v1", "lfm3-1.7b"},
@@ -138,10 +142,27 @@ data: {"choices":[],"usage":{"prompt_tokens":9,"completion_tokens":6,"total_toke
 data: [DONE]
 
 `
-				return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(stream))}, nil
+				if managedEditionID(tc.slug) != "" {
+					stream = strings.Replace(stream, `{"choices"`, `{"model":"`+tc.native+`","choices"`, 1)
+				}
+				headers := http.Header{"Content-Type": {"text/event-stream"}}
+				if tc.slug == "openuncensored" {
+					if wire.Routing == nil || wire.Routing.AllowFallbacks || len(wire.Routing.Only) != 1 || wire.Routing.Only[0] != tc.slug {
+						t.Fatal("missing self-hosted pin")
+					}
+					headers.Set("X-OU-Model", tc.native)
+					headers.Set("X-OU-Provider", tc.slug)
+					headers.Set("X-OU-Attempts", "1")
+				} else if wire.Routing != nil {
+					t.Fatal("routing sent to another provider")
+				}
+				return &http.Response{StatusCode: 200, Header: headers, Body: io.NopCloser(strings.NewReader(stream))}, nil
 			})}
 			m := &multiClient{direct: clients}
 			req := qtypes.OpenAIChatRequest{Model: "example/chat"}
+			if managedEditionID(tc.slug) != "" {
+				req.Model = tc.slug + "/" + strings.TrimPrefix(tc.native, tc.slug+"/")
+			}
 			body := &qtypes.AnthropicMessagesRequest{MaxTokens: 32, Messages: []qtypes.AnthropicMessage{{Role: "user", Content: "Reply OK"}}}
 			good := InvokeOptions{Provider: tc.slug, UsageType: "Credits", Model: req.Model, EndpointID: req.Model + "@" + tc.slug + "/prepaid", UpstreamModel: tc.native}
 			for _, alter := range []func(*InvokeOptions, *qtypes.OpenAIChatRequest){
@@ -149,6 +170,14 @@ data: [DONE]
 				func(o *InvokeOptions, _ *qtypes.OpenAIChatRequest) { o.EndpointID = "wrong" },
 				func(o *InvokeOptions, _ *qtypes.OpenAIChatRequest) { o.UpstreamModel = "" },
 				func(o *InvokeOptions, _ *qtypes.OpenAIChatRequest) { o.UpstreamModel = "../other" },
+				func(o *InvokeOptions, _ *qtypes.OpenAIChatRequest) {
+					if managedEditionID(tc.slug) != "" {
+						o.Model = "another/edition"
+						o.EndpointID = o.Model + "@" + tc.slug + "/prepaid"
+					} else {
+						o.EndpointID = ""
+					}
+				},
 				func(o *InvokeOptions, _ *qtypes.OpenAIChatRequest) { o.UsageType = "BYOK" },
 				func(_ *InvokeOptions, r *qtypes.OpenAIChatRequest) { r.ServiceTier = "flex" },
 			} {
@@ -168,5 +197,76 @@ data: [DONE]
 				}
 			}
 		})
+	}
+}
+
+func TestOURequiresOneOwnAttempt(t *testing.T) {
+	for _, field := range []string{"X-OU-Provider", "X-OU-Model", "X-OU-Attempts"} {
+		h := make(http.Header)
+		h.Set("X-OU-Provider", "openuncensored")
+		h.Set("X-OU-Model", "id")
+		h.Set("X-OU-Attempts", "1")
+		if !ouServingMatch(h, "id") {
+			t.Fatal("valid self-hosted receipt rejected")
+		}
+		h.Add(field, "other")
+		if ouServingMatch(h, "id") {
+			t.Fatal("accepted conflicting receipt")
+		}
+		h.Del(field)
+		if ouServingMatch(h, "id") {
+			t.Fatal("accepted missing receipt")
+		}
+		h.Set(field, "other")
+		if ouServingMatch(h, "id") {
+			t.Fatal("accepted fallback receipt")
+		}
+	}
+}
+
+func TestManagedEditionRequiresIdentityAndFinalMeter(t *testing.T) {
+	const native = "lebrel/deepseek-v4.1-flash-uncensored"
+	const stream = `data: {"model":"lebrel/deepseek-v4.1-flash-uncensored","choices":[{"index":0,"delta":{"role":"assistant"}}],"usage":{"prompt_tokens":9,"completion_tokens":0,"total_tokens":9}}
+
+data: {"model":"lebrel/deepseek-v4.1-flash-uncensored","choices":[{"index":0,"delta":{"content":"OK"},"finish_reason":"stop"}]}
+
+data: {"choices":[],"usage":{"prompt_tokens":9,"completion_tokens":2,"total_tokens":11}}
+
+data: [DONE]
+
+`
+	run := func(s string) error {
+		return translateChatStreamForModel(strings.NewReader(s), io.Discard, "lebrel", standardChatStream, native)
+	}
+	if err := run(stream); err != nil {
+		t.Fatal(err)
+	}
+	for _, pair := range [][2]string{{native, "other"}, {`"total_tokens":11`, `"total_tokens":9`},
+		{`"choices":[]`, `"model":"other","choices":[]`}, {"data: [DONE]", ""}} {
+		if run(strings.Replace(stream, pair[0], pair[1], 1)) == nil {
+			t.Fatal("accepted mismatched edition or incomplete result")
+		}
+	}
+}
+
+func TestOpenEditionPrivacy(t *testing.T) {
+	zdr := true
+	for slug, id := range map[string]string{
+		"heabsy":         "heabsy/qwen38-unc",
+		"lebrel":         "lebrel/deepseek-v4.1-flash-uncensored",
+		"openuncensored": "openuncensored/deepseek-v4.1-flash-1214-uncensored",
+		"refuseless":     "refuseless/glm-5.3-flash-abliterated",
+	} {
+		if !openEditionAllowed(&qtypes.ProviderRouting{MinPrivacy: "open"}, slug, id) {
+			t.Fatal("open route incorrectly rejected")
+		}
+		for _, p := range []qtypes.ProviderRouting{
+			{MinPrivacy: "ZDR"}, {MinPrivacy: "trusted"}, {MinPrivacy: "verified"},
+			{MinPrivacy: "confidential"}, {DataCollection: "deny"}, {ZDR: &zdr},
+		} {
+			if openEditionAllowed(&p, slug, id) {
+				t.Fatalf("accepted private floor on %s", slug)
+			}
+		}
 	}
 }

@@ -61,6 +61,9 @@ func (c *openAICompatibleClient) InvokeEmbedding(
 	if c.provider == "maple" || provider == "maple" {
 		return nil, fmt.Errorf("llm/maple: embeddings are unsupported")
 	}
+	if managedEditionID(c.provider) != "" || managedEditionID(provider) != "" {
+		return nil, fmt.Errorf("llm: chat-only provider")
+	}
 	if c.provider == "lithosai" || provider == "lithosai" {
 		return nil, fmt.Errorf("llm/lithosai: embeddings are unsupported")
 	}

@@ -6,6 +6,10 @@ const JuiceBaseURL = "https://api.tryjuice.ai/v1"
 // These credentials must not reach the Nitro parent or the Azure sealed bundle.
 func GCP() []Spec {
 	return append(All(),
+		Spec{Provider: "heabsy", BaseURL: "https://api.heabsy.com/v1", SecretEnv: "QUILL_HEABSY_SECRET", SecretName: "trustedrouter-heabsy-api-key", SecretLabel: "Heabsy chat key"},
+		Spec{Provider: "refuseless", BaseURL: "https://api.refuseless.com/v1", SecretEnv: "QUILL_REFUSELESS_SECRET", SecretName: "trustedrouter-refuseless-api-key", SecretLabel: "Refuseless chat key"},
+		Spec{Provider: "openuncensored", BaseURL: "https://api.openuncensored.com/v1", SecretEnv: "QUILL_OPENUNCENSORED_SECRET", SecretName: "trustedrouter-openuncensored-api-key", SecretLabel: "OpenUncensored chat key"},
+		Spec{Provider: "lebrel", BaseURL: "https://attested.lebrel.ai/v1", SecretEnv: "QUILL_LEBREL_SECRET", SecretName: "trustedrouter-lebrel-api-key", SecretLabel: "Lebrel Open chat key"},
 		Spec{Provider: "river", BaseURL: "https://api.river.ai/v1", SecretEnv: "QUILL_RIVER_SECRET", SecretName: "trustedrouter-river-api-key", SecretLabel: "River AI key"},
 		Spec{Provider: "subquadratic", BaseURL: "https://api.subq.ai/v1", SecretEnv: "QUILL_SUBQUADRATIC_SECRET", SecretName: "trustedrouter-subquadratic-api-key", SecretLabel: "Subquadratic key"},
 		Spec{Provider: "general-reasoning", BaseURL: "https://api.gr.inc/v1", SecretEnv: "QUILL_GENERAL_REASONING_SECRET", SecretName: "trustedrouter-general-reasoning-api-key", SecretLabel: "General Reasoning key"},

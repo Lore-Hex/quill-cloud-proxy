@@ -204,6 +204,7 @@ func (m *multiClient) InvokeStreaming(
 		if client == nil || req == nil || option.Model == "" || option.EndpointID != option.Model+"@"+provider+"/prepaid" ||
 			!strings.EqualFold(option.UsageType, "Credits") || option.ProviderAPIKey != "" ||
 			!managedTextID(provider, option.UpstreamModel) || (provider == "onton" && option.Model != option.UpstreamModel) ||
+			(managedEditionID(provider) != "" && !openEditionAllowed(req.Provider, provider, option.Model)) ||
 			(provider == "general-reasoning" && option.Model != "general-reasoning/"+relicNative) {
 			return fmt.Errorf("llm/%s: managed text chat route required", provider)
 		}
@@ -514,6 +515,20 @@ func (m *multiClient) standardChatAdapter(provider string) *openAICompatibleClie
 	default:
 		return nil
 	}
+}
+
+func openEditionAllowed(p *qtypes.ProviderRouting, provider, model string) bool {
+	native := managedEditionID(provider)
+	if native == "" || model != provider+"/"+strings.TrimPrefix(native, provider+"/") {
+		return false
+	}
+	if p == nil {
+		return true
+	}
+	floor := strings.ToLower(strings.TrimSpace(p.MinPrivacy))
+	collection := strings.ToLower(strings.TrimSpace(p.DataCollection))
+	return (floor == "" || floor == "standard" || floor == "open") &&
+		(collection == "" || collection == "allow") && (p.ZDR == nil || !*p.ZDR)
 }
 
 var compiledDirectChatSpecs = func() map[string]directproviders.Spec {

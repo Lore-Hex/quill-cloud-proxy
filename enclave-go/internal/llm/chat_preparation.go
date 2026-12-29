@@ -62,6 +62,9 @@ func PrepareChatRequest(provider, upstreamModel string, req *qtypes.OpenAIChatRe
 		}
 	}
 	reqBody := buildOpenAICompatibleRequest(provider, upstreamID, req, body, msgs)
+	if provider == "openuncensored" {
+		reqBody.Routing = &ouRouting{Only: []string{"openuncensored"}, AllowFallbacks: false}
+	}
 	if managedTextProvider(provider) {
 		// Only the default text tariff is metered. No paid search or priority.
 		if req == nil || (req.ServiceTier != "" && req.ServiceTier != "default" && req.ServiceTier != "auto") ||
