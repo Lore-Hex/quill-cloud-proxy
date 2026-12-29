@@ -16,11 +16,12 @@ attested TrustedRouter image.
 
 Chutes planned to retire its VMs older than 1.6.0 by December 31, 2026, and the
 verifier refused them from 2027-01-01 00:00 UTC. A keyless scan of the public
-evidence endpoints on December 29 (16:08 to 16:12 UTC) found 153 machines. All
-five measurements of 148 match a profile in this file, but only 47 of those are
-1.6.0 or later, against 45 of 132 on December 24. Seven of the 24 models with
-evidence had no accepted machine on 1.6.0 or later. Two models returned no
-evidence.
+evidence endpoints on December 29 (16:08 to 16:12 UTC) returned 153 evidence
+records for 24 models. All five measurements of 148 match a profile in this
+file, but only 47 of those profiles are 1.6.0 or later. Seven of the 24 models
+had no accepted record on 1.6.0 or later. Two more models returned no evidence.
+A record is one instance of one model, so these are not counts of distinct
+machines.
 
 The cutoff is therefore 2027-01-15 00:00 UTC. Nothing else changes: the same
 pinned profiles, Intel and NVIDIA checks and key binding apply. On these VMs the
