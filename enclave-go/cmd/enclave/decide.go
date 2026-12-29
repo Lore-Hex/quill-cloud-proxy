@@ -462,6 +462,9 @@ func pinnedHostedDecision(req *decideRequest, body []byte) bool {
 
 func exactPinnedDecisionAuthorization(model string, a *trustedrouter.Authorization) bool {
 	host, upstream := hostedDecisionPin(model)
+	if native := decide.MigratedDecisionNative(model); native != "" {
+		host, upstream = "decisionmodelsio-eu", native
+	}
 	if host == "" || a == nil || a.Model != model || a.UpstreamModel != upstream || a.Provider != host ||
 		a.EndpointID != model+"@"+host+"/prepaid" || a.UsageType != "Credits" ||
 		a.BYOKSecretRef != "" || a.BYOKEncryptedSecret != nil || (a.RequestedModel != "" && a.RequestedModel != model) ||
@@ -535,7 +538,7 @@ func serveHostedDecide(
 		}
 	}
 	if trEnabled {
-		if requiresExactAuth && !exactPinnedDecisionAuthorization(publicModel, authorization) {
+		if (requiresExactAuth || decide.MigratedDecisionNative(publicModel) != "") && !exactPinnedDecisionAuthorization(publicModel, authorization) {
 			refund(503, "decision_route_unavailable")
 			writeError(conn, 503, "no eligible pinned decision route")
 			return
