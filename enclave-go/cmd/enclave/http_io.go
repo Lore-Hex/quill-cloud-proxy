@@ -175,6 +175,56 @@ func (c *responseStatsConn) Write(p []byte) (int, error) {
 	return callerBytes, err
 }
 
+// errContinueNotSent ends a request whose client could not be told to send its
+// body. The connection is closed without an answer.
+var errContinueNotSent = errors.New("client was not told to send its body")
+
+// WriteContinue tells a client that waits for it to send its body (RFC 9110,
+// section 10.1.1). It is not the response: the status, the byte count, the
+// request ID and the reuse of the connection are left for the response.
+func (c *responseStatsConn) WriteContinue(ctx context.Context) error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	var err error
+	open := beforeConnectionCloses(ctx, func() {
+		if responseWriteTimeout > 0 {
+			err = c.Conn.SetWriteDeadline(time.Now().Add(responseWriteTimeout))
+		}
+	})
+	if !open {
+		return errContinueNotSent
+	}
+	if err != nil {
+		return fmt.Errorf("%w: %w", errContinueNotSent, err)
+	}
+	if _, err = io.WriteString(c.Conn, "HTTP/1.1 100 Continue\r\n\r\n"); err != nil {
+		return fmt.Errorf("%w: %w", errContinueNotSent, err)
+	}
+	beforeConnectionCloses(ctx, func() { _ = c.Conn.SetWriteDeadline(time.Time{}) })
+	return nil
+}
+
+// expectsContinue reports whether the Expect field asks for "100 Continue". A
+// comma inside a quoted value does not separate expectations.
+func expectsContinue(field string) bool {
+	start, quoted := 0, false
+	for i := 0; i <= len(field); i++ {
+		if i == len(field) || (field[i] == ',' && !quoted) {
+			if strings.EqualFold(strings.Trim(field[start:i], " \t"), "100-continue") {
+				return true
+			}
+			start = i + 1
+			continue
+		}
+		if field[i] == '"' {
+			quoted = !quoted
+		} else if field[i] == '\\' && quoted {
+			i++
+		}
+	}
+	return false
+}
+
 func (c *responseStatsConn) Snapshot() (status int, responseBytes int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -420,16 +470,22 @@ func readRequestWithTiming(
 	headersRead func(),
 	phases *requesttiming.Timer,
 ) (method, path, bearer, idempotencyKey string, attribution requestAttributionHeaders, body []byte, err error) {
-	method, path, bearer, idempotencyKey, attribution, _, body, err = readRequestWithSealedRead(br, headersRead, phases)
+	method, path, bearer, idempotencyKey, attribution, _, body, err = readRequestWithSealedRead(br, headersRead, nil, phases)
 	return method, path, bearer, idempotencyKey, attribution, body, err
 }
 
 // readRequestWithSealedRead keeps the two sealed read headers separate from
 // attribution. No other route, log line or upstream request needs them.
 // Return neither header on a malformed or incomplete request.
+//
+// sendContinue asks a client that sent "Expect: 100-continue" for its body.
+// Such a client may wait for that without end. It is called only once the
+// headers are accepted, so a request refused for its headers gets the refusal
+// alone, and only if none of the body has arrived.
 func readRequestWithSealedRead(
 	br *bufio.Reader,
 	headersRead func(),
+	sendContinue func() error,
 	phases *requesttiming.Timer,
 ) (method, path, bearer, idempotencyKey string, attribution requestAttributionHeaders, sealedRead batchapi.SealedReadHeaders, body []byte, err error) {
 	statusLineBytes, err := readBoundedHTTPLine(br)
@@ -451,6 +507,7 @@ func readRequestWithSealedRead(
 	contentLengthSeen := false
 	hostSeen := false
 	transferEncodingSeen := false
+	var expect strings.Builder
 	headerCount := 0
 	// The app's public name: the first non-empty of X-NYTE-Title,
 	// X-OpenRouter-Title and X-Title, resolved after every field is read so
@@ -610,6 +667,13 @@ func readRequestWithSealedRead(
 			contentLength = parsed
 		case "transfer-encoding":
 			transferEncodingSeen = true
+		case "expect":
+			// Repeated fields combine as one comma-separated list; the header
+			// byte limit above bounds the total.
+			if expect.Len() > 0 {
+				expect.WriteString(", ")
+			}
+			expect.WriteString(v)
 		}
 	}
 	for _, title := range []string{nyteTitle, openRouterTitle, legacyTitle} {
@@ -632,6 +696,14 @@ func readRequestWithSealedRead(
 	}
 	if headersRead != nil {
 		headersRead()
+	}
+	// HTTP/1.0 has no interim responses. Any other expectation is ignored, as it
+	// always was.
+	if sendContinue != nil && contentLength > 0 && br.Buffered() == 0 &&
+		attribution.httpVersion == "HTTP/1.1" && expectsContinue(expect.String()) {
+		if err := sendContinue(); err != nil {
+			return "", "", "", "", attribution, batchapi.SealedReadHeaders{}, nil, err
+		}
 	}
 	if contentLength > 0 {
 		// Authentication happens after the request has been parsed. Keep the
