@@ -113,7 +113,7 @@ func TestSealedPolicyAuthorizeHeaders(t *testing.T) {
 		{"responses", "async-v1", func(ctx context.Context) (*Authorization, error) {
 			return c.AuthorizeWithRoute(ctx, "bearer", chat, "responses")
 		}},
-		{"messages", "", func(ctx context.Context) (*Authorization, error) {
+		{"messages", "async-v1", func(ctx context.Context) (*Authorization, error) {
 			return c.AuthorizeWithRoute(ctx, "bearer", chat, "messages")
 		}},
 		{"embeddings", "", func(ctx context.Context) (*Authorization, error) {

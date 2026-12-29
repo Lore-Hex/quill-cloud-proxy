@@ -162,6 +162,21 @@ func selectedRouteUsage(authorization *trustedrouter.Authorization, settlement *
 	return routeUsage
 }
 
+// namingTheRoute is the settlement as annotateMessagesUsage needs it: with what
+// served and how that was paid. Only the answer to a settle with a ticket gives
+// neither; a settlement of another kind stays as it is, also one that has
+// nothing but a cost worked out here.
+func namingTheRoute(settlement *trustedrouter.SettleResult, authorization *trustedrouter.Authorization, selectedRoute *selectedRouteTracker) *trustedrouter.SettleResult {
+	if settlement == nil || !settlement.ByTicket {
+		return settlement
+	}
+	named := *settlement
+	named.Model = selectedRoute.Model("", authorization)
+	named.Provider = selectedRoute.Provider("", authorization)
+	named.UsageType = authorization.UsageType
+	return &named
+}
+
 // annotateSettlementOnlyUsage adds TrustedRouter's integer cost and billing
 // mode to response shapes that do not pass through the chat metadata adapter
 // (currently native Messages and embeddings). Batch aggregation can then use

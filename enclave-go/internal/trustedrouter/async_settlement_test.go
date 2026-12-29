@@ -143,7 +143,7 @@ func TestAsyncAuthorizeNegotiationGuards(t *testing.T) {
 				a.AdditionalCostReservationMicrodollars = 1
 				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					want := ""
-					if flag && (route == "chat.completions" || route == "responses") {
+					if flag && (route == "chat.completions" || route == "responses" || route == "messages") {
 						want = "async-v1"
 					}
 					if got := r.Header.Get(asyncSettlementHeader); got != want {
