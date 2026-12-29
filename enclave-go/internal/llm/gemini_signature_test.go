@@ -420,6 +420,28 @@ func TestSingleBackendRoutesCleanSignedIDs(t *testing.T) {
 	}
 }
 
+// Only Gemini's own routes get an ID with its signature.
+func TestForRouteKeepsSignaturesForGemini(t *testing.T) {
+	for _, tc := range []struct {
+		provider, model string
+		signed          bool
+	}{
+		{"gemini", "gemini-3.8-flash", true}, {"google-ai-studio", "gemini-3.8-flash", true},
+		{"google-vertex", "gemini-3.8-flash", true}, {"google-vertex", "claude-haiku-4-5", false},
+		{"anthropic", "claude-haiku-4-5", false}, {"openai", "gpt-4o-mini", false}, {"mistral", "mistral-small-latest", false},
+	} {
+		want := "x::gas::U0lH"
+		if !tc.signed {
+			want = plainToolID(want)
+		}
+		req := &qtypes.OpenAIChatRequest{Messages: []qtypes.OpenAIChatMessage{{Role: "tool", ToolCallID: "x::gas::U0lH"}}}
+		sent, _ := forRoute(req, nil, InvokeOptions{Provider: tc.provider, UpstreamModel: tc.model})
+		if got := sent.Messages[0].ToolCallID; got != want {
+			t.Errorf("%s on %s gets %q, want %q", tc.model, tc.provider, got, want)
+		}
+	}
+}
+
 // Results are matched on the whole ID, so two IDs that differ only in their
 // signature don't share a name. The marker is spelled out: IDs in clients'
 // histories have it, so it must not change.

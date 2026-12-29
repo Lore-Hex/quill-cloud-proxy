@@ -1,8 +1,6 @@
 package llm
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"maps"
 	"slices"
@@ -11,15 +9,9 @@ import (
 	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 )
 
-// Gemini 3 signs the first function call of a response, and answers 400 to a
-// later request whose history lacks a signature. OpenAI and Anthropic clients
-// have no field that is sure to come back, so the signature travels inside the
-// tool call ID, after a marker naming the Google host that issued it: Vertex and
-// AI Studio do not promise to accept each other's. ":" is not a base64
-// character, so neither marker can occur in a signature.
 const (
-	geminiSignatureDelimiter       = "::gts::"
-	geminiStudioSignatureDelimiter = "::gas::"
+	geminiSignatureDelimiter       = qtypes.VertexSignatureMarker
+	geminiStudioSignatureDelimiter = qtypes.AIStudioSignatureMarker
 )
 
 // geminiSkipSignature is the value Google documents for a function call that
@@ -41,21 +33,9 @@ func geminiCallSignature(id, delimiter string, position int) string {
 	return signature
 }
 
-// plainToolID replaces an ID that carries a signature with a short one. The
-// others stay as they are. A hash of the whole ID keeps a call and its result
-// paired, and two turns apart even though Vertex calls are numbered from 1 in
-// every response.
-func plainToolID(id string) string {
-	if !strings.Contains(id, geminiSignatureDelimiter) && !strings.Contains(id, geminiStudioSignatureDelimiter) {
-		return id
-	}
-	return "call_" + shortToolHash(id, 12)
-}
+func plainToolID(id string) string { return qtypes.PlainToolID(id) }
 
-func shortToolHash(value string, size int) string {
-	sum := sha256.Sum256([]byte(value))
-	return hex.EncodeToString(sum[:size])
-}
+func shortToolHash(value string, size int) string { return qtypes.ShortToolHash(value, size) }
 
 // readsGeminiToolIDs reports whether the route reads signatures out of tool call
 // IDs. Vertex also hosts Claude, which does not.
