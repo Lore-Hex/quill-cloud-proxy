@@ -78,7 +78,13 @@ func isOpenAICompatibleBYOKProvider(provider string) bool {
 	}
 }
 
+type ouRouting struct {
+	Only           []string `json:"only"`
+	AllowFallbacks bool     `json:"allow_fallbacks"`
+}
+
 type openAICompatibleRequest struct {
+	Routing           *ouRouting                `json:"routing,omitempty"`
 	NativeCustom      *qtypes.NativeCustomTools `json:"-"`
 	SafetyIdentifier  string                    `json:"safety_identifier,omitempty"`
 	Model             string                    `json:"model"`
@@ -462,6 +468,9 @@ func invokeOpenAICompatibleStreamingWithClientOptions(
 			return fmt.Errorf("llm/%s: read error body: %w", provider, readErr)
 		}
 		return &upstreamHTTPError{status: resp.StatusCode, body: string(errBody), requestID: providerRequestID(resp.Header)}
+	}
+	if provider == "openuncensored" && !ouServingMatch(resp.Header, upstreamID) {
+		return fmt.Errorf("llm/openuncensored: unconfirmed serving route")
 	}
 	if provider == "openai" {
 		openAISafetyEgress.observe(resp, bodyBytes, options.openAISafetyIdentifier, options.callerSafety)
@@ -1406,18 +1415,48 @@ func doublewordChatID(id string) bool {
 
 const ontonNative = "onton/ontology-neural"
 
+// Never treat an aggregator's cheapest offer as its own GPU route.
+func ouServingMatch(headers http.Header, model string) bool {
+	for field, want := range map[string]string{"X-OU-Model": model, "X-OU-Provider": "openuncensored", "X-OU-Attempts": "1"} {
+		values := headers.Values(field)
+		if len(values) != 1 || values[0] != want {
+			return false
+		}
+	}
+	return true
+}
+
+// Restrict these managed editions to an exact catalog ID and native ID.
+// Lebrel here is the Open relay only, never a verified worker connection.
+func managedEditionID(provider string) string {
+	switch provider {
+	case "heabsy":
+		return "qwen38-unc"
+	case "refuseless":
+		return "glm-5.3-flash-abliterated"
+	case "lebrel":
+		return "lebrel/deepseek-v4.1-flash-uncensored"
+	case "openuncensored":
+		return "deepseek-v4.1-flash-1214-uncensored"
+	}
+	return ""
+}
+
 func managedTextProvider(provider string) bool {
 	switch provider {
 	case "particle", "primalabs", "liquid", "inference-net", "hetzner", "lithosai", "onton", "general-reasoning":
 		return true
 	}
-	return false
+	return managedEditionID(provider) != ""
 }
 
 var managedTextName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,159}$`)
 
 // Only use the native identifier supplied by the authorized catalog row.
 func managedTextID(provider, id string) bool {
+	if edition := managedEditionID(provider); edition != "" {
+		return id == edition
+	}
 	if strings.Contains(id, "..") {
 		return false
 	}
