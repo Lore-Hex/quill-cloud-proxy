@@ -104,11 +104,11 @@ func TestFusionOrchestrationHTTPTimeouts(t *testing.T) {
 			var out bytes.Buffer
 			switch kind {
 			case "panel and judge":
-				_, _, err = runFusionPanelAndJudge(ctx, provider, req, config, []string{"model/judge"}, gateway, nil, "test", "id", "log")
+				_, _, _, err = runFusionPanelAndJudge(ctx, provider, req, config, []string{"model/judge"}, gateway, nil, "test", "id", "log")
 			case "streaming final":
 				err = serveFusionFinalStreaming(ctx, &out, provider, req, config, []string{"model/final"}, "analysis", nil, fusionCallResult{}, gateway, nil, "test", "id", "log", nil)
 			case "observed streaming final":
-				err = serveFusionFinalStreamingObserved(ctx, &out, provider, req, config, []string{"model/final"}, "analysis", nil, fusionCallResult{}, gateway, nil, "test", "id", "log", nil, time.Now().Unix(), nil)
+				err = serveFusionFinalStreamingObserved(ctx, &out, provider, req, config, []string{"model/final"}, "analysis", nil, nil, nil, gateway, nil, "test", "id", "log", nil, time.Now().Unix(), nil)
 			case "nested advisor":
 				ac := advisorConfig{Depth: 3, AdvisorMaxTokens: 4096}
 				advisorReq := advisorRequest(req, trustedRouterPrometheus40Model, req.Messages, ac)

@@ -713,9 +713,11 @@ func advisorPromptsRequired() bool {
 		(os.Getenv("QUILL_GCP_PROJECT_ID") != "" && os.Getenv("TR_ALLOW_DEFAULT_ADVISOR_PROMPTS") != "1")
 }
 
+var errAdvisorDeadline = &adapter.AdapterError{Status: 504, Message: "advisor request deadline exceeded", Context: "advisor"}
+
 func advisorRequestError(ctx context.Context, err error) error {
 	if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		return &adapter.AdapterError{Status: 504, Message: "advisor request deadline exceeded", Context: "advisor"}
+		return errAdvisorDeadline
 	}
 	return err
 }
@@ -733,7 +735,7 @@ func serveAdvisorNonStreaming(
 	requestLogID string,
 ) {
 	requestStarted := time.Now()
-	requestID := newRequestID()
+	requestID := newOrchestrationID(req)
 	partnerAuth, err := authorizePartnerTopLevel(
 		ctx,
 		req,
@@ -757,7 +759,7 @@ func serveAdvisorNonStreaming(
 			requestStarted,
 			req.Metadata,
 		)
-		if config.HidePublicMetadata && !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		if config.HidePublicMetadata {
 			headers := retryHeadersFromControlPlaneError(err)
 			if requestCharged(ctx) {
 				if headers == nil {
@@ -765,7 +767,8 @@ func serveAdvisorNonStreaming(
 				}
 				headers[shouldRetryHeader] = "false"
 			}
-			writeErrorWithSourceHeaders(conn, statusFromControlPlaneError(err), messageFromControlPlaneError(err, "model request failed"), "router", headers)
+			status, message := hiddenPresetFailure(err)
+			writeErrorWithSourceHeaders(conn, status, message, "router", headers)
 			return
 		}
 		writeFusionError(ctx, conn, trGateway, advisorRequestError(ctx, err))
@@ -805,16 +808,15 @@ func serveAdvisorNonStreaming(
 	var body bytes.Buffer
 	if err := writeAdvisorChatCompletionResponse(
 		&body,
+		req,
 		requestID,
 		responseModel,
-		final.Result.Text,
+		final.Result,
 		adapter.VisibleThinking(req, final.Result.Thinking),
-		final.Result.ToolCalls,
 		totalIn,
 		totalOut,
-		advisorPublicStreamUsage(config, totalIn, totalOut, workerAttempts, advisorAttempts),
+		advisorPublicStreamUsage(partnerSettlement, final, totalIn, totalOut, workerAttempts, advisorAttempts),
 		time.Now().Unix(),
-		final.Result.FinishReason,
 		details,
 	); err != nil {
 		writeSpentError(conn, 500, "advisor response encoding error")
@@ -840,7 +842,7 @@ func serveAdvisorStreaming(
 	requestLogID string,
 ) {
 	requestStarted := time.Now()
-	requestID := newRequestID()
+	requestID := newOrchestrationID(req)
 	created := time.Now().Unix()
 	partnerAuth, err := authorizePartnerTopLevel(
 		ctx,
@@ -865,7 +867,7 @@ func serveAdvisorStreaming(
 		)
 		return
 	}
-	chunkW := newChunkedWriter(conn)
+	chunkW := newOrchestrationStream(ctx, conn, req, requestID)
 	defer chunkW.Close()
 	statsW := newStreamStatsWriter(chunkW)
 	var streamW io.Writer = statsW
@@ -915,6 +917,10 @@ func serveAdvisorStreaming(
 			requestStarted,
 			req.Metadata,
 		)
+		// As in a whole reply, the time may be up since then.
+		if failOrchestration(chunkW, advisorRequestError(ctx, err), config.HidePublicMetadata) {
+			return
+		}
 		if config.HidePublicMetadata {
 			err = writeHiddenAdvisorStreamError(statsW, requestID, req.Model, created)
 		} else {
@@ -938,6 +944,9 @@ func serveAdvisorStreaming(
 	)
 	err = advisorRequestError(ctx, err)
 	if err != nil {
+		if failOrchestration(chunkW, err, config.HidePublicMetadata) {
+			return
+		}
 		if config.HidePublicMetadata {
 			err = writeHiddenAdvisorStreamError(statsW, requestID, req.Model, created)
 		} else {
@@ -953,23 +962,20 @@ func serveAdvisorStreaming(
 		selectedModel = config.WorkerModels[0]
 	}
 	responseModel := requestOrchestrationResponseModel(req, selectedModel)
-	if len(final.Result.ToolCalls) > 0 {
-		if !config.HidePublicMetadata {
-			_ = writeAdvisorStreamEvent(statsW, requestID, responseModel, created, map[string]any{
-				"event":      "advisor.tool_calls",
-				"tool_calls": final.Result.ToolCalls,
-			})
-		}
-		if err := writeFusionStreamToolCalls(statsW, requestID, responseModel, created, final.Result.ToolCalls); err != nil {
-			return
-		}
-	} else if text := strings.TrimSpace(final.Result.Text); text != "" {
-		_ = writeFusionStreamDelta(statsW, requestID, responseModel, created, map[string]any{"content": text}, "")
+	if len(final.Result.ToolCalls) > 0 && !config.HidePublicMetadata {
+		_ = writeAdvisorStreamEvent(statsW, requestID, responseModel, created, map[string]any{
+			"event":      "advisor.tool_calls",
+			"tool_calls": final.Result.ToolCalls,
+		})
+	}
+	final.Result.Text = strings.TrimSpace(final.Result.Text)
+	if err := writeFusionStreamAnswer(statsW, req, requestID, responseModel, created, final.Result); err != nil {
+		return
 	}
 	if err := writeFusionStreamDelta(statsW, requestID, responseModel, created, map[string]any{}, fusionFinishReason(final.Result)); err != nil {
 		return
 	}
-	if chatIncludeUsage(req) {
+	if chatIncludeUsage(req) || answersResponses(req) {
 		totalIn, totalOut := advisorUsageTotals(workerAttempts, advisorAttempts)
 		totalIn, totalOut = partnerPublicUsageTotals(
 			req,
@@ -981,7 +987,7 @@ func serveAdvisorStreaming(
 		usage := final
 		usage.InputTokens = totalIn
 		usage.OutputTokens = totalOut
-		usage.Result.Usage = advisorPublicStreamUsage(config, totalIn, totalOut, workerAttempts, advisorAttempts)
+		usage.Result.Usage = advisorPublicStreamUsage(partnerSettlement, final, totalIn, totalOut, workerAttempts, advisorAttempts)
 		details := advisorResponseDetails(config, workerAttempts, advisorAttempts, responseModel, selectedModel, adviceCalls, budgetExhausted)
 		applyPartnerSettlementDetails(details, partnerSettlement)
 		providerUsage := advisorPublicProviderUsage(details)
@@ -2162,7 +2168,18 @@ func advisorTotalCostMicrodollars(groups ...[]fusionCallResult) int {
 	return fusionTotalCostMicrodollars(groups...)
 }
 
-func advisorPublicStreamUsage(config advisorConfig, inputTokens int, outputTokens int, groups ...[]fusionCallResult) *adapter.StreamUsage {
+// advisorPublicStreamUsage is what the calls say about the tokens. An answer that is
+// billed as a partner's has the request for its input and the last call's output for
+// its own (partnerPublicUsageTotals). Of the calls' details only the thinking of that
+// last one is part of it, and nothing that they read from a cache.
+func advisorPublicStreamUsage(partner *trustedrouter.SettleResult, final fusionCallResult, inputTokens int, outputTokens int, groups ...[]fusionCallResult) *adapter.StreamUsage {
+	if partner != nil {
+		var last adapter.StreamUsage
+		if final.Result.Usage != nil {
+			last.ReasoningTokens = final.Result.Usage.ReasoningTokens
+		}
+		groups = [][]fusionCallResult{{{Result: adapter.StreamResult{Usage: &last}}}}
+	}
 	return fusionAggregateStreamUsage(inputTokens, outputTokens, groups...)
 }
 
@@ -2173,31 +2190,29 @@ func advisorHidePublicMetadata(details map[string]any) bool {
 
 func writeAdvisorChatCompletionResponse(
 	w io.Writer,
+	req *types.OpenAIChatRequest,
 	requestID string,
 	model string,
-	text string,
+	result adapter.StreamResult,
 	reasoning string,
-	toolCalls []types.ToolCall,
 	inputTokens int,
 	outputTokens int,
 	usage *adapter.StreamUsage,
 	created int64,
-	finishReason string,
 	details map[string]any,
 ) error {
 	var body bytes.Buffer
-	if err := adapter.WriteChatCompletionResponse(
+	if err := writeOrchestrationBody(
 		&body,
+		req,
 		requestID,
 		model,
-		text,
+		result,
 		reasoning,
-		toolCalls,
 		inputTokens,
 		outputTokens,
 		usage,
 		created,
-		finishReason,
 	); err != nil {
 		return err
 	}

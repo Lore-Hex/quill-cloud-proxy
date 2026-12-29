@@ -108,7 +108,7 @@ func TestFusionFinalAuthorizationVersusWire(t *testing.T) {
 					case "streaming":
 						err = serveFusionFinalStreaming(ctx, &out, probe, req, config, models, "analysis", nil, fusionCallResult{}, gateway, nil, "test", "id", "log", nil)
 					case "observed-streaming":
-						err = serveFusionFinalStreamingObserved(ctx, &out, probe, req, config, models, "analysis", nil, fusionCallResult{}, gateway, nil, "test", "id", "log", nil, time.Now().Unix(), nil)
+						err = serveFusionFinalStreamingObserved(ctx, &out, probe, req, config, models, "analysis", nil, nil, nil, gateway, nil, "test", "id", "log", nil, time.Now().Unix(), nil)
 					}
 					if err != nil {
 						t.Fatal(err)

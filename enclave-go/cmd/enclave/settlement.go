@@ -311,10 +311,12 @@ func statusFromControlPlaneError(err error) int {
 	return 502
 }
 
+// messageFromControlPlaneError is what a client reads of the control plane's
+// refusal, or fallback if err is none. It may name what serves a hidden step.
 func messageFromControlPlaneError(err error, fallback string) string {
 	var controlErr *trustedrouter.ControlPlaneError
 	if errors.As(err, &controlErr) && strings.TrimSpace(controlErr.Message) != "" {
-		return controlErr.Message
+		return publicOrchestrationErrorMessage(controlErr.Message, err)
 	}
 	return fallback
 }

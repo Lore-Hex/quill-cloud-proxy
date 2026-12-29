@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"strings"
@@ -1525,7 +1526,7 @@ func serveFusionNonStreaming(
 	requestLogID string,
 ) {
 	requestStarted := time.Now()
-	requestID := newRequestID()
+	requestID := newOrchestrationID(req)
 	panel, err := runFusionPanel(ctx, br, req, config, trGateway, secretCache, bearer, requestID, requestLogID)
 	if err != nil {
 		writeFusionErrorSpent(ctx, conn, trGateway, err, fusionCharged(panel))
@@ -1546,16 +1547,15 @@ func serveFusionNonStreaming(
 		var body bytes.Buffer
 		if err := writeFusionChatCompletionResponse(
 			&body,
+			req,
 			requestID,
 			responseModel,
-			selected.Result.Text,
+			selected.Result,
 			adapter.VisibleThinking(req, selected.Result.Thinking),
-			selected.Result.ToolCalls,
 			totalIn,
 			totalOut,
 			fusionAggregateStreamUsage(totalIn, totalOut, panel),
 			time.Now().Unix(),
-			selected.Result.FinishReason,
 			fusionResponseDetails(config, panel, nil, nil, responseModel, publicCallModel(selected, selected.Model)),
 		); err != nil {
 			writeSpentError(conn, 500, "fusion response encoding error")
@@ -1592,16 +1592,15 @@ func serveFusionNonStreaming(
 	var body bytes.Buffer
 	if err := writeFusionChatCompletionResponse(
 		&body,
+		req,
 		requestID,
 		responseModel,
-		final.Result.Text,
+		final.Result,
 		adapter.VisibleThinking(req, final.Result.Thinking),
-		final.Result.ToolCalls,
 		totalIn,
 		totalOut,
 		fusionAggregateStreamUsage(totalIn, totalOut, panel, judgeAttempts, finalAttempts),
 		time.Now().Unix(),
-		final.Result.FinishReason,
 		fusionResponseDetails(config, panel, judgeAttempts, finalAttempts, responseModel, publicCallModel(final, final.Model)),
 	); err != nil {
 		writeSpentError(conn, 500, "fusion response encoding error")
@@ -1628,12 +1627,12 @@ func serveFusionStreaming(
 	originalInput any,
 	requestLogID string,
 ) {
-	requestID := newRequestID()
+	requestID := newOrchestrationID(req)
 	created := time.Now().Unix()
 	if err := writeResponseHead(conn, 200, "text/event-stream"); err != nil {
 		return
 	}
-	chunkW := newChunkedWriter(conn)
+	chunkW := newOrchestrationStream(ctx, conn, req, requestID)
 	defer chunkW.Close()
 	statsW := newStreamStatsWriter(chunkW)
 	_ = writeFusionStreamEvent(statsW, requestID, req.Model, created, map[string]any{
@@ -1662,18 +1661,21 @@ func serveFusionStreaming(
 			_ = writeFusionStreamEvent(statsW, requestID, req.Model, created, event)
 		}
 	}
-	panel, judge, err := runFusionPanelAndJudgeObserved(ctx, br, req, config, judgeModels, trGateway, secretCache, bearer, requestID, requestLogID, statsW, created, observer)
+	panel, synthesisPanel, judges, err := runFusionPanelAndJudgeObserved(ctx, br, req, config, judgeModels, trGateway, secretCache, bearer, requestID, requestLogID, statsW, created, observer)
 	if err != nil {
-		_ = writeFusionStreamError(statsW, requestID, req.Model, created, err)
+		if !failOrchestration(chunkW, err, false) {
+			_ = writeFusionStreamError(statsW, requestID, req.Model, created, err)
+		}
 		return
 	}
-	err = serveFusionFinalStreamingObserved(ctx, statsW, br, req, config, finalModels, judge.Result.Text, panel, judge, trGateway, secretCache, bearer, requestID, requestLogID, originalInput, created, observer)
+	err = serveFusionFinalStreamingObserved(ctx, statsW, br, req, config, finalModels, judges[len(judges)-1].Result.Text, synthesisPanel, panel, judges, trGateway, secretCache, bearer, requestID, requestLogID, originalInput, created, observer)
 	if err != nil {
-		_ = writeFusionStreamError(statsW, requestID, req.Model, created, err)
+		if !failOrchestration(chunkW, err, false) {
+			_ = writeFusionStreamError(statsW, requestID, req.Model, created, err)
+		}
 		return
 	}
 	_ = chunkW.Complete()
-	_, _, _ = panel, judge, requestID
 }
 
 func runFusionPanelAndJudge(
@@ -1687,10 +1689,12 @@ func runFusionPanelAndJudge(
 	bearer string,
 	requestID string,
 	requestLogID string,
-) ([]fusionCallResult, fusionCallResult, error) {
+) (panel, synthesisPanel, judges []fusionCallResult, err error) {
 	return runFusionPanelAndJudgeObserved(ctx, br, req, config, judgeModels, trGateway, secretCache, bearer, requestID, requestLogID, nil, 0, nil)
 }
 
+// runFusionPanelAndJudgeObserved returns the whole panel, the part of it that the
+// judge and the final model get, and all judges, the one that counts last.
 func runFusionPanelAndJudgeObserved(
 	ctx context.Context,
 	br llm.Client,
@@ -1705,20 +1709,20 @@ func runFusionPanelAndJudgeObserved(
 	streamW io.Writer,
 	streamCreated int64,
 	observerFactory func(stage string, index int, model string) adapter.StreamObserver,
-) ([]fusionCallResult, fusionCallResult, error) {
-	panel, err := runFusionPanelObserved(ctx, br, req, config, trGateway, secretCache, bearer, requestID, requestLogID, streamW, streamCreated, observerFactory)
+) (panel, synthesisPanel, judges []fusionCallResult, err error) {
+	panel, err = runFusionPanelObserved(ctx, br, req, config, trGateway, secretCache, bearer, requestID, requestLogID, streamW, streamCreated, observerFactory)
 	if err != nil {
-		return nil, fusionCallResult{}, err
+		return nil, nil, nil, err
 	}
-	synthesisPanel, err := fusionPanelForSynthesis(panel, config.SelectionStrategy)
+	synthesisPanel, err = fusionPanelForSynthesis(panel, config.SelectionStrategy)
 	if err != nil {
-		return nil, fusionCallResult{}, err
+		return nil, nil, nil, err
 	}
-	judge, _, err := runFusionJudgeObserved(ctx, br, req, config, judgeModels, synthesisPanel, trGateway, secretCache, bearer, requestID, requestLogID, streamW, streamCreated, observerFactory)
+	_, judges, err = runFusionJudgeObserved(ctx, br, req, config, judgeModels, synthesisPanel, trGateway, secretCache, bearer, requestID, requestLogID, streamW, streamCreated, observerFactory)
 	if err != nil {
-		return nil, fusionCallResult{}, err
+		return nil, nil, nil, err
 	}
-	return synthesisPanel, judge, nil
+	return panel, synthesisPanel, judges, nil
 }
 
 func runFusionPanel(
@@ -1829,9 +1833,15 @@ func runFusionPanelObserved(
 					Result: adapter.StreamResult{
 						Text:         fmt.Sprintf("[panel member %d, model %s failed before producing an answer: %s]", i+1, model, err.Error()),
 						FinishReason: "error",
+						Usage:        result.Result.Usage,
 					},
 					PublicText: fmt.Sprintf("[panel member %d, model %s failed before producing an answer: %s]", i+1, model, publicOrchestrationErrorText(err)),
 					Model:      model,
+					// What it was charged for, if it broke off after it had begun.
+					InputTokens:      result.InputTokens,
+					OutputTokens:     result.OutputTokens,
+					UsageEstimated:   result.UsageEstimated,
+					SettlementResult: result.SettlementResult,
 				}
 				emit(map[string]any{
 					"event": "panel.failed",
@@ -2387,14 +2397,26 @@ func runAuthorizedFusionCallAttempt(
 			clientContext: trustedrouter.ClientContextFromContext(ctx),
 		})
 		if providerErr != nil {
-			err = markHiddenUpstreamError(errors.Join(providerErr, err), authz)
+			err = errors.Join(providerErr, err)
 		}
-		return fusionCallResult{}, &settlementAttemptedError{err}
+		return fusionCallResult{}, &settlementAttemptedError{markHiddenUpstreamError(err, authz)}
 	}
 	if providerErr != nil {
 		// The metered partial generation was billed, so never reclassify it as
 		// a model fallback: the next model would bill the same work again.
-		return fusionCallResult{}, newOrchestrationCallError(providerErr, routeType, req, authz, selectedRoute, options)
+		err := newOrchestrationCallError(providerErr, routeType, req, authz, selectedRoute, options)
+		if req.InternalBillingProfile != "" {
+			// A partner's customer pays for the tokens of the answer. They are counted
+			// from the calls that gave it, and this one did not.
+			return fusionCallResult{}, err
+		}
+		return fusionCallResult{
+			Result:           adapter.StreamResult{Usage: result.Usage},
+			InputTokens:      inputTokens,
+			OutputTokens:     outputTokens,
+			UsageEstimated:   usageEstimated,
+			SettlementResult: settleResult,
+		}, err
 	}
 	elapsedMS := time.Since(requestStarted).Milliseconds()
 	if selectedModel == "" && authz != nil {
@@ -2492,8 +2514,9 @@ func serveFusionFinalStreamingObserved(
 	config fusionConfig,
 	finalModels []string,
 	judgeJSON string,
+	synthesisPanel []fusionCallResult,
 	panel []fusionCallResult,
-	judge fusionCallResult,
+	judges []fusionCallResult,
 	trGateway *trustedrouter.Client,
 	secretCache *byokcache.Cache,
 	bearer string,
@@ -2512,7 +2535,7 @@ func serveFusionFinalStreamingObserved(
 			"index": i,
 			"model": finalModel,
 		})
-		finalReq := fusionFinalRequest(req, finalModel, judgeJSON, panel, config)
+		finalReq := fusionFinalRequest(req, finalModel, judgeJSON, synthesisPanel, config)
 		finalReq.Stream = true
 		idempotencyKey := requestID + ":final"
 		if i > 0 {
@@ -2619,22 +2642,23 @@ func serveFusionFinalStreamingObserved(
 			"model":  finalModel,
 			"detail": fusionCallDetails(final),
 		})
-		if len(final.Result.ToolCalls) > 0 {
-			if err := writeFusionStreamToolCalls(streamW, requestID, responseModel, created, final.Result.ToolCalls); err != nil {
-				return err
-			}
+		if err := writeFusionStreamToolCalls(streamW, requestID, responseModel, created, final.Result.ToolCalls); err != nil {
+			return err
+		}
+		if err := writeOrchestrationSources(streamW, req, final.Result); err != nil {
+			return err
 		}
 		if err := writeFusionStreamDelta(streamW, requestID, responseModel, created, map[string]any{}, fusionFinishReason(final.Result)); err != nil {
 			return err
 		}
-		if chatIncludeUsage(req) {
-			details := fusionResponseDetails(config, panel, []fusionCallResult{judge}, []fusionCallResult{final}, responseModel, publicCallModel(final, final.Model))
-			totalIn, totalOut := fusionUsageTotals(panel, []fusionCallResult{judge}, final)
+		if chatIncludeUsage(req) || answersResponses(req) {
+			details := fusionResponseDetails(config, panel, judges, []fusionCallResult{final}, responseModel, publicCallModel(final, final.Model))
+			totalIn, totalOut := fusionUsageTotals(panel, judges, final)
 			usageResult := final
 			usageResult.InputTokens = totalIn
 			usageResult.OutputTokens = totalOut
-			usageResult.Result.Usage = fusionAggregateStreamUsage(totalIn, totalOut, panel, []fusionCallResult{judge}, []fusionCallResult{final})
-			if err := writeFusionStreamUsage(streamW, requestID, responseModel, created, usageResult, fusionTotalCostMicrodollars(panel, []fusionCallResult{judge}, []fusionCallResult{final}), fusionProviderUsage(details)); err != nil {
+			usageResult.Result.Usage = fusionAggregateStreamUsage(totalIn, totalOut, panel, judges, []fusionCallResult{final})
+			if err := writeFusionStreamUsage(streamW, requestID, responseModel, created, usageResult, fusionTotalCostMicrodollars(panel, judges, []fusionCallResult{final}), fusionProviderUsage(details)); err != nil {
 				return err
 			}
 		}
@@ -2769,31 +2793,29 @@ func serveFusionFinalStreamingAttempt(
 
 func writeFusionChatCompletionResponse(
 	w io.Writer,
+	req *types.OpenAIChatRequest,
 	requestID string,
 	model string,
-	text string,
+	result adapter.StreamResult,
 	reasoning string,
-	toolCalls []types.ToolCall,
 	inputTokens int,
 	outputTokens int,
 	usage *adapter.StreamUsage,
 	created int64,
-	finishReason string,
 	details map[string]any,
 ) error {
 	var body bytes.Buffer
-	if err := adapter.WriteChatCompletionResponse(
+	if err := writeOrchestrationBody(
 		&body,
+		req,
 		requestID,
 		model,
-		text,
+		result,
 		reasoning,
-		toolCalls,
 		inputTokens,
 		outputTokens,
 		usage,
 		created,
-		finishReason,
 	); err != nil {
 		return err
 	}
@@ -2846,7 +2868,48 @@ func writeFusionStreamEvent(w io.Writer, requestID string, model string, created
 	return err
 }
 
+// maxDeltaText is the most that one delta of a chat stream says. JSON can make six
+// bytes of one, and thoughts are in their delta twice. So a delta always fits in
+// the longest line that the relay of /v1/responses reads. Tests lower it.
+var maxDeltaText = adapter.MaxSSEBlockBytes / 16
+
+// cutDeltaText returns what one delta says of text, and the rest. It cuts between
+// two letters.
+func cutDeltaText(text string) (first, rest string) {
+	if len(text) <= maxDeltaText {
+		return text, ""
+	}
+	end := maxDeltaText
+	for end > maxDeltaText-utf8.UTFMax && !utf8.RuneStart(text[end]) {
+		end--
+	}
+	return text[:end], text[end:]
+}
+
+// cutDelta returns delta, or the deltas to send for it if its text is too long.
+func cutDelta(delta map[string]any) (first, rest map[string]any) {
+	first = delta
+	for name, value := range delta {
+		text, _ := value.(string)
+		if len(text) <= maxDeltaText {
+			continue
+		}
+		if rest == nil {
+			first, rest = maps.Clone(delta), map[string]any{}
+		}
+		first[name], rest[name] = cutDeltaText(text)
+	}
+	return first, rest
+}
+
 func writeFusionStreamDelta(w io.Writer, requestID string, model string, created int64, delta map[string]any, finishReason string) error {
+	delta, rest := cutDelta(delta)
+	if rest != nil {
+		if err := writeFusionStreamDelta(w, requestID, model, created, delta, ""); err != nil {
+			return err
+		}
+		return writeFusionStreamDelta(w, requestID, model, created, rest, finishReason)
+	}
 	var finish any
 	if finishReason != "" {
 		finish = finishReason
@@ -2885,6 +2948,7 @@ func writeFusionStreamToolCalls(w io.Writer, requestID string, model string, cre
 		if id == "" {
 			id = fmt.Sprintf("call_%d", i+1)
 		}
+		arguments, rest := cutDeltaText(call.Arguments)
 		delta := map[string]any{
 			"tool_calls": []map[string]any{{
 				"index": i,
@@ -2892,19 +2956,42 @@ func writeFusionStreamToolCalls(w io.Writer, requestID string, model string, cre
 				"type":  "function",
 				"function": map[string]any{
 					"name":      call.Name,
-					"arguments": call.Arguments,
+					"arguments": arguments,
 				},
 			}},
 		}
 		if err := writeFusionStreamDelta(w, requestID, model, created, delta, ""); err != nil {
 			return err
 		}
+		for rest != "" {
+			arguments, rest = cutDeltaText(rest)
+			delta := map[string]any{"tool_calls": []map[string]any{{"index": i, "function": map[string]any{"arguments": arguments}}}}
+			if err := writeFusionStreamDelta(w, requestID, model, created, delta, ""); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
 
+// writeFusionStreamAnswer writes an answer that is whole already: its text, its
+// calls and its sources.
+func writeFusionStreamAnswer(w io.Writer, req *types.OpenAIChatRequest, requestID string, model string, created int64, result adapter.StreamResult) error {
+	if result.Text != "" {
+		if err := writeFusionStreamDelta(w, requestID, model, created, map[string]any{"content": result.Text}, ""); err != nil {
+			return err
+		}
+	}
+	if err := writeFusionStreamToolCalls(w, requestID, model, created, result.ToolCalls); err != nil {
+		return err
+	}
+	return writeOrchestrationSources(w, req, result)
+}
+
+// fusionFinishReason is what a stream gives as the reason for its end. An answer
+// that was cut off says so, also if that was within a call.
 func fusionFinishReason(result adapter.StreamResult) string {
-	if len(result.ToolCalls) > 0 {
+	if len(result.ToolCalls) > 0 && (result.FinishReason == "" || result.FinishReason == "stop") {
 		return "tool_calls"
 	}
 	return result.FinishReason
@@ -3975,7 +4062,7 @@ func writeFusionErrorSpent(ctx context.Context, conn io.Writer, trGateway *trust
 	}
 	if controlErr, ok := idempotencyReplayError(err); ok {
 		if spent {
-			writeOpenAIErrorWithHeaders(conn, http.StatusConflict, controlErr.Message, "idempotency_replay", "idempotency_replay", "", spentHeaders)
+			writeOpenAIErrorWithHeaders(conn, http.StatusConflict, messageFromControlPlaneError(err, controlErr.Message), "idempotency_replay", "idempotency_replay", "", spentHeaders)
 			return
 		}
 		writeGatewayAuthorizationError(conn, err)

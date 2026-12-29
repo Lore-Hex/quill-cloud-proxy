@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -518,13 +517,7 @@ func annotateResponsesWebSearchObject(payload map[string]any, outcome responsesW
 }
 
 func (emitter *responsesWebSearchEmitter) Fail(err error) error {
-	status, message := upstreamErrorResponse(err)
-	var adapterErr *adapter.AdapterError
-	if errors.As(err, &adapterErr) {
-		status, message = adapterErr.Status, adapterErr.Message
-	}
-	// A planner or final call on a hidden route may name what served it.
-	message = publicOrchestrationErrorMessage(message, err)
+	status, message := webSearchStreamError(err)
 	failed := adapter.BuildResponsesObject(
 		emitter.responseID, emitter.model, "", nil, 0, 0, 0, 0,
 		emitter.created, "failed", responseTextConfig(emitter.req), emitter.req.Response,

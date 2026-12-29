@@ -1,0 +1,12 @@
+HTTP/1.1 429 Too Many Requests
+x-request-id: rlog_00000000000000000000000000000000
+request-id: rlog_00000000000000000000000000000000
+Access-Control-Allow-Origin: *
+Access-Control-Expose-Headers: X-Request-ID, Request-ID, Retry-After, X-Should-Retry, X-Inference-Receipt, X-TrustedRouter-Ignored-Parameters
+Content-Type: application/json
+Content-Length: 262
+Connection: keep-alive
+
+{"error":{"code":"busy","message":"slow down","metadata":{"provider_name":"public-provider","raw":"{\"error\":{\"message\":\"slow down\",\"type\":\"rate_limit_error\",\"code\":\"busy\"}}"},"param":null,"source":"provider","status":429,"type":"rate_limit_error"}}
+/internal/gateway/authorize 200 {"api_key_lookup_hash":"0000000000000000000000000000000000000000000000000000000000000000","cache_affinity_explicit":false,"cache_affinity_key":"0000000000000000000000000000000000000000000000000000000000000000","estimated_input_tokens":7,"gateway_request_id":"rlog_00000000000000000000000000000000","idempotency_key":"tr-gateway-00000000000000000000000000000000","idempotency_key_source":"gateway","invocation_nonce":"00000000000000000000000000000000","max_output_tokens":512,"max_tokens":null,"model":"model/plain","region":"","route_type":"responses","stream":true}
+/internal/gateway/refund 200 {"app":"attested-gateway","authorization_id":"auth","elapsed_seconds":3,"error_status":429,"error_type":"provider_error","gateway_request_id":"rlog_00000000000000000000000000000000","route_type":"responses","selected_endpoint":"model/plain@public-provider/prepaid","selected_model":"model/plain","streamed":true}

@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/adapter"
 	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/upstreamerror"
 )
@@ -74,6 +75,13 @@ func RelayOpenAIStream(r io.Reader, w io.Writer, provider string) error {
 	return translateOpenAIStreamToAnthropicForProvider(r, w, provider)
 }
 
+// RelayOwnChatStream is RelayOpenAIStream for a chat stream that this gateway has
+// written itself, for an answer made of several model calls. One delta there can
+// be a whole answer, so a line may be as long as a block of the encoders behind it.
+func RelayOwnChatStream(r io.Reader, w io.Writer) error {
+	return translateChatStreamWithLines(r, w, "", standardChatStream, "", adapter.MaxSSEBlockBytes)
+}
+
 func translateOpenAIStreamToAnthropicForProvider(r io.Reader, w io.Writer, provider string) error {
 	return translateChatStream(r, w, provider, standardChatStream)
 }
@@ -93,6 +101,10 @@ func translateChatStream(r io.Reader, w io.Writer, provider string, policy chatS
 }
 
 func translateChatStreamForModel(r io.Reader, w io.Writer, provider string, policy chatStreamPolicy, native string) error {
+	return translateChatStreamWithLines(r, w, provider, policy, native, 1<<20)
+}
+
+func translateChatStreamWithLines(r io.Reader, w io.Writer, provider string, policy chatStreamPolicy, native string, maxLineBytes int) error {
 	invalid := func() error {
 		return &upstreamHTTPError{status: http.StatusBadGateway, body: "Invalid upstream chat completion stream"}
 	}
@@ -126,7 +138,7 @@ func translateChatStreamForModel(r io.Reader, w io.Writer, provider string, poli
 	subq := normalized == "subquadratic"
 	var confAIModelSeen bool
 	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 0, 64*1024), 1<<20)
+	scanner.Buffer(make([]byte, 0, 64*1024), maxLineBytes)
 
 	stopReason := "end_turn"
 	toolCalls := map[int]*openAIToolCallAccumulator{}
