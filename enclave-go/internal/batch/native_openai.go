@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
+	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 	"io"
 	"mime/multipart"
 	"net"
@@ -593,10 +594,31 @@ func nativeProviderBody(provider, endpoint string, raw []byte, upstreamModel str
 		}
 		delete(body, "reasoning")
 		body["stream"] = false
+		plainNativeToolIDs(body)
 	} else {
 		delete(body, "stream")
 	}
 	return body, nil
+}
+
+// plainNativeToolIDs shortens tool call IDs that carry a Gemini signature. No
+// provider with this batch format can read one, and OpenAI's limit is 64 characters.
+func plainNativeToolIDs(body map[string]any) {
+	plain := func(object map[string]any, key string) {
+		if id, ok := object[key].(string); ok {
+			object[key] = qtypes.PlainToolID(id)
+		}
+	}
+	messages, _ := body["messages"].([]any)
+	for _, item := range messages {
+		message, _ := item.(map[string]any)
+		plain(message, "tool_call_id")
+		calls, _ := message["tool_calls"].([]any)
+		for _, item := range calls {
+			call, _ := item.(map[string]any)
+			plain(call, "id")
+		}
+	}
 }
 
 func normalizeNativeChatTokenLimit(body map[string]any, provider string) {

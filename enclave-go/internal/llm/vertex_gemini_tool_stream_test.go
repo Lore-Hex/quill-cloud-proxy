@@ -156,7 +156,7 @@ func TestVertexArgumentsReachChatClientBeforeCallFinishes(t *testing.T) {
 		t.Fatal(res.err)
 	}
 	r := res.r
-	if len(r.ToolCalls) != 2 || r.ToolCalls[0].ID != "call_1"+geminiSignatureDelimiter+"c2ln" || r.ToolCalls[1].ID != "call_2" || r.FinishReason != "tool_calls" {
+	if len(r.ToolCalls) != 2 || r.ToolCalls[0].ID != "call_1"+geminiSignatureDelimiter+"c2ln" || r.ToolCalls[1].ID != "call_2_"+shortToolHash("c2ln", 4) || r.FinishReason != "tool_calls" {
 		t.Fatalf("calls %+v, finish %q", r.ToolCalls, r.FinishReason)
 	}
 	want := `{"items":[{"text":"early-fragment\n\"\\"},false],"a.b":null,"n":9007199254740993}`

@@ -1607,7 +1607,7 @@ func advisorContextLimitTokens(model string) int {
 
 func advisorEstimatedMessageTokens(messages []types.OpenAIChatMessage) int {
 	chars := 0
-	for _, message := range messages {
+	for _, message := range llm.PlainChatToolIDs(messages) {
 		if encoded, err := json.Marshal(message); err == nil {
 			chars += len(encoded)
 		} else {
