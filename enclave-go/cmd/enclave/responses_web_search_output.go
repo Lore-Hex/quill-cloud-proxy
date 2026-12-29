@@ -56,10 +56,18 @@ func serveResponsesWebSearchJSON(
 
 // setWebSearchServiceTier reports the tier that served an Ultrafast model, in
 // place of the one the caller asked for. Only a caller who named the model is
-// told: elsewhere the tier could tell which provider served.
+// told: elsewhere the tier could tell which provider served. A fallback can be
+// a hidden provider, so its own word for a tier is never repeated.
 func setWebSearchServiceTier(req *types.OpenAIChatRequest, final adapter.StreamResult) {
-	if _, ultrafast := types.OpenAIUltrafastBase(req.Model); ultrafast && final.Usage != nil && final.Usage.ServiceTier != "" {
-		req.Response.ActualServiceTier = final.Usage.ServiceTier
+	if _, ultrafast := types.OpenAIUltrafastBase(req.Model); !ultrafast || final.Usage == nil {
+		return
+	}
+	tier := adapter.NeutralServiceTier(final.Usage.ServiceTier, false)
+	if strings.EqualFold(final.Usage.ServiceTier, types.ServiceTierUltrafast) {
+		tier = types.ServiceTierUltrafast
+	}
+	if tier != "" {
+		req.Response.ActualServiceTier = tier
 	}
 }
 

@@ -859,10 +859,15 @@ func RelayAnthropicStreamWithOptions(r io.Reader, w io.Writer, messageID, model 
 			origIndex := getInt(pub, "index")
 			outIndex := nextIndex
 			nextIndex++
-			toolIndexMap[origIndex] = outIndex
 			pub["index"] = outIndex
-			if getString(getMap(pub, "content_block"), "type") == "thinking" {
+			thinking := getString(getMap(pub, "content_block"), "type") == "thinking"
+			if thinking {
 				thinkingIndex = outIndex
+			}
+			if _, taken := toolIndexMap[origIndex]; !thinking || !taken {
+				// A translator can open thinking under the number of a tool
+				// that is still open: the number stays the tool's.
+				toolIndexMap[origIndex] = outIndex
 			}
 			if err := writeEvent(eventName, pub); err != nil {
 				return StreamResult{}, err

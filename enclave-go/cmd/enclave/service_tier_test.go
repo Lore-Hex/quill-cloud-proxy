@@ -102,6 +102,8 @@ func TestWebSearchReportsTheTierThatServed(t *testing.T) {
 	for _, tc := range []struct{ model, reported, want string }{
 		{"openai/gpt-6.2-astra-ultrafast", "ultrafast", "ultrafast"}, {"gpt-6.2-astra-ultrafast", "default", "default"},
 		{"openai/gpt-6.2-astra-ultrafast", "", ""},
+		{"openai/gpt-6-astra-ultrafast:nitro", "default", "default"},
+		{"openai/gpt-6.2-astra-ultrafast", "standard", "default"}, {"openai/gpt-6.2-astra-ultrafast", "secret-host-tier", ""},
 		// Other models, and names that hide the provider, answer as before.
 		{"anthropic/claude-opus-5.6", "standard", ""}, {"private/proxy", "ultrafast", ""},
 	} {

@@ -5,7 +5,7 @@ import "testing"
 func TestOpenAIUltrafastNamesOnlyItsOwnRoutes(t *testing.T) {
 	for model, want := range map[string]string{
 		"openai/gpt-6.2-astra-ultrafast": "openai/gpt-6.2-astra", " OpenAI/GPT-6-Astra-Ultrafast ": "openai/gpt-6-astra",
-		"openai/gpt-6.2-astra": "", "gpt-6.2-astra-ultrafast": "openai/gpt-6.2-astra", "z-ai/glm-5.3-flash-ultrafast": "", "": "",
+		"openai/gpt-6.2-astra": "", "openai/gpt-6-astra-ultrafast:nitro": "openai/gpt-6-astra", "openai/gpt-6-astra:nitro": "", "gpt-6.2-astra-ultrafast": "openai/gpt-6.2-astra", "z-ai/glm-5.3-flash-ultrafast": "", "": "",
 	} {
 		if got, ok := OpenAIUltrafastBase(model); got != want || ok != (want != "") {
 			t.Errorf("OpenAIUltrafastBase(%q) = %q, %v", model, got, ok)

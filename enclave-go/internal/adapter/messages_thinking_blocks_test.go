@@ -90,13 +90,27 @@ func TestRelayKeepsAnOpenToolApartFromMoreThinking(t *testing.T) {
 		return "event: " + kind + "\ndata: {\"type\":\"" + kind + "\"," + body + "}\n\n"
 	}
 	think := event("content_block_delta", `"index":0,"delta":{"type":"thinking_delta","thinking":"hm"}`)
-	stream := event("content_block_start", `"index":0,"content_block":{"type":"thinking"}`) + think +
-		event("content_block_start", `"index":0,"content_block":{"type":"tool_use","id":"a","name":"a"}`) +
-		event("content_block_start", `"index":1,"content_block":{"type":"tool_use","id":"b","name":"b"}`) + think +
-		event("content_block_delta", `"index":0,"delta":{"type":"input_json_delta","partial_json":"{}"}`) +
+	thinking := event("content_block_start", `"index":0,"content_block":{"type":"thinking"}`) + think
+	toolA := event("content_block_start", `"index":0,"content_block":{"type":"tool_use","id":"a","name":"a"}`)
+	toolB := event("content_block_start", `"index":1,"content_block":{"type":"tool_use","id":"b","name":"b"}`)
+	end := event("content_block_delta", `"index":0,"delta":{"type":"input_json_delta","partial_json":"{}"}`) +
 		event("content_block_stop", `"index":0`) + event("content_block_stop", `"index":1`) +
 		event("message_delta", `"delta":{"stop_reason":"tool_use"},"usage":{"input_tokens":1,"output_tokens":1}`) +
 		"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+	for name, tc := range map[string]struct {
+		stream string
+		blocks int
+	}{
+		"thinking first and again": {thinking + toolA + toolB + think + end, 4},
+		"thinking between tools":   {toolA + thinking + toolB + end, 3},
+		"thinking after tools":     {toolA + toolB + thinking + end, 3},
+	} {
+		t.Run(name, func(t *testing.T) { checkBlocks(t, tc.stream, tc.blocks) })
+	}
+}
+
+func checkBlocks(t *testing.T, stream string, blocks int) {
+	t.Helper()
 	var out bytes.Buffer
 	if _, err := RelayAnthropicStream(strings.NewReader(stream), &out, "msg_1", "m"); err != nil {
 		t.Fatal(err)
@@ -131,7 +145,7 @@ func TestRelayKeepsAnOpenToolApartFromMoreThinking(t *testing.T) {
 			stops[e.Index]++
 		}
 	}
-	if len(kinds) != 4 {
+	if len(kinds) != blocks {
 		t.Fatalf("blocks = %v", kinds)
 	}
 	for index := range kinds {
