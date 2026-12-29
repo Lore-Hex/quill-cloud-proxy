@@ -515,7 +515,7 @@ func responseFunctionCallStreamingItem(responseID string, index int, call types.
 		callID = id
 	}
 	name, namespace := adapter.ResponseFunctionCallName(call.Name, meta)
-	item := map[string]any{"id": id, "type": "function_call", "status": "completed", "call_id": callID, "name": name, "arguments": call.Arguments}
+	item := map[string]any{"id": types.PlainToolID(id), "type": "function_call", "status": "completed", "call_id": callID, "name": name, "arguments": call.Arguments}
 	if namespace != "" {
 		item["namespace"] = namespace
 	}
