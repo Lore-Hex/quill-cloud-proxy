@@ -46,7 +46,7 @@ ADD --checksum=sha256:cc55255cb30b3eafe3ce14b4c5fd2d7939d949d56c13df3a95ba5d1fe0
 RUN LD_LIBRARY_PATH=/src/llama-b13636 ./llama-b13636/llama-quantize --pure walnut-f16.gguf walnut.gguf Q4_0 1 \
     && echo '9ebcd44e2fed8675f533b1edc87a81c68de0ff4e2a24ae6addaa4dcb00c9c568  walnut.gguf' | sha256sum -c -
 
-FROM mirror.gcr.io/library/golang:1.26.12-bookworm@sha256:3b99e9aac875be108f84977411858dff8155b1ee26f154a4c025139f7b3353ff AS peanut-build
+FROM mirror.gcr.io/library/golang:1.27.2-bookworm@sha256:5cf287a799e6b94384bad13d16b14904c531f51ba65792237e122ce42b392f61 AS peanut-build
 WORKDIR /src
 RUN apt-get update && apt-get install -y --no-install-recommends cmake
 ADD --checksum=sha256:7a5f9e2874bec9f21715406c3d04a04d861fd4cd14f9281c8f88d6e08441fbd3 https://codeload.github.com/ggml-org/llama.cpp/tar.gz/refs/tags/b13636 llama.tar.gz
@@ -61,7 +61,7 @@ RUN g++ -std=c++17 -O2 -Iinclude -Iggml/include -static -s -Wl,--build-id=none -
     && ! readelf -l /peanut | grep -q INTERP
 
 # Build only the MIT client from pinned source, with our bounded control-plane patch.
-FROM --platform=$BUILDPLATFORM mirror.gcr.io/library/golang:1.27.5-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f AS privatemode
+FROM --platform=$BUILDPLATFORM mirror.gcr.io/library/golang:1.27.5-bookworm@sha256:d545147393d9f53226bb60624f0f53a6173493c9d3eb456ec800e15b9152036e AS privatemode
 ARG TARGETARCH=amd64
 ENV CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH}
 WORKDIR /src
@@ -69,7 +69,7 @@ ADD --checksum=sha256:d7712bfbea9d61cc36372ab30f3d8b989e4f34d89ab70abcefe1852060
 COPY third_party/privatemode ./third_party/privatemode
 RUN bash third_party/privatemode/build.sh /tmp/privatemode-source.tar.gz /out/privatemode-proxy
 
-FROM --platform=$BUILDPLATFORM mirror.gcr.io/library/golang:1.27.5-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f AS confai
+FROM --platform=$BUILDPLATFORM mirror.gcr.io/library/golang:1.27.5-bookworm@sha256:d545147393d9f53226bb60624f0f53a6173493c9d3eb456ec800e15b9152036e AS confai
 ARG TARGETARCH=amd64
 ENV CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} GOTOOLCHAIN=local
 WORKDIR /src
@@ -92,7 +92,7 @@ COPY maple-transport ./
 RUN sh build.sh
 
 # NEAR's v4 SDK requires Go 1.27. Keep its dependencies out of the main enclave.
-FROM mirror.gcr.io/library/golang:1.27.5-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f AS near
+FROM mirror.gcr.io/library/golang:1.27.5-bookworm@sha256:d545147393d9f53226bb60624f0f53a6173493c9d3eb456ec800e15b9152036e AS near
 WORKDIR /src
 ENV GOTOOLCHAIN=local CGO_ENABLED=0
 COPY near-transport/go.mod near-transport/go.sum ./
@@ -101,7 +101,7 @@ RUN go mod download && go mod verify
 COPY near-transport ./
 RUN go test -mod=readonly ./... && go build -mod=readonly -buildvcs=false -trimpath -ldflags="-s -w -buildid=" -o /out/near-transport .
 
-FROM mirror.gcr.io/library/golang:1.26.12-bookworm@sha256:3b99e9aac875be108f84977411858dff8155b1ee26f154a4c025139f7b3353ff AS builder
+FROM mirror.gcr.io/library/golang:1.27.2-bookworm@sha256:5cf287a799e6b94384bad13d16b14904c531f51ba65792237e122ce42b392f61 AS builder
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
@@ -135,7 +135,7 @@ RUN mkdir -p /out/rootfs/tmp && chmod 1777 /out/rootfs/tmp
 # dep graph (tinfoil-go v3, sigstore-go, go-tuf/v2, ...) NEVER gets linked
 # into /quill-enclave above, and the main enclave keeps its Go 1.26.12
 # toolchain.
-FROM mirror.gcr.io/library/golang:1.27.5-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f AS sidecar
+FROM mirror.gcr.io/library/golang:1.27.5-bookworm@sha256:d545147393d9f53226bb60624f0f53a6173493c9d3eb456ec800e15b9152036e AS sidecar
 WORKDIR /src
 ENV CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOTOOLCHAIN=local
 COPY third_party/tinfoil-verifier ./third_party/tinfoil-verifier
