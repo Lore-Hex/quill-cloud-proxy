@@ -90,7 +90,7 @@ func writeBillingBackoff(w io.Writer, route string, rejection trustedrouter.Bill
 // Idempotency-Key bypasses caching entirely. Content-Length / Transfer-Encoding
 // and header syntax/size limits are checked by the reader BEFORE lookup; exact
 // body bytes are hashed. Connection / HTTP version only select transport reuse,
-// and Expect only whether the client is asked for its body.
+// and Expect / HTTP version only whether the client is asked for its body.
 // Date and incoming request IDs are neither extracted nor validated beyond that
 // syntax check, nor forwarded to authorize; gateway_request_id is generated
 // for audit/settlement, and authorization idempotency IDs are generated per

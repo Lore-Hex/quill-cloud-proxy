@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -27,6 +28,8 @@ func TestAClientThatWaitsForContinueIsAnswered(t *testing.T) {
 
 func testAClientThatWaitsForContinueIsAnswered(t *testing.T) {
 	t.Setenv("QUILL_KEEPALIVE", "on")
+	t.Setenv("QUILL_KEEPALIVE_IDLE_TIMEOUT", "")
+	t.Setenv("QUILL_KEEPALIVE_MAX_REQUESTS", "")
 	server, client := net.Pipe()
 	defer client.Close()
 	served := make(chan struct{})
@@ -104,6 +107,9 @@ func TestContinueIsSentOnlyWhenTheClientWaitsForIt(t *testing.T) {
 		{"body already here", "1.1", expect + "Content-Length: 6\r\n", []string{"abcdef"}, false, 200},
 		{"body partly here", "1.1", expect + "Content-Length: 6\r\n", []string{"abc", "def"}, false, 200},
 		{"did not ask", "1.1", "Content-Length: 6\r\n", []string{"", "abcdef"}, false, 200},
+		{"after a quoted comma", "1.1", "Expect: note=\"a\\\",b\", 100-continue\r\nContent-Length: 6\r\n", []string{"", "abcdef"}, true, 200},
+		{"inside a quoted value", "1.1", "Expect: note=\"a,100-continue,b\"\r\nContent-Length: 6\r\n", []string{"", "abcdef"}, false, 200},
+		{"unfinished quote", "1.1", "Expect: note=\"a,100-continue\\\r\nContent-Length: 6\r\n", []string{"", "abcdef"}, false, 200},
 		{"another expectation", "1.1", "Expect: 100-continued\r\nContent-Length: 6\r\n", []string{"", "abcdef"}, false, 200},
 		{"no body", "1.1", expect, nil, false, 200},
 		{"empty body", "1.1", expect + "Content-Length: 0\r\n", nil, false, 200},
@@ -139,14 +145,88 @@ func TestContinueIsSentOnlyWhenTheClientWaitsForIt(t *testing.T) {
 	}
 }
 
-// A client that cannot be told to go on is not waited for.
-func TestAFailedContinueEndsTheRequest(t *testing.T) {
-	gone := errors.New("connection reset")
-	const head = "POST / HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: 6\r\n\r\n"
-	conn := &chunkConn{scriptedConn: newScriptedConn("", nil), chunks: []string{head, "abcdef"}, writeErr: gone}
+// deadlineConn records the write deadlines a request sets, and runs onWrite
+// while its first write is under way.
+type deadlineConn struct {
+	*chunkConn
+	onWrite   func()
+	writes    int
+	deadlines []time.Time
+	closed    bool
+}
+
+func (c *deadlineConn) SetWriteDeadline(deadline time.Time) error {
+	c.deadlines = append(c.deadlines, deadline)
+	return nil
+}
+
+func (c *deadlineConn) Write(p []byte) (int, error) {
+	if c.writes++; c.writes == 1 && c.onWrite != nil {
+		c.onWrite()
+	}
+	return c.chunkConn.Write(p)
+}
+
+func (c *deadlineConn) Close() error {
+	c.closed = true
+	return nil
+}
+
+const waitingRequest = "GET /health HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: 6\r\n\r\n"
+
+func newWaitingConn() *deadlineConn {
+	return &deadlineConn{chunkConn: &chunkConn{
+		scriptedConn: newScriptedConn("", nil), chunks: []string{waitingRequest, "abcdef"},
+	}}
+}
+
+// A client that cannot be told to go on is neither waited for nor answered.
+func TestAFailedContinueEndsTheConnection(t *testing.T) {
+	conn := newWaitingConn()
+	conn.writeErr = errors.New("connection reset")
+	logs := captureStderr(t, func() {
+		serveOne(t.Context(), conn, auth.New(nil), &panicStreamingLLM{t: t}, nil, nil, nil, nil)
+	})
+	if conn.writes != 1 || len(conn.chunks) != 1 || !conn.closed {
+		t.Fatalf("%d writes, %d chunks left, closed %v; want one write, the body unread, the connection closed",
+			conn.writes, len(conn.chunks), conn.closed)
+	}
+	if !strings.Contains(logs, "enclave.request_end") || !strings.Contains(logs, " status=0 ") {
+		t.Fatalf("logged %q, want an end without a status", logs)
+	}
+}
+
+// Shutdown closes the connection of a client that has not sent its body, under
+// a write deadline of its own. The interim answer must not lift it.
+func TestAContinueLeavesShutdownsDeadlineAlone(t *testing.T) {
+	stop, shutdown := context.WithCancel(t.Context())
+	defer shutdown()
+	conn := newWaitingConn()
+	drain := &connectionDrain{shutdown: stop, active: make(map[*drainConnection]bool)}
+	tracked := &drainConnection{owner: drain, conn: conn}
+	drain.active[tracked] = false
+	ctx := context.WithValue(t.Context(), drainConnectionKey{}, tracked)
 	stats := &responseStatsConn{Conn: conn}
-	_, _, _, _, _, _, body, err := readRequestWithSealedRead(bufio.NewReader(conn), nil, stats.WriteContinue, nil)
-	if !errors.Is(err, gone) || body != nil || len(conn.chunks) != 1 {
-		t.Fatalf("read %q with error %v and %d chunks left, want the write's error and the body unread", body, err, len(conn.chunks))
+
+	// Control: without a shutdown the deadline is set and lifted again.
+	if err := stats.WriteContinue(ctx); err != nil || len(conn.deadlines) != 2 || conn.deadlines[0].IsZero() || !conn.deadlines[1].IsZero() {
+		t.Fatalf("error %v, deadlines %v", err, conn.deadlines)
+	}
+	// Shutdown begins while the interim answer is written.
+	conn.writes, conn.deadlines = 0, nil
+	conn.onWrite = func() {
+		shutdown()
+		drain.closeConnections(false)
+	}
+	if err := stats.WriteContinue(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(conn.deadlines); !conn.closed || n != 2 || conn.deadlines[n-1].IsZero() {
+		t.Fatalf("closed %v with deadlines %v, want shutdown's to be the last", conn.closed, conn.deadlines)
+	}
+	// After that nobody is told to go on.
+	conn.deadlines = nil
+	if err := stats.WriteContinue(ctx); !errors.Is(err, errContinueNotSent) || conn.writes != 1 || len(conn.deadlines) != 0 {
+		t.Fatalf("error %v after %d writes and deadlines %v", err, conn.writes, conn.deadlines)
 	}
 }

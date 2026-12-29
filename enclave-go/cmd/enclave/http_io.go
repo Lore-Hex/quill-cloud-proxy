@@ -175,22 +175,50 @@ func (c *responseStatsConn) Write(p []byte) (int, error) {
 	return callerBytes, err
 }
 
+// errContinueNotSent ends a request whose client could not be told to send its
+// body. The connection is closed without an answer.
+var errContinueNotSent = errors.New("client was not told to send its body")
+
 // WriteContinue tells a client that waits for it to send its body (RFC 9110,
 // section 10.1.1). It is not the response: the status, the byte count, the
 // request ID and the reuse of the connection are left for the response.
-func (c *responseStatsConn) WriteContinue() error {
+func (c *responseStatsConn) WriteContinue(ctx context.Context) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
-	if responseWriteTimeout > 0 {
-		if err := c.Conn.SetWriteDeadline(time.Now().Add(responseWriteTimeout)); err != nil {
-			return err
+	open := beforeConnectionCloses(ctx, func() {
+		if responseWriteTimeout > 0 {
+			_ = c.Conn.SetWriteDeadline(time.Now().Add(responseWriteTimeout))
 		}
-		defer func() {
-			_ = c.Conn.SetWriteDeadline(time.Time{})
-		}()
+	})
+	if !open {
+		return errContinueNotSent
 	}
-	_, err := io.WriteString(c.Conn, "HTTP/1.1 100 Continue\r\n\r\n")
-	return err
+	if _, err := io.WriteString(c.Conn, "HTTP/1.1 100 Continue\r\n\r\n"); err != nil {
+		return fmt.Errorf("%w: %w", errContinueNotSent, err)
+	}
+	beforeConnectionCloses(ctx, func() { _ = c.Conn.SetWriteDeadline(time.Time{}) })
+	return nil
+}
+
+// expectsContinue reports whether an Expect field asks for "100 Continue". A
+// comma inside a quoted value does not separate expectations.
+func expectsContinue(field string) bool {
+	start, quoted := 0, false
+	for i := 0; i <= len(field); i++ {
+		if i == len(field) || (field[i] == ',' && !quoted) {
+			if strings.EqualFold(strings.TrimSpace(field[start:i]), "100-continue") {
+				return true
+			}
+			start = i + 1
+			continue
+		}
+		if field[i] == '"' {
+			quoted = !quoted
+		} else if field[i] == '\\' && quoted {
+			i++
+		}
+	}
+	return false
 }
 
 func (c *responseStatsConn) Snapshot() (status int, responseBytes int) {
@@ -638,10 +666,8 @@ func readRequestWithSealedRead(
 		case "expect":
 			// HTTP/1.0 has no interim responses. Any other expectation is
 			// ignored, as it always was.
-			for _, expectation := range strings.Split(v, ",") {
-				if attribution.httpVersion == "HTTP/1.1" && strings.EqualFold(strings.TrimSpace(expectation), "100-continue") {
-					expectContinue = true
-				}
+			if attribution.httpVersion == "HTTP/1.1" && expectsContinue(v) {
+				expectContinue = true
 			}
 		}
 	}
