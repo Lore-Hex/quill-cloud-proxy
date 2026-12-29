@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -176,5 +177,35 @@ func TestResponsesStreamTakesALongAnswer(t *testing.T) {
 	result, err := adapter.CollectAnthropicText(&out)
 	if err != nil || len(result.Text) != 200*len(part) || result.Usage == nil || result.Usage.ServiceTier != "ultrafast" {
 		t.Fatalf("%d bytes, usage %+v, err %v", len(result.Text), result.Usage, err)
+	}
+}
+
+func TestUltrafastTakesThePromptCacheOptionsOfThePlainModel(t *testing.T) {
+	for _, tc := range []struct {
+		options map[string]any
+		ok      bool
+	}{
+		{map[string]any{"mode": "explicit"}, true},
+		{map[string]any{"mode": "implicit", "ttl": "30m"}, true},
+		// Responses would write these for 12 hours at twice the price charged.
+		{map[string]any{"ttl": "12h"}, false},
+	} {
+		req := qtypes.OpenAIChatRequest{Model: "openai/gpt-6.2-astra-ultrafast", PromptCacheOptions: tc.options,
+			Messages: []qtypes.OpenAIChatMessage{{Role: "user", Content: "hello"}}}
+		body, err := adapter.ToAnthropic(&req, req.Model)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := PrepareChatRequest("openai", "gpt-6.2-astra-ultrafast", &req, body, []ChatMessage{{Role: "user", Content: "hello"}}, ChatPreparationOptions{})
+		if (err == nil) != tc.ok {
+			t.Errorf("%v: %v", tc.options, err)
+			continue
+		}
+		var wire struct {
+			Options map[string]any `json:"prompt_cache_options"`
+		}
+		if tc.ok && (json.Unmarshal(got.Bytes, &wire) != nil || !reflect.DeepEqual(wire.Options, tc.options)) {
+			t.Errorf("%v: sent %s", tc.options, got.Bytes)
+		}
 	}
 }

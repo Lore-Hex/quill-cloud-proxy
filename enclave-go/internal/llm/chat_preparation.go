@@ -183,11 +183,23 @@ func PrepareChatRequest(provider, upstreamModel string, req *qtypes.OpenAIChatRe
 		// Responses has no thinking field. The reasoning object above carries
 		// the switch; a native thinking configuration still fails closed.
 		dropSynthesizedThinkingBudget(body, &reqBody)
+		var cacheOptions map[string]any
+		if chatRules {
+			// Both APIs take these, but only Responses sells a 12-hour write,
+			// at a price that is not charged here.
+			cacheOptions, reqBody.PromptCacheOptions = reqBody.PromptCacheOptions, nil
+			if ttl, set := cacheOptions["ttl"]; set && ttl != "30m" {
+				return PreparedChatRequest{}, responsesInputError("prompt_cache_options.ttl")
+			}
+		}
 		wire, err := buildOpenAIResponsesRequest(reqBody)
 		if err != nil {
 			return PreparedChatRequest{}, err
 		}
 		if chatRules {
+			if len(cacheOptions) != 0 {
+				wire["prompt_cache_options"] = cacheOptions
+			}
 			// Chat Completions returns no reasoning summary.
 			if reasoning, ok := wire["reasoning"].(map[string]any); ok {
 				delete(reasoning, "summary")
