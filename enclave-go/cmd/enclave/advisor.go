@@ -1547,6 +1547,9 @@ func advisorNeedsCompactedContext(advisorModel string, messages []types.OpenAICh
 }
 
 func advisorContextLimitTokens(model string) int {
+	if base, ok := types.OpenAIUltrafastBase(model); ok {
+		model = base // a tier of the same model
+	}
 	if isLongContextCombo(model) {
 		return 1_000_000
 	}
@@ -1604,7 +1607,7 @@ func advisorContextLimitTokens(model string) int {
 
 func advisorEstimatedMessageTokens(messages []types.OpenAIChatMessage) int {
 	chars := 0
-	for _, message := range messages {
+	for _, message := range llm.PlainChatToolIDs(messages) {
 		if encoded, err := json.Marshal(message); err == nil {
 			chars += len(encoded)
 		} else {

@@ -10,11 +10,14 @@ import (
 	"mime"
 	"mime/multipart"
 	"net/http"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 )
 
 func TestSafetyIdentifierInNativeBatch(t *testing.T) {
@@ -143,6 +146,25 @@ func TestNativeProviderBodyNormalizesRouterOnlyChatFields(t *testing.T) {
 				t.Fatalf("body retained competing token limit %q: %#v", otherKey, body)
 			}
 		})
+	}
+}
+
+func TestNativeProviderBodyShortensSignedToolIDs(t *testing.T) {
+	t.Parallel()
+
+	signed := "function-call-1" + qtypes.AIStudioSignatureMarker + strings.Repeat("A", 64)
+	body, err := nativeProviderBody("openai", "/v1/chat/completions", []byte(`{"messages":["not an object",null,
+		{"role":"assistant","tool_calls":[null,{"id":"`+signed+`"},{"id":"call_2"},{"id":7}]},
+		{"role":"tool","tool_call_id":"`+signed+`"},{"role":"tool","tool_call_id":"call_2"}]}`), "gpt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	messages := body["messages"].([]any)
+	calls := messages[2].(map[string]any)["tool_calls"].([]any)
+	got := []any{calls[1].(map[string]any)["id"], calls[2].(map[string]any)["id"], messages[3].(map[string]any)["tool_call_id"], messages[4].(map[string]any)["tool_call_id"]}
+	want := []any{qtypes.PlainToolID(signed), "call_2", qtypes.PlainToolID(signed), "call_2"}
+	if !reflect.DeepEqual(got, want) || len(qtypes.PlainToolID(signed)) > 64 {
+		t.Fatalf("IDs %v, want %v", got, want)
 	}
 }
 

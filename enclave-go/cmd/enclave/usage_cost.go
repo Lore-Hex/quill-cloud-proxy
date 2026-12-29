@@ -8,6 +8,7 @@ import (
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/billingv1"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 )
 
 // reportedSettlement fills only reporting metadata. The original settlement
@@ -58,6 +59,11 @@ func candidateSettlement(settlement *trustedrouter.SettleResult, auth *trustedro
 	switch usage.RouteType {
 	case "chat.completions", "responses", "messages":
 	default:
+		return settlement
+	}
+	if usage.ServiceTier != "" && types.OpenAIUltrafastEndpoint(usage.SelectedEndpoint) {
+		// OpenAI served it at another tier: the charge is the plain model's
+		// price, which the frozen candidate does not hold.
 		return settlement
 	}
 	// Use the endpoint that actually served, including authorized fallbacks.

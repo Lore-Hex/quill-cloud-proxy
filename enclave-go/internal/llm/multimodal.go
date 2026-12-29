@@ -97,13 +97,15 @@ func anthropicMessagesWithFetchedImages(
 	if body == nil {
 		return nil, nil
 	}
+	// Every Claude route builds its messages here, in builds with one backend too.
+	history, _ := plainBlockToolIDs(body.Messages)
 	// Native Claude history (including reasoning and hosted tools) is already
 	// in the upstream format on direct, Vertex, and Bedrock routes.
 	if body.NativeContent {
-		return body.Messages, nil
+		return history, nil
 	}
-	messages := make([]qtypes.AnthropicMessage, 0, len(body.Messages))
-	for _, message := range body.Messages {
+	messages := make([]qtypes.AnthropicMessage, 0, len(history))
+	for _, message := range history {
 		content, err := anthropicContentWithFetchedImages(ctx, message.Content)
 		if err != nil {
 			return nil, err

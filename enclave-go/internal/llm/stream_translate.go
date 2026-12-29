@@ -2,6 +2,7 @@ package llm
 
 import (
 	"bufio"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -143,6 +144,9 @@ func translateChatStreamWithLines(r io.Reader, w io.Writer, provider string, pol
 	stopReason := "end_turn"
 	toolCalls := map[int]*openAIToolCallAccumulator{}
 	var toolOrder []int
+	studio := isGoogleGeminiProvider(provider)
+	var studioIndexes studioToolIndexes
+	firstCall := "" // its signature or ID
 	var usage *openAIStreamUsage
 	serviceTier := ""
 	thinkingStarted := false
@@ -209,6 +213,8 @@ func translateChatStreamWithLines(r io.Reader, w io.Writer, provider string, pol
 							Name      string `json:"name"`
 							Arguments string `json:"arguments"`
 						} `json:"function"`
+						// Raw, because only Google's shape is known.
+						ExtraContent json.RawMessage `json:"extra_content"`
 					} `json:"tool_calls"`
 				} `json:"delta"`
 				FinishReason *string `json:"finish_reason"`
@@ -383,6 +389,17 @@ func translateChatStreamWithLines(r io.Reader, w io.Writer, provider string, pol
 			}
 		}
 		for _, delta := range choice.Delta.ToolCalls {
+			if studio {
+				var finished int
+				delta.Index, finished = studioIndexes.resolve(delta.Index, delta.ID, delta.Function.Name)
+				if finished >= 0 {
+					// A Messages client expects a block to end before the next.
+					toolOrder = slices.DeleteFunc(toolOrder, func(index int) bool { return index == finished })
+					if err := writeAnthropicToolStop(w, finished); err != nil {
+						return err
+					}
+				}
+			}
 			call := toolCalls[delta.Index]
 			if strict && (delta.Index < 0 || (delta.Type != "" && delta.Type != "function") ||
 				(call == nil && (delta.ID == "" || delta.Function.Name == "")) ||
@@ -394,6 +411,17 @@ func translateChatStreamWithLines(r io.Reader, w io.Writer, provider string, pol
 				id := delta.ID
 				if id == "" {
 					id = fmt.Sprintf("call_%d", delta.Index)
+				}
+				if studio {
+					signature := studioSignature(delta.ExtraContent)
+					if len(toolCalls) == 0 {
+						firstCall = cmp.Or(signature, delta.ID)
+					} else if delta.ID == "" {
+						id = geminiUnsignedCallID(delta.Index, firstCall)
+					}
+					if signature != "" {
+						id += geminiStudioSignatureDelimiter + signature
+					}
 				}
 				call = &openAIToolCallAccumulator{ID: id, Name: delta.Function.Name}
 				toolCalls[delta.Index] = call
@@ -457,7 +485,9 @@ func translateChatStreamWithLines(r io.Reader, w io.Writer, provider string, pol
 	}
 	// A Maple worker can finish a named call with "stop".
 	// Only upgrade a validated call after authenticated EOF.
-	if policy == mapleToolStream && stopReason == "end_turn" && len(toolCalls) > 0 {
+	// AI Studio finishes every call that way. Nothing else counts there: not a
+	// stream that was cut off, nor a reason that we don't know.
+	if (policy == mapleToolStream || (studio && finishReason == "stop")) && stopReason == "end_turn" && len(toolCalls) > 0 {
 		stopReason = "tool_use"
 	}
 	if provider == "tencent" && (!sawDone || !sawFinish || usage == nil || usage.PromptTokens <= 0 || usage.CompletionTokens < 0) {

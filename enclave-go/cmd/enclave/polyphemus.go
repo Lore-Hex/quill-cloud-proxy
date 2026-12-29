@@ -312,10 +312,12 @@ func preparePolyphemus(ctx context.Context, req *types.OpenAIChatRequest, gatewa
 		return ctx, err
 	}
 	pinnedModel := unpinPolyphemusHistory(req.Messages)
+	// The selection is charged by the size of this, so Gemini signatures in tool
+	// call IDs stay out of it.
 	payload, err := json.Marshal(struct {
 		Messages []types.OpenAIChatMessage `json:"messages"`
 		Tools    []any                     `json:"tools,omitempty"`
-	}{req.Messages, req.Tools})
+	}{llm.PlainChatToolIDs(req.Messages), req.Tools})
 	if err != nil || len(payload) > 1<<20 {
 		return ctx, polyphemusError(400, "Polyphemus selection context exceeds 1 MiB")
 	}
