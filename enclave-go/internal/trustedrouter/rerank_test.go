@@ -31,7 +31,9 @@ func TestRerankWireGoldenAndNoAsync(t *testing.T) {
 					t.Fatalf("unexpected path %s", r.URL.Path)
 				}
 				headers := r.Header.Clone()
-				headers.Del(timeLeftHeader) // the clock's: authorize_time_left_test.go
+				if r.URL.Path == "/internal/gateway/authorize" {
+					headers.Del(timeLeftHeader) // the clock's: authorize_time_left_test.go
+				}
 				transcript = append(transcript, map[string]any{"path": r.URL.Path, "headers": headers, "body": string(body), "response": reply})
 				return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(reply))}, nil
 			})}

@@ -33,7 +33,9 @@ func TestStartupNonOptedTranscript(t *testing.T) {
 				reply = string(fixture["response"])
 			}
 			headers := r.Header.Clone()
-			headers.Del(timeLeftHeader) // the clock's: authorize_time_left_test.go
+			if r.URL.Path == "/internal/gateway/authorize" {
+				headers.Del("X-TR-Time-Left-Ms") // the clock's: authorize_time_left_test.go
+			}
 			transcript = append(transcript, map[string]any{"method": r.Method, "url": r.URL.String(), "headers": headers, "body": string(body), "response": reply})
 			return v2Reply(reply), nil
 		})})

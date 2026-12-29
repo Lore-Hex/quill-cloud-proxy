@@ -11,6 +11,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/receipt"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/spendlease"
 	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 )
@@ -47,6 +48,11 @@ func (p *timeLeftPlane) RoundTrip(r *http.Request) (*http.Response, error) {
 		status, body = http.StatusOK, authorizedReply
 	}
 	return &http.Response{StatusCode: status, Header: make(http.Header), Request: r, Body: io.NopCloser(strings.NewReader(body))}, nil
+}
+
+// onOwnClock runs a test on a clock that moves only when everything waits.
+func onOwnClock(test func(*testing.T)) func(*testing.T) {
+	return func(t *testing.T) { synctest.Test(t, test) }
 }
 
 // TestEachTryTellsHowLongTheClientStillWaits: every try of an authorize tells
@@ -97,6 +103,58 @@ func TestEachTryTellsHowLongTheClientStillWaits(t *testing.T) {
 	}
 }
 
+// TestEveryKindOfAuthorizeTellsItsTime: a first try and a second one tell it for
+// each route, for a sealed item, and whatever else a client has switched on, as
+// the enclave's has.
+func TestEveryKindOfAuthorizeTellsItsTime(t *testing.T) {
+	signer, err := receipt.NewSignerFromSeed(bootCapabilitiesFixtureSeed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kinds := map[string]func(context.Context, *Client) (*Authorization, error){
+		"rerank": func(ctx context.Context, c *Client) (*Authorization, error) {
+			return c.AuthorizeEmbeddingsWithRouteSync(ctx, "sk-test", &qtypes.EmbeddingRequest{Model: "test/rerank"}, 3, "rerank")
+		},
+	}
+	for name, authorize := range authorizeForItem {
+		kinds[name] = authorize
+		kinds["sealed "+name] = func(ctx context.Context, c *Client) (*Authorization, error) {
+			return authorize(WithSealedItem(ctx, admissionBatch, 4), c)
+		}
+	}
+	clients := map[string]func(*Client){
+		"plain":         func(*Client) {},
+		"signed":        func(c *Client) { c.ConfigureStageDBoot(signer) },
+		"OpenAI safety": func(c *Client) { c.EnableOpenAISafetyIdentifiers() },
+		"negotiating":   func(c *Client) { c.asyncNegotiate = true },
+		"shadowing":     func(c *Client) { c.asyncShadow = true },
+		"all": func(c *Client) {
+			c.ConfigureStageDBoot(signer)
+			c.EnableOpenAISafetyIdentifiers()
+			c.asyncNegotiate, c.asyncShadow = true, true
+		},
+	}
+	for kind, authorize := range kinds {
+		for with, configure := range clients {
+			t.Run(kind+", "+with, onOwnClock(func(t *testing.T) {
+				plane := &timeLeftPlane{takes: []time.Duration{20 * time.Second, time.Second}}
+				client := New("http://127.0.0.1:1", "internal", &http.Client{Transport: plane})
+				client.authorizeRetry.sleep = func(ctx context.Context, _ time.Duration) error {
+					time.Sleep(time.Second)
+					return ctx.Err()
+				}
+				configure(client)
+				if _, err := authorize(t.Context(), client); err != nil {
+					t.Fatal(err)
+				}
+				if want := [][]string{{"28000"}, {"7000"}}; !slices.EqualFunc(plane.told, want, slices.Equal) {
+					t.Fatalf("told %q, want %q", plane.told, want)
+				}
+			}))
+		}
+	}
+}
+
 // TestOnlyAnAuthorizeWithADeadlineTellsItsTime: a request without a deadline
 // says nothing, one whose deadline has passed says 0, and no other request
 // says anything.
@@ -107,6 +165,9 @@ func TestOnlyAnAuthorizeWithADeadlineTellsItsTime(t *testing.T) {
 		want     []string
 	}{
 		{spendlease.AuthorizePath, 5 * time.Second, []string{"5000"}},
+		{spendlease.AuthorizePath, 250 * time.Millisecond, []string{"250"}},
+		{spendlease.AuthorizePath, time.Millisecond, []string{"1"}},
+		{spendlease.AuthorizePath, time.Millisecond - 1, []string{"0"}},
 		{spendlease.AuthorizePath, -time.Second, []string{"0"}},
 		{spendlease.AuthorizePath, 0, nil},
 		{settlePath, 5 * time.Second, nil},
