@@ -410,11 +410,10 @@ func serveSubagentStreaming(
 			"event":      "subagent.tool_calls",
 			"tool_calls": final.Result.ToolCalls,
 		})
-		if err := writeFusionStreamToolCalls(statsW, requestID, responseModel, created, final.Result.ToolCalls); err != nil {
-			return
-		}
-	} else if text := strings.TrimSpace(final.Result.Text); text != "" {
-		_ = writeFusionStreamDelta(statsW, requestID, responseModel, created, map[string]any{"content": text}, "")
+	}
+	final.Result.Text = strings.TrimSpace(final.Result.Text)
+	if err := writeFusionStreamAnswer(statsW, req, requestID, responseModel, created, final.Result); err != nil {
+		return
 	}
 	if err := writeFusionStreamDelta(statsW, requestID, responseModel, created, map[string]any{}, fusionFinishReason(final.Result)); err != nil {
 		return

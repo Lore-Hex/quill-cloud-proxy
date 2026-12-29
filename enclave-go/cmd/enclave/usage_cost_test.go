@@ -29,13 +29,13 @@ func costReportingAuthorization() *trustedrouter.Authorization {
 
 func TestUsageCostAcrossResponseFormats(t *testing.T) {
 	t.Setenv("QUILL_USAGE_HEARTBEAT", "off")
-	t.Setenv("QUILL_SETTLE_BEFORE_TERMINAL_MS", "5")
+	t.Setenv("QUILL_SETTLE_BEFORE_TERMINAL_MS", "2000")
 	originalQueue := settlementRetries
 	t.Cleanup(func() { settlementRetries = originalQueue })
 	for _, route := range []string{"chat.completions", "responses", "messages"} {
 		for _, stream := range []bool{false, true} {
 			for _, scenario := range []string{"settled", "mismatch", "zero", "late", "error", "no-promise-error", "rejected", "durable", "missing", "ineligible-missing", "ineligible-late", "snapshot-not-authoritative"} {
-				t.Run(fmt.Sprintf("%s/stream=%t/%s", route, stream, scenario), func(t *testing.T) {
+				t.Run(fmt.Sprintf("%s/stream=%t/%s", route, stream, scenario), onTestClock(func(t *testing.T) {
 					settlementRetries = &settlementRetryQueue{jobs: make(chan settlementRetryJob, 100)}
 					auth := costReportingAuthorization()
 					if strings.HasPrefix(scenario, "ineligible") {
@@ -72,13 +72,17 @@ func TestUsageCostAcrossResponseFormats(t *testing.T) {
 							if strings.HasSuffix(scenario, "late") {
 								if stream || scenario == "late" {
 									deadline, ok := r.Context().Deadline()
-									if !ok || time.Until(deadline) > 5*time.Millisecond {
+									if !ok || time.Until(deadline) != 2*time.Second {
 										t.Fatal("terminal settlement has no bounded wait")
 									}
 									<-r.Context().Done()
 									return nil, r.Context().Err()
 								}
-								time.Sleep(10 * time.Millisecond)
+								select {
+								case <-time.After(4 * time.Second):
+								case <-r.Context().Done():
+									return nil, r.Context().Err()
+								}
 							}
 							body = `{"data":{"cost_microdollars":15,"disposition":"finalized"}}`
 							switch scenario {
@@ -115,15 +119,11 @@ func TestUsageCostAcrossResponseFormats(t *testing.T) {
 					} else {
 						serveChatNonStreaming(context.Background(), &out, provider, req, &types.AnthropicMessagesRequest{}, options, gateway, auth, nil, time.Now(), nil, "cost-reporting", "test-model")
 					}
-					minSettles, maxSettles := 1, 1
+					wantSettles := 1
 					if scenario == "error" || scenario == "no-promise-error" {
-						// Jitter may fit extra attempts within the 5 ms terminal deadline.
-						maxSettles = 3
+						wantSettles = 3 // their waits are random and fit into the two seconds
 					}
-					if scenario == "no-promise-error" && !stream {
-						minSettles = 3
-					}
-					if settles < minSettles || settles > maxSettles || billed.InputTokens != 2 || billed.OutputTokens != 2 || billed.SelectedEndpoint != "served" || billed.RouteType != route {
+					if settles != wantSettles || billed.InputTokens != 2 || billed.OutputTokens != 2 || billed.SelectedEndpoint != "served" || billed.RouteType != route {
 						t.Fatalf("settlement changed: count=%d usage=%+v", settles, billed)
 					}
 					wantRetries := 0
@@ -186,7 +186,7 @@ func TestUsageCostAcrossResponseFormats(t *testing.T) {
 							t.Fatalf("%s = %v (present %v), want %v; body=%s", key, value, present, want, body)
 						}
 					}
-				})
+				}))
 			}
 		}
 	}
@@ -267,6 +267,48 @@ func TestReportedSettlementUsesServedCandidateAndCacheConvention(t *testing.T) {
 				t.Fatalf("cost = %+v, want %d", result, tc.cost)
 			}
 		})
+	}
+}
+
+// A stream that was cut off at its limit has an estimated cost up to that limit. Usage
+// over it comes from a heartbeat that was refused, and its cost is not known.
+func TestACutStreamsEstimatedCostIsWithinItsLimit(t *testing.T) {
+	for _, route := range []string{"chat.completions", "responses", "messages"} {
+		t.Run(route, func(t *testing.T) { aCutStreamsEstimatedCost(t, route) })
+	}
+	free := costReportingAuthorization()
+	free.CandidatePrices[0].RequestFeeMicro, free.CandidatePrices[0].Rates = 0, trustedrouter.PriceRates{}
+	usage := trustedrouter.Usage{RouteType: "responses", SelectedEndpoint: "served", SelectedModel: "test-model", InputTokens: 20, FinishReason: "cap_reached", Streamed: true}
+	for limit, known := range map[int64]bool{-1: false, 0: false, 1: true} {
+		free.CapMicro = limit
+		if got := reportedSettlement(nil, free, usage, context.DeadlineExceeded); got.HasCost() != known || known && got.CostMicrodollars != 0 {
+			t.Errorf("a free stream with the limit %d: %+v, want no cost of its own: %t", limit, got, known)
+		}
+	}
+}
+
+func aCutStreamsEstimatedCost(t *testing.T, route string) {
+	usage := trustedrouter.Usage{RouteType: route, SelectedEndpoint: "served", SelectedModel: "test-model", InputTokens: 20, OutputTokens: 4, Streamed: true}
+	auth := costReportingAuthorization()
+	uncut := reportedSettlement(nil, auth, usage, nil)
+	if !uncut.HasCost() || uncut.CostMicrodollars < 2 {
+		t.Fatalf("no cost to compare with: %+v", uncut)
+	}
+	cost := uncut.CostMicrodollars
+	usage.FinishReason = "cap_reached"
+	for limit, known := range map[int]bool{0: false, 1: false, cost - 1: false, cost: true, cost + 1: true, 1000 * cost: true} {
+		for _, usage.UsageEstimated = range []bool{false, true} { // by the provider's count, by the meter's
+			for _, settleErr := range []error{nil, context.DeadlineExceeded, &trustedrouter.ControlPlaneError{StatusCode: 503}} {
+				auth.CapMicro = int64(limit)
+				got := reportedSettlement(nil, auth, usage, settleErr)
+				if got.HasCost() != known || known && got.CostMicrodollars != cost {
+					t.Errorf("limit %d, estimated %t, %v: %+v, want the cost %d: %t", limit, usage.UsageEstimated, settleErr, got, cost, known)
+				}
+				if retried := costForRetry(got); (retried != nil) != known || known && *retried != cost {
+					t.Errorf("limit %d, estimated %t, %v: the retry has a cost: %t, want %t", limit, usage.UsageEstimated, settleErr, retried != nil, known)
+				}
+			}
+		}
 	}
 }
 
@@ -363,10 +405,13 @@ func TestStageDTerminalCostUsesSettlementOrExactCandidate(t *testing.T) {
 	}
 	t.Setenv("QUILL_USAGE_HEARTBEAT", "on")
 	t.Setenv("QUILL_TERMINATE_AT_CAP", "off")
-	t.Setenv("QUILL_SETTLE_BEFORE_TERMINAL_MS", "5")
+	t.Setenv("QUILL_SETTLE_BEFORE_TERMINAL_MS", "2000")
 	for _, route := range []string{"chat.completions", "responses"} {
 		for _, scenario := range []string{"settled", "late", "error", "durable", "reaped"} {
-			t.Run(route+"/"+scenario, func(t *testing.T) {
+			t.Run(route+"/"+scenario, onTestClock(func(t *testing.T) {
+				queue := settlementRetries
+				settlementRetries = &settlementRetryQueue{jobs: make(chan settlementRetryJob, 2)}
+				defer func() { settlementRetries = queue }()
 				auth := costReportingAuthorization()
 				settles := 0
 				gateway := stageDStreamingGateway(t, func(r *http.Request) (*http.Response, error) {
@@ -381,6 +426,9 @@ func TestStageDTerminalCostUsesSettlementOrExactCandidate(t *testing.T) {
 							t.Errorf("settle %d was sent to %s", settles, r.URL.Path)
 						}
 						if scenario == "late" || scenario == "reaped" {
+							if deadline, ok := r.Context().Deadline(); !ok || time.Until(deadline) != 2*time.Second {
+								t.Errorf("a settlement before the last event may take until %v", deadline)
+							}
 							<-r.Context().Done()
 							return nil, r.Context().Err()
 						}
@@ -404,12 +452,11 @@ func TestStageDTerminalCostUsesSettlementOrExactCandidate(t *testing.T) {
 				})
 				var out bytes.Buffer
 				serveStreaming(t.Context(), &out, &fakeStreamingLLM{}, &types.OpenAIChatRequest{Model: "test-model", Stream: true, StreamOptions: &types.ChatStreamOptions{IncludeUsage: true}}, &types.AnthropicMessagesRequest{}, []llm.InvokeOptions{{Model: "test-model", Provider: "anthropic", EndpointID: "served"}}, gateway, auth, nil, time.Now(), nil, route, "stage-d-cost", "test-model")
-				maxSettles := 1
+				wantSettles := 1
 				if scenario == "error" {
-					// Retry jitter can fit extra HTTP attempts inside the 5 ms budget.
-					maxSettles = 3
+					wantSettles = 3 // their waits are random and fit into the two seconds
 				}
-				if settles < 1 || settles > maxSettles {
+				if settles != wantSettles {
 					t.Fatalf("settles = %d", settles)
 				}
 				response, err := http.ReadResponse(bufio.NewReader(&out), nil)
@@ -432,10 +479,12 @@ func TestStageDTerminalCostUsesSettlementOrExactCandidate(t *testing.T) {
 				if scenario == "reaped" {
 					want = nil
 				}
-				if usage["cost_microdollars"] != want || usage["total_cost_microdollars"] != want {
-					t.Fatalf("usage = %+v; want cost %v", usage, want)
+				for _, name := range []string{"cost_microdollars", "total_cost_microdollars"} {
+					if got, there := usage[name]; got != want || there != (want != nil) {
+						t.Fatalf("usage = %+v; want %s %v", usage, name, want)
+					}
 				}
-			})
+			}))
 		}
 	}
 }
@@ -626,6 +675,28 @@ func TestSnapshotPromiseIgnoresReportedServiceTier(t *testing.T) {
 	got := reportedSettlement(nil, auth, usage, nil)
 	if !got.HasCost() || got.CostMicrodollars != 15 {
 		t.Fatalf("snapshot price = %+v", got)
+	}
+}
+
+// OpenAI served an Ultrafast route at the standard tier: the settle charges the
+// plain model's price, so the frozen Ultrafast one is neither reported as the
+// cost nor compared with the charge.
+func TestLoweredUltrafastTierReportsNoFrozenPrice(t *testing.T) {
+	const model = "openai/gpt-6.2-astra-ultrafast"
+	const endpoint = model + "@openai/prepaid"
+	auth := costReportingAuthorization()
+	auth.Model, auth.Provider, auth.EndpointID, auth.CandidatePrices[0].EndpointID = model, "openai", endpoint, endpoint
+	usage := trustedrouter.Usage{RouteType: "responses", SelectedEndpoint: endpoint, SelectedModel: model, InputTokens: 2, OutputTokens: 2}
+	if got := reportedSettlement(nil, auth, usage, nil); !got.HasCost() || got.CostMicrodollars != 15 {
+		t.Fatalf("served at Ultrafast: %+v", got)
+	}
+	usage.ServiceTier = "default"
+	if got := reportedSettlement(nil, auth, usage, context.DeadlineExceeded); got.HasCost() {
+		t.Fatalf("a lowered tier reported the frozen price: %+v", got)
+	}
+	settled := &trustedrouter.SettleResult{CostMicrodollars: 5, CostMicrodollarsKnown: true}
+	if log := captureStderr(t, func() { reportedSettlement(settled, auth, usage, nil) }); log != "" {
+		t.Fatalf("a correct charge was logged as a mismatch: %q", log)
 	}
 }
 

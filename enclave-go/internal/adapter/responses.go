@@ -1394,7 +1394,7 @@ func TransformResponsesStreamControlled(
 					_, field, events := responseToolWire(call.Name, meta)
 					if err := writeResponseEventSeq(w, &seq, events+"done", map[string]any{
 						"type":    events + "done",
-						"item_id": call.ID, "output_index": outputIndex, "name": item["name"], field: call.Arguments,
+						"item_id": types.PlainToolID(call.ID), "output_index": outputIndex, "name": item["name"], field: call.Arguments,
 					}); err != nil {
 						return err
 					}
@@ -1514,7 +1514,9 @@ func TransformResponsesStreamControlled(
 			name, namespace := ResponseFunctionCallName(call.Name, meta)
 			kind, field, _ := responseToolWire(call.Name, meta)
 			item := map[string]any{
-				"id":      call.ID,
+				// Every delta repeats this ID. Only call_id has to come back,
+				// so only that one carries a Gemini signature.
+				"id":      types.PlainToolID(call.ID),
 				"type":    kind,
 				"status":  "in_progress",
 				"call_id": call.CallID,
@@ -1564,14 +1566,12 @@ func TransformResponsesStreamControlled(
 				if deltaText == "" {
 					continue
 				}
-				blockIndex := getInt(dataJSON, "index")
-				if err := emitSemantic(StreamDelta{Type: "thinking_delta", Index: blockIndex, Text: deltaText}, func(slice string) error {
+				blockIndex, sent := getInt(dataJSON, "index"), 0
+				err := emitSemantic(StreamDelta{Type: "thinking_delta", Index: blockIndex, Text: deltaText}, func(slice string) error {
 					if err := startReasoning(); err != nil {
 						return err
 					}
-					if tb := thinkingByIndex[blockIndex]; tb != nil {
-						tb.Text += slice
-					}
+					sent += len(slice)
 					reasoningCaptured.WriteString(slice)
 					if control != nil && control.ExcludeReasoning {
 						return nil
@@ -1580,7 +1580,11 @@ func TransformResponsesStreamControlled(
 						"type": "response.reasoning_text.delta", "item_id": reasoningID,
 						"output_index": reasoningOutputIndex, "content_index": 0, "delta": slice,
 					})
-				}); err != nil {
+				})
+				if tb := thinkingByIndex[blockIndex]; tb != nil {
+					tb.Text += deltaText[:sent] // at once: a long delta has many slices
+				}
+				if err != nil {
 					var termination *ControlledTermination
 					if errors.As(err, &termination) {
 						return controlledFinish(termination)
@@ -1600,13 +1604,16 @@ func TransformResponsesStreamControlled(
 				}
 				deltaText := getString(delta, "partial_json")
 				_, _, events := responseToolWire(call.Name, meta)
-				if err := emitSemantic(StreamDelta{Type: "input_json_delta", Index: blockIndex, Text: deltaText}, func(slice string) error {
-					call.Arguments += slice
+				itemID, sent := types.PlainToolID(call.ID), 0
+				err := emitSemantic(StreamDelta{Type: "input_json_delta", Index: blockIndex, Text: deltaText}, func(slice string) error {
+					sent += len(slice)
 					return writeResponseEventSeq(w, &seq, events+"delta", map[string]any{
 						"type": events + "delta", "response_id": responseID,
-						"item_id": call.ID, "output_index": toolOutputIndexes[blockIndex], "delta": slice,
+						"item_id": itemID, "output_index": toolOutputIndexes[blockIndex], "delta": slice,
 					})
-				}); err != nil {
+				})
+				call.Arguments += deltaText[:sent] // at once: a long delta has many slices
+				if err != nil {
 					var termination *ControlledTermination
 					if errors.As(err, &termination) {
 						return controlledFinish(termination)
@@ -1627,7 +1634,7 @@ func TransformResponsesStreamControlled(
 			done := map[string]any{
 				"type":         events + "done",
 				"response_id":  responseID,
-				"item_id":      call.ID,
+				"item_id":      types.PlainToolID(call.ID),
 				"output_index": outputIndex,
 				field:          call.Arguments,
 			}
@@ -2051,7 +2058,7 @@ func responseFunctionCallItem(responseID string, index int, call types.ToolCall,
 	}
 	kind, field, _ := responseToolWire(call.Name, meta)
 	item := map[string]any{
-		"id":      id,
+		"id":      types.PlainToolID(id),
 		"type":    kind,
 		"status":  "completed",
 		"call_id": callID,
@@ -2781,7 +2788,7 @@ func truncateString(value string, max int) string {
 	if len(value) <= max {
 		return value
 	}
-	return value[:max]
+	return strings.ToValidUTF8(value[:max], "") // no part of a character at the end
 }
 
 func chatToolFromResponsesTool(tool any) (map[string]any, error) {

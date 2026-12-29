@@ -111,7 +111,7 @@ func TestFusionSettlementFinalization(t *testing.T) {
 				var err error
 				if streamed {
 					var out bytes.Buffer
-					err = serveFusionFinalStreamingObserved(ctx, &out, provider, req, fusionConfig{}, []string{model}, "{}", nil, fusionCallResult{}, gateway, nil, "bearer", requestID, requestLogID, req.Messages, 1, nil)
+					err = serveFusionFinalStreamingObserved(ctx, &out, provider, req, fusionConfig{}, []string{model}, "{}", nil, nil, nil, gateway, nil, "bearer", requestID, requestLogID, req.Messages, 1, nil)
 					if !strings.Contains(out.String(), `"content":"Hello"`) {
 						t.Fatalf("observed final did not stream its answer: %s", out.String())
 					}

@@ -51,13 +51,13 @@ const (
 	// It has had its time to spread, so an instance that has only just
 	// imported it does not hold it back for advertiseAfterSeconds.
 	//
-	// The next epoch is due when the newest one has 24 hours of its seal
+	// The next epoch is due when the newest one has 4 days of its seal
 	// window left (rotationMarginSeconds), and is normally made within
 	// minutes. It is then old long before that window ends, so an instance
-	// that holds both has an old one to offer. If it is made about 12 hours
-	// late or later, there can be a time without one, as in the first 12
-	// hours after a cold start. A client also wants a minute of the window
-	// left.
+	// that holds both has an old one to offer. If it is made about three and
+	// a half days late or later, there can be a time without one, as in the
+	// first 12 hours after a cold start. A client also wants a minute of the
+	// window left.
 	oldEpochSeconds int64 = 12 * 60 * 60
 
 	// heardWindowSeconds: a region counts as heard from while a valid
@@ -78,15 +78,19 @@ const (
 	maxZoneLength = 64
 
 	// rotationMarginSeconds: the next epoch is due when no held epoch has
-	// more than 24 hours of seal window left.
-	rotationMarginSeconds int64 = 24 * 60 * 60
+	// more than 4 days of seal window left. That is 3 days after the newest
+	// one was made, so clients normally have two or three epochs they can
+	// seal to. No epoch is made while the custody list is a release's
+	// transitional one, so a release that does not end has these 4 days
+	// before clients have none.
+	rotationMarginSeconds int64 = 4 * 24 * 60 * 60
 
 	// maxInteger: an integer in a message is a whole number from 0 to 2^53,
 	// the range every JSON reader keeps exact.
 	maxInteger int64 = 1 << 53
 
 	// maxEpochs is the keyring's capacity, the most epochs one bundle may
-	// hold, and the most ids a request's have list may name. About seven
+	// hold, and the most ids a request's have list may name. About fourteen
 	// epochs are alive in steady state; the rest of the room is for
 	// duplicates from separate cold starts. A held epoch is never dropped to
 	// make room.

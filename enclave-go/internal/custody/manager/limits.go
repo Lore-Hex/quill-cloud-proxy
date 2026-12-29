@@ -135,9 +135,10 @@ const (
 	// coldStartMinRequests is the minimum number of written requests required before
 	// attempting cold-start epoch creation.
 	coldStartMinRequests = 3
-	// rotationMargin is the remaining seal window (24 hours) at which
-	// Keyring.NeedsRotation becomes true; used only to schedule the wakeup.
-	rotationMargin = 24 * time.Hour
+	// rotationMargin is the remaining seal window (4 days) at which the next
+	// epoch is due, as in Keyring.NeedsRotation. The manager wakes at that time,
+	// and goes by it when it asks its peers and before it creates.
+	rotationMargin = 4 * 24 * time.Hour
 	// rotationMaxDelay is the upper bound of the random delay before asking peers when
 	// rotation first becomes due.
 	rotationMaxDelay = 10 * time.Minute

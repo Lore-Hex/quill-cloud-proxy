@@ -8,6 +8,7 @@ import (
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/billingv1"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 )
 
 // reportedSettlement fills only reporting metadata. The original settlement
@@ -60,6 +61,11 @@ func candidateSettlement(settlement *trustedrouter.SettleResult, auth *trustedro
 	default:
 		return settlement
 	}
+	if usage.ServiceTier != "" && types.OpenAIUltrafastEndpoint(usage.SelectedEndpoint) {
+		// OpenAI served it at another tier: the charge is the plain model's
+		// price, which the frozen candidate does not hold.
+		return settlement
+	}
 	// Use the endpoint that actually served, including authorized fallbacks.
 	// Never guess the first candidate when the selected endpoint is missing.
 	if usage.SelectedEndpoint == "" {
@@ -98,6 +104,12 @@ func candidateSettlement(settlement *trustedrouter.SettleResult, auth *trustedro
 	}
 	cost, ok := price.CostMicrodollars(input, usage.OutputTokens, usage.CacheReadInputTokens, usage.CacheCreationInputTokens, usage.CacheCreation1hInputTokens, tierInput)
 	if !ok {
+		return settlement
+	}
+	// A heartbeat that was refused as over the limit leaves usage that nobody
+	// accepted. What such a stream costs is only known once it is settled, and so
+	// is what one costs whose limit only the heartbeats' answers told.
+	if usage.FinishReason == "cap_reached" && (auth.CapMicro <= 0 || int64(cost) > auth.CapMicro) {
 		return settlement
 	}
 	reported := trustedrouter.SettleResult{}

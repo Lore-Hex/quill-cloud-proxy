@@ -155,6 +155,11 @@ var errCacheConvention = errors.New("cache_convention_mismatch")
 // the five-minute rate; the synchronous settle carries the count.
 var errCacheCreation1h = errors.New("cache_creation_1h")
 
+// errServiceTierLowered is returned when OpenAI served an Ultrafast route at
+// another tier. The frozen candidate holds the Ultrafast price; the
+// synchronous settle charges the model's standard one.
+var errServiceTierLowered = errors.New("service_tier_lowered")
+
 func buildAsyncSettlement(a *asyncAuthorization, usage Usage) (asyncSettlementRequest, error) {
 	var body asyncSettlementRequest
 	if usage.UsageEstimated || usage.RouteType != a.terminal.RouteType || usage.Streamed != a.terminal.Streamed || usage.SelectedEndpoint == "" || (usage.FinishReason == "heartbeat_lost" || usage.FinishReason == "cap_reached") {
@@ -171,11 +176,17 @@ func buildAsyncSettlement(a *asyncAuthorization, usage Usage) (asyncSettlementRe
 	if usage.CacheCreation1hInputTokens != 0 {
 		return body, errCacheCreation1h
 	}
+	ultrafast := qtypes.OpenAIUltrafastEndpoint(usage.SelectedEndpoint)
+	if ultrafast && usage.ServiceTier != "" {
+		return body, errServiceTierLowered
+	}
 	observed := a.requested
 	observed.RouteType, observed.Streamed = usage.RouteType, usage.Streamed
 	observed.ToolCost = observed.ToolCost || usage.AdditionalCostMicrodollars != 0
 	observed.PrivateTierBasis = usage.PriceTierInputTokens != 0
-	if usage.ServiceTier != "" {
+	if ultrafast {
+		observed.ServiceTier = nil // the tier the caller named did not serve
+	} else if usage.ServiceTier != "" {
 		observed.ServiceTier = &usage.ServiceTier
 	}
 	raw := billingv1.RawUsage{InputTokens: int64(usage.InputTokens), OutputTokens: int64(usage.OutputTokens), CacheReadTokens: int64(usage.CacheReadInputTokens), CacheCreationTokens: int64(usage.CacheCreationInputTokens), ReasoningTokens: int64(usage.ReasoningTokens)}

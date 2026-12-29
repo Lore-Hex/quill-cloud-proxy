@@ -3383,6 +3383,12 @@ func resolvedModelForRequest(req *types.OpenAIChatRequest, options []llm.InvokeO
 // fields are visibility metadata; PriceTierInputTokens is a private billing
 // basis that the control plane admits only for a pinned provider contract.
 func applyCacheUsage(usage *trustedrouter.Usage, result adapter.StreamResult) {
+	if types.OpenAIUltrafastEndpoint(usage.SelectedEndpoint) {
+		// This route's own price is the Ultrafast price, whatever tier the
+		// caller named. Only another tier that OpenAI reports, below, tells the
+		// control plane that the request was served and is priced at that one.
+		usage.ServiceTier = ""
+	}
 	if result.Usage == nil {
 		return
 	}

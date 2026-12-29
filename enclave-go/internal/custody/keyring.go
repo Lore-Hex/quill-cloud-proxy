@@ -402,7 +402,7 @@ func (k *Keyring) NeedsEpoch() bool {
 	return true
 }
 
-// NeedsRotation reports whether no held epoch has more than 24 hours of seal
+// NeedsRotation reports whether no held epoch has more than 4 days of seal
 // window left.
 func (k *Keyring) NeedsRotation() bool {
 	now := k.now().Unix()

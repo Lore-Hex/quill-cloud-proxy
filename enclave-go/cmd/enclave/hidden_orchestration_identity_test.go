@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -57,6 +58,11 @@ type hiddenOrchGateway struct {
 	// bare hides the route without a public name of its own: no
 	// response_model and no requested_model.
 	bare bool
+	// refuse is the type of the refusal that a request for the backing model
+	// gets. It names the route, as does that of the settlement of a call to
+	// that model with refuseSettle.
+	refuse       string
+	refuseSettle bool
 }
 
 // newHiddenOrchGateway authorizes hiddenOrchModel onto the internal route.
@@ -79,7 +85,12 @@ func newHiddenOrchGateway(t *testing.T, hide bool) (*trustedrouter.Client, *hidd
 			recorder.mu.Lock()
 			recorder.authorize = append(recorder.authorize, payload)
 			authID := len(recorder.authorize)
+			refuse := recorder.refuse
 			recorder.mu.Unlock()
+			if refuse != "" && model == hiddenOrchBacking {
+				refuseHiddenOrch(w, refuse)
+				return
+			}
 			data := map[string]any{
 				"authorization_id":       fmt.Sprintf("auth_hidden_orch_%d", authID),
 				"workspace_id":           "ws_1",
@@ -122,6 +133,7 @@ func newHiddenOrchGateway(t *testing.T, hide bool) (*trustedrouter.Client, *hidd
 			recorder.settle = append(recorder.settle, payload)
 			settleID := len(recorder.settle)
 			drop := recorder.dropSettle && model == hiddenOrchBacking
+			refuse := recorder.refuseSettle && model == hiddenOrchBacking
 			if drop {
 				id, _ := payload["authorization_id"].(string)
 				recorder.dropped[id]++
@@ -131,6 +143,10 @@ func newHiddenOrchGateway(t *testing.T, hide bool) (*trustedrouter.Client, *hidd
 				if conn, _, err := w.(http.Hijacker).Hijack(); err == nil {
 					_ = conn.Close()
 				}
+				return
+			}
+			if refuse {
+				refuseHiddenOrch(w, "forbidden")
 				return
 			}
 			provider := "public-provider"
@@ -154,6 +170,17 @@ func newHiddenOrchGateway(t *testing.T, hide bool) (*trustedrouter.Client, *hidd
 		}
 	}))
 	return trustedrouter.New(server.URL, "internal-token", routerPaths(t, server.Client())), recorder, server.Close
+}
+
+// refuseHiddenOrch refuses what is asked for the backing model, and names its route.
+func refuseHiddenOrch(w http.ResponseWriter, kind string) {
+	status := http.StatusForbidden
+	if kind == "idempotency_replay" {
+		status = http.StatusConflict
+	}
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"type": kind,
+		"message": fmt.Sprintf("%s is not open on %s of %s", hiddenOrchBacking, hiddenOrchEndpoint, hiddenOrchProvider)}})
 }
 
 // normalizedSettles drops per-run values (IDs, timing) and sorts, so two runs
@@ -353,6 +380,12 @@ type hiddenOrchCase struct {
 	// overthink makes the hidden step overthink, so it is rescued;
 	// failRescue then fails the rescue.
 	overthink, failRescue bool
+	// refuse refuses the call that continues a hidden step (a rescue, the
+	// answer after a web search) with an error of this type; refuseSettle
+	// refuses the settlement of the hidden steps, which the enclave then
+	// tries again in the background.
+	refuse       string
+	refuseSettle bool
 	// publicClass is an error class that names the provider: published on
 	// the public run, never on the hidden one.
 	publicClass string
@@ -386,6 +419,9 @@ func hiddenOrchCases() []hiddenOrchCase {
 	}
 	responsesSearch := func(stream bool) string {
 		return fmt.Sprintf(`{"model":%q,"input":"What changed?","tools":[{"type":"web_search","search_context_size":"low"}],"tool_choice":"required","store":false,"stream":%t}`, hiddenOrchModel, stream)
+	}
+	responsesSynthCode := func(stream bool) string {
+		return fmt.Sprintf(`{"model":%q,"input":"compare options","plugins":[{"id":"synth",%s],"stream":%t}`, trustedRouterSynthCodeModel, synthParams[1:], stream)
 	}
 	advisorWith := func(stream bool, worker, adviser string, autoAdvice bool) func(*testing.T, *trustedrouter.Client, llm.Client) (int, []byte) {
 		return func(t *testing.T, gateway *trustedrouter.Client, provider llm.Client) (int, []byte) {
@@ -426,7 +462,7 @@ func hiddenOrchCases() []hiddenOrchCase {
 		return subagentWith(stream, hiddenOrchModel, "model/b")
 	}
 
-	return []hiddenOrchCase{
+	cases := []hiddenOrchCase{
 		{name: "selector/json", serve: httpCase("/v1/chat/completions", selector), publicMember: "model/b@public-provider/prepaid"},
 		{name: "selector/caller-json", serve: httpCase("/v1/chat/completions", chatOrchestrationBody(caller, "trustedrouter:selector", selectorParams, false)), publicMember: "model/b@public-provider/prepaid"},
 		{name: "selector/caller-stream", serve: httpCase("/v1/chat/completions", chatOrchestrationBody(caller, "trustedrouter:selector", selectorParams, true)), publicMember: "model/b@public-provider/prepaid"},
@@ -473,6 +509,33 @@ func hiddenOrchCases() []hiddenOrchCase {
 		{name: "synth-code/stream-overthinking-rescue", overthink: true, serve: httpCase("/v1/chat/completions", chatOrchestrationBody(trustedRouterSynthCodeModel, "trustedrouter:synth", synthParams, true)), publicMember: "model/b@public-provider/prepaid"},
 		{name: "synth-code/stream-overthinking-rescue-error", overthink: true, failRescue: true, serve: httpCase("/v1/chat/completions", chatOrchestrationBody(trustedRouterSynthCodeModel, "trustedrouter:synth", synthParams, true)), failed: true},
 	}
+	// The control plane refuses the rest of a hidden step, or its bill, and names
+	// the route.
+	chatSynth := func(model, params string) func(bool) string {
+		return func(stream bool) string { return chatOrchestrationBody(model, "trustedrouter:synth", params, stream) }
+	}
+	for _, refused := range []struct {
+		name, path string
+		body       func(stream bool) string
+		run        hiddenOrchCase
+	}{
+		{"synth-code/rescue", "/v1/chat/completions", chatSynth(trustedRouterSynthCodeModel, synthParams), hiddenOrchCase{overthink: true, refuse: "forbidden"}},
+		{"synth-code/rescue-on-responses", "/v1/responses", responsesSynthCode, hiddenOrchCase{overthink: true, refuse: "forbidden"}},
+		{"synth-code/rescue-repeated", "/v1/chat/completions", chatSynth(trustedRouterSynthCodeModel, synthParams), hiddenOrchCase{overthink: true, refuse: "idempotency_replay"}},
+		{"synth-code/first-rescue-repeated", "/v1/chat/completions", chatSynth(trustedRouterSynthCodeModel, strings.Replace(synthParams, `,"model/b"`, "", 1)), hiddenOrchCase{overthink: true, refuse: "idempotency_replay"}},
+		{"synth/bill", "/v1/chat/completions", chatSynth(trustedRouterSynthModel, synthParams), hiddenOrchCase{refuseSettle: true}},
+		{"chat-web-search/answer", "/v1/chat/completions", chatSearch, hiddenOrchCase{webSearch: true, refuse: "forbidden"}},
+		{"chat-web-search/bill", "/v1/chat/completions", chatSearch, hiddenOrchCase{webSearch: true, refuseSettle: true}},
+		{"responses-web-search/answer", "/v1/responses", responsesSearch, hiddenOrchCase{webSearch: true, refuse: "forbidden"}},
+		{"responses-web-search/bill", "/v1/responses", responsesSearch, hiddenOrchCase{webSearch: true, refuseSettle: true}},
+	} {
+		for _, stream := range []bool{false, true} {
+			run := refused.run
+			run.name, run.serve, run.failed = fmt.Sprintf("%s-refused/stream=%t", refused.name, stream), httpCase(refused.path, refused.body(stream)), true
+			cases = append(cases, run)
+		}
+	}
+	return cases
 }
 
 func runHiddenOrchCase(t *testing.T, tc hiddenOrchCase, hide, noUsage bool) ([]byte, *hiddenOrchLLM, *hiddenOrchGateway) {
@@ -493,6 +556,7 @@ func runHiddenOrchCase(t *testing.T, tc hiddenOrchCase, hide, noUsage bool) ([]b
 	recorder.dropSettle = tc.dropSettle > 0
 	recorder.byokMissingKey = tc.byokMissingKey
 	recorder.bare = tc.bare
+	recorder.refuse, recorder.refuseSettle = tc.refuse, tc.refuseSettle
 	t.Cleanup(closeGateway)
 	provider := newHiddenOrchLLM(tc.fail)
 	provider.webSearch = tc.webSearch
@@ -546,7 +610,7 @@ func hiddenOrchPrompts(provider *hiddenOrchLLM) string {
 // settlement bills: the prompts and the settle bodies match the public run.
 func assertHiddenOrchSameWork(t *testing.T, tc hiddenOrchCase, hiddenLLM, publicLLM *hiddenOrchLLM, hiddenGateway, publicGateway *hiddenOrchGateway) {
 	t.Helper()
-	if tc.dropSettle == 0 {
+	if tc.dropSettle == 0 && !tc.refuseSettle {
 		hiddenSettles, publicSettles := hiddenGateway.normalizedSettles(t), publicGateway.normalizedSettles(t)
 		if strings.Join(hiddenSettles, "\n") != strings.Join(publicSettles, "\n") {
 			t.Fatalf("settle bodies differ with hiding:\nhidden=%s\npublic=%s", hiddenSettles, publicSettles)
@@ -844,6 +908,20 @@ func TestHiddenOrchestrationClientInputErrorKeepsItsClass(t *testing.T) {
 	if got["model"] != hiddenOrchModel || got["provider"] != "trustedrouter" || got["endpoint"] != "" {
 		t.Fatalf("client input error event names the route: %#v", got)
 	}
+	// Neither does the error of a stream, whatever the failure came with. (A step of a
+	// public route is the control.)
+	rejected := &auctionClientInputError{err: &providerRequestIDError{requestID: "asked-7", err: &upstreamerror.Error{Status: 400, Body: `{"error":{"message":"private address","code":"address","param":"url"}}`}}}
+	for _, authorization := range []*trustedrouter.Authorization{hidden, {Provider: hiddenOrchProvider}} {
+		_, body := providerErrorBody(newOrchestrationCallError(withInvokeAttemptError(rejected, llm.InvokeOptions{Provider: hiddenOrchProvider}), "fusion.panel", req, authorization, nil, nil), nil)
+		metadata, _ := body["metadata"].(map[string]any)
+		if body["message"] != "invalid test input" || body["status"] != 400 {
+			t.Fatalf("the error is %#v", body)
+		}
+		if says := metadata["provider_name"] == hiddenOrchProvider && metadata["provider_request_id"] == "asked-7" && body["code"] == "address" && body["param"] == "url"; authorization != hidden && !says ||
+			authorization == hidden && (metadata != nil || body["code"] != nil || body["param"] != nil) {
+			t.Fatalf("hidden=%t: the error is %#v", authorization == hidden, body)
+		}
+	}
 	// Positive control: a provider failure on the same route is neutral.
 	if failed := event(hiddenOrchFailure("transport")); failed["provider_error_class"] != hiddenUpstreamErrorClass || failed["provider_error_detail"] != hiddenUpstreamErrorMessage {
 		t.Fatalf("provider failure event = %#v", failed)
@@ -1133,5 +1211,83 @@ func TestProviderUsageNestedHidesHiddenPresetComposition(t *testing.T) {
 	details["_hide_public_metadata"] = false
 	if encoded, _ := json.Marshal(providerUsageNested(map[string]any{"advisor": details})); !strings.Contains(string(encoded), "glm-5.3-fast") {
 		t.Fatalf("public nested usage lost its composition, so this proves nothing: %s", encoded)
+	}
+}
+
+// On /v1/responses no reply names a hidden route either, whatever becomes of its
+// calls. The same runs with a public route do name it.
+func TestHiddenOrchestrationStepsStayHiddenOnResponses(t *testing.T) {
+	hidden := strconv.Quote(hiddenOrchModel)
+	for router, models := range map[string]string{
+		"synth":     `"analysis_models":[` + hidden + `,"model/b"],"judge_models":[` + hidden + `],"final_models":[` + hidden + `]`,
+		"selector":  `"analysis_models":["model/b",` + hidden + `],"selector_models":["model/selector"]`,
+		"mapreduce": `"mapper_models":["model/mapper"],"parallel_models":[` + hidden + `],"reducer_models":[` + hidden + `],"max_parts":2`,
+	} {
+		named := false
+		for _, fail := range []string{"", "transport", "partial", "body", "maple"} {
+			for _, stream := range []bool{false, true} {
+				body := fmt.Sprintf(`{"model":"trustedrouter/%s","input":"compare options","plugins":[{"id":%q,%s}],"max_output_tokens":64,"stream":%t}`, router, router, models, stream)
+				run := hiddenOrchCase{failed: fail != "", serve: func(t *testing.T, gateway *trustedrouter.Client, provider llm.Client) (int, []byte) {
+					return serveHiddenOrchHTTP(t, gateway, provider, "/v1/responses", body)
+				}}
+				if fail != "" {
+					run.fail = map[string]string{hiddenOrchBacking: fail}
+				}
+				t.Run(fmt.Sprintf("%s/%s/stream=%t", router, fail, stream), func(t *testing.T) {
+					reply, _, _ := runHiddenOrchCase(t, run, true, false)
+					public, _, _ := runHiddenOrchCase(t, run, false, false)
+					if failed := bytes.Contains(reply, []byte(`"error":{`)); failed != run.failed {
+						t.Fatalf("the reply is %s", reply)
+					}
+					for _, forbidden := range hiddenOrchForbidden {
+						named = named || bytes.Contains(public, []byte(forbidden))
+						if bytes.Contains(reply, []byte(forbidden)) {
+							t.Fatalf("the reply names %q: %s", forbidden, reply)
+						}
+					}
+				})
+			}
+		}
+		if !named {
+			t.Errorf("%s: no run with a public route names it, so this proves nothing", router)
+		}
+	}
+}
+
+// A preset that hides its models says why it failed only if the control plane refused
+// its caller's key, credits or workspace. The reason of any other failure can name a
+// model, whether or not another model may be tried.
+func TestHiddenPresetsSayOnlyWhyTheirCallerIsRefused(t *testing.T) {
+	refuse := func(status int, kind, message string) error {
+		return fmt.Errorf("authorize: %w", &trustedrouter.ControlPlaneError{StatusCode: status, Type: kind, Message: message})
+	}
+	for _, tt := range []struct {
+		err    error
+		status int
+		says   string
+	}{
+		{refuse(401, "invalid_api_key", "Invalid API key"), 401, "Invalid API key"},
+		{refuse(402, "insufficient_credits", "Insufficient credits"), 402, "Insufficient credits"},
+		{refuse(402, "", "API key spend limit exceeded"), 402, "API key spend limit exceeded"},
+		{refuse(429, "key_window_limit_exceeded", "API key daily spend limit exceeded"), 429, "API key daily spend limit exceeded"},
+		{refuse(429, "rate_limited", "Too many concurrent requests for this API key"), 429, "Too many concurrent requests for this API key"},
+		{refuse(429, "provider_rate_limited", "hidden/model is busy"), 429, "model request failed"},
+		{refuse(403, "insufficient_scope", "API key is missing required scope: inference"), 403, "API key is missing required scope: inference"},
+		{refuse(403, "forbidden", "billing_paused"), 403, "billing_paused"},
+		{refuse(503, "service_unavailable", "Workspace billing is paused"), 503, "Workspace billing is paused"},
+		{refuse(403, "forbidden", "Workspace is unavailable"), 403, "Workspace is unavailable"},
+		{refuse(403, "forbidden", "API key is unavailable"), 403, "API key is unavailable"},
+		{refuse(403, "forbidden", "hidden/model is not for this workspace"), 403, "model request failed"},
+		{refuse(400, "model_not_supported", "hidden/model is not offered"), 400, "model request failed"},
+		{&fusionModelFallbackError{err: refuse(400, "provider_not_supported", "hidden/model has no route")}, 400, "model request failed"},
+		{refuse(503, "service_unavailable", "No host for hidden/model is available"), 503, "model request failed"},
+		{refuse(402, "insufficient_credits", " "), 402, "model request failed"},
+		{&adapter.AdapterError{Status: 400, Message: "hidden/model takes no images"}, 502, "model request failed"},
+		{&fusionRefundedProviderError{err: errors.New("hidden/model is overloaded")}, 502, "model request failed"},
+		{fmt.Errorf("the run: %w", errAdvisorDeadline), 504, "advisor request deadline exceeded"},
+	} {
+		if status, says := hiddenPresetFailure(tt.err); status != tt.status || says != tt.says {
+			t.Errorf("%v reads as %d %q, want %d %q", tt.err, status, says, tt.status, tt.says)
+		}
 	}
 }

@@ -163,12 +163,13 @@ func TestProviderHistoryGeminiNativeClientTools(t *testing.T) {
 	}
 	want := []map[string]any{
 		{"role": "model", "parts": []map[string]any{
-			{"functionCall": map[string]any{"name": "weather", "args": map[string]any{"city": "Paris"}}, "thoughtSignature": "c2tpcA=="},
-			{"functionCall": map[string]any{"name": "temperature", "args": map[string]any{"city": "Berlin", "unit": "C"}}, "thoughtSignature": "c2tpcA=="},
+			{"functionCall": map[string]any{"name": "weather", "args": map[string]any{"city": "Paris"}}, "thoughtSignature": geminiSkipSignature},
+			{"functionCall": map[string]any{"name": "temperature", "args": map[string]any{"city": "Berlin", "unit": "C"}}},
 		}},
 		{"role": "user", "parts": []map[string]any{
-			{"functionResponse": map[string]any{"name": "temperature", "response": map[string]any{"result": "18 C"}}},
+			// In the order of the calls, not of the client's answers.
 			{"functionResponse": map[string]any{"name": "weather", "response": map[string]any{"result": "sunny"}}},
+			{"functionResponse": map[string]any{"name": "temperature", "response": map[string]any{"result": "18 C"}}},
 		}},
 	}
 	if !reflect.DeepEqual(wire["contents"], want) {
@@ -228,7 +229,7 @@ func TestProviderHistoryGeminiNonNativeIdentity(t *testing.T) {
 				{Role: "assistant", ToolCalls: []qtypes.OpenAIToolCall{{ID: "call_1", Type: "function", Function: qtypes.OpenAIToolFunction{Name: "weather", Arguments: `{"city":"Paris"}`}}}},
 				{Role: "tool", ToolCallID: "call_1", Content: "sunny"},
 			},
-			want: `{"contents":[{"parts":[{"functionCall":{"args":{"city":"Paris"},"name":"weather"},"thoughtSignature":"c2tpcA=="}],"role":"model"},{"parts":[{"functionResponse":{"name":"weather","response":{"result":"sunny"}}}],"role":"user"}]}`,
+			want: `{"contents":[{"parts":[{"functionCall":{"args":{"city":"Paris"},"name":"weather"},"thoughtSignature":"skip_thought_signature_validator"}],"role":"model"},{"parts":[{"functionResponse":{"name":"weather","response":{"result":"sunny"}}}],"role":"user"}]}`,
 		},
 		{
 			name:     "system_message",
