@@ -18,10 +18,10 @@ import (
 
 func TestChutesWorkloadVerification(t *testing.T) {
 	for _, release := range []string{"1.6.0", "1.6.1", "1.6.2"} {
-		// The older releases retire at the turn of the year. These must not.
+		// The older releases retire on January 15. These must not.
 		for _, now := range []time.Time{
-			time.Date(2026, 12, 31, 23, 59, 0, 0, time.UTC),
-			time.Date(2027, 1, 2, 0, 0, 0, 0, time.UTC),
+			time.Date(2027, 1, 14, 23, 59, 0, 0, time.UTC),
+			time.Date(2027, 1, 16, 0, 0, 0, 0, time.UTC),
 		} {
 			t.Run(release+" on "+now.Format(time.DateOnly), func(t *testing.T) {
 				testChutesWorkloadVerification(t, release, now)
@@ -155,7 +155,7 @@ func testChutesWorkloadVerification(t *testing.T, release string, now time.Time)
 }
 
 func TestChutesLegacyRetirement(t *testing.T) {
-	end := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+	end := time.Date(2027, 1, 15, 0, 0, 0, 0, time.UTC)
 	now := end.Add(-time.Second)
 	nonce := strings.Repeat("ab", 32)
 	pub := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{7}, 1184))

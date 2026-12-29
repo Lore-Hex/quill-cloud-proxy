@@ -335,8 +335,9 @@ func (v *chutesVerifier) verify(ctx context.Context, request *chutesVerification
 	verifiedAt := v.now().UTC()
 	expires := verifiedAt.Add(chutesProofTTL)
 	if !chutesBindsWorkload(measurement.Version) {
-		// Chutes retires the platform-only fleet on December 31, 2026.
-		retirement := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+		// Chutes planned to retire these VMs by December 31, 2026, but most
+		// evidence of December 29 still came from them. See the README's review.
+		retirement := time.Date(2027, 1, 15, 0, 0, 0, 0, time.UTC)
 		if !verifiedAt.Before(retirement) {
 			return nil, errors.New("legacy Chutes VM has retired")
 		}

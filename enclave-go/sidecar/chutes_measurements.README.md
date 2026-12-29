@@ -12,6 +12,23 @@ from this file. A Chutes measurement change therefore fails closed until the
 new public snapshot is reviewed, tested, committed, and deployed in a newly
 attested TrustedRouter image.
 
+## December 29, 2026: the pre-1.6 cutoff moves to January 15
+
+Chutes planned to retire its VMs older than 1.6.0 by December 31, 2026, and the
+verifier refused them from 2027-01-01 00:00 UTC. A keyless scan of the public
+evidence endpoints on December 29 (16:08 to 16:12 UTC) returned 153 evidence
+records for 24 models. All five measurements of 148 match a profile in this
+file, but only 47 of those records match a profile for 1.6.0 or later. Seven of
+the 24 models had no accepted record on 1.6.0 or later. Two more models returned
+no evidence.
+A record is one instance of one model, so these are not counts of distinct
+machines.
+
+The cutoff is therefore 2027-01-15 00:00 UTC. Nothing else changes: the same
+pinned profiles, Intel and NVIDIA checks and key binding apply. On these VMs the
+quote binds the encryption key to the attested machine, not to the model's
+workload; only 1.6.0 and later bind the workload.
+
 ## December 24, 2026 review of VM 1.6.1 and 1.6.2
 
 Chutes began moving its machines to VM 1.6.1 (released December 21) and 1.6.2
@@ -112,7 +129,7 @@ using them is verified. These are provider-published references, not a guest
 image rebuild.
 
 Seven of the eight are pre-1.6 profiles, so they stop being accepted at
-2027-01-01 00:00 UTC like the older ones.
+2027-01-15 00:00 UTC like the older ones (see the December 29 review).
 
 ## December 19, 2026 workload attestation
 
@@ -144,8 +161,8 @@ hash, **not** the workload hash. The standalone verifier takes those
 expected discovery values from the receipt-bound bundle; it does not
 independently authenticate to Chutes to repeat discovery.
 
-Pre-1.6 profiles remain platform-only through December 31 UTC. Legacy
-proofs cannot be issued or cached past 2027-01-01 00:00 UTC. A failed
+Pre-1.6 profiles remain platform-only through January 14 UTC. Legacy
+proofs cannot be issued or cached past 2027-01-15 00:00 UTC. A failed
 1.6 check never retries the old formula. Unknown VM profiles, omitted
 switch policies and unsupported platforms still fail closed.
 
