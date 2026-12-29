@@ -18,8 +18,9 @@ This reads both without a credential:
 * The answer behind the API's name, and that of every gateway in the membership
   record that the DNS job keeps beside this name (docs/runbooks/
   gateway-balancer.md, "The membership record"). Each answer has to verify
-  against that list, and its preferred key has to be good for another twelve
-  hours.
+  against that list, and its preferred key has to be good for another three days.
+  Keys that are made in time always leave more, also at a gateway that has just
+  started and still prefers the one before the newest.
 
 It looks up to four times, with ten minutes between two looks. A look that finds
 nothing wrong ends it well. Otherwise it fails for what two looks found wrong, if
@@ -53,7 +54,7 @@ except ModuleNotFoundError:
     import sealing_key_check as check
 
 MAX_LIST_AGE_SECONDS = 3 * 86400
-MIN_SEAL_SECONDS = 12 * 3600
+MIN_SEAL_SECONDS = 3 * 86400
 LOOKS = 4
 PAUSE_SECONDS = 600
 
