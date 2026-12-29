@@ -32,6 +32,7 @@ func TestDecideEligibilityAndEnvelope(t *testing.T) {
 		streamed, eligible bool
 	}{
 		{"decide", false, true}, {"decide", true, false}, {"embeddings", false, false}, {"other", false, false}, {"chat.completions", true, true}, {"responses", true, true},
+		{"messages", false, true}, {"messages", true, true}, {"message", true, false},
 	} {
 		t.Run(tc.route+map[bool]string{false: "/plain", true: "/streamed"}[tc.streamed], func(t *testing.T) {
 			facts := DefaultEligibility()

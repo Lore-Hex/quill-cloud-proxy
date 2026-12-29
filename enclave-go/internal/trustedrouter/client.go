@@ -1199,7 +1199,7 @@ func (c *Client) AuthorizeWithRoute(ctx context.Context, bearer string, req *qty
 	}
 	ctx = WithRequestPrivacy(ctx, req.Model, req.Models, routing)
 	body := chatAuthorizeBody(c, lookupHash, idempotencyKey, gatewayMintedIdempotencyKey(req, idempotencyKey, minted), req, routeType)
-	if !sealed && c.asyncNegotiate && asyncCohort(routeType) && len(c.asyncTicketKeys) > 0 {
+	if !sealed && c.asyncNegotiate && ticketRoute(routeType) && len(c.asyncTicketKeys) > 0 {
 		ctx = context.WithValue(ctx, asyncModeKey{}, "async-v1")
 	}
 	if !sealed && c.asyncShadow && asyncCohort(routeType) {
@@ -1223,7 +1223,7 @@ func (c *Client) AuthorizeWithRoute(ctx context.Context, bearer string, req *qty
 		decoded.cacheAffinityKey, decoded.cacheAffinityExplicit = cacheAffinity(lookupHash, req, routeType)
 	}
 	decoded.RouteType = routeType
-	if !sealed && !decoded.PeanutDelivery() && asyncCohort(routeType) {
+	if !sealed && !decoded.PeanutDelivery() && ticketRoute(routeType) {
 		c.bindAsyncAuthorization(decoded, req, routeType)
 	}
 	if !sealed && !decoded.PeanutDelivery() {

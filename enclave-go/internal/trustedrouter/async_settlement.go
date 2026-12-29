@@ -62,8 +62,13 @@ type asyncSettlementRequest struct {
 
 func asyncCohort(route string) bool { return route == "chat.completions" || route == "responses" }
 
-// liveAsyncRoute includes hosted decisions; shadow admission stays on asyncCohort.
-func liveAsyncRoute(route string) bool { return asyncCohort(route) || route == "decide" }
+// ticketRoute is a route that AuthorizeWithRoute asks a ticket for. The router
+// gives one on "messages" only while it is switched on there, and shadow
+// admission stays on asyncCohort.
+func ticketRoute(route string) bool { return asyncCohort(route) || route == "messages" }
+
+// liveAsyncRoute is a route that can be settled with a ticket: hosted decisions too.
+func liveAsyncRoute(route string) bool { return ticketRoute(route) || route == "decide" }
 
 func asyncFlag(boot *qtypes.BootstrapData) bool {
 	if value, exists := os.LookupEnv("TR_ASYNC_SETTLE_NEGOTIATE"); exists {

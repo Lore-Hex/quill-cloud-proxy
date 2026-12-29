@@ -326,7 +326,7 @@ func (c cacheCall) run(t *testing.T, ingress bool) (body, settled string) {
 		if strings.Contains(c.wire, "message_start") {
 			provider = "anthropic"
 		}
-		authorized = asyncAuthorizeResponse(t, c.route, provider, stageD)
+		authorized = asyncAuthorizeResponse(t, c.route, provider, true, stageD)
 	}
 	var mu sync.Mutex
 	heartbeats, settles := 0, 0
@@ -431,10 +431,10 @@ func (c cacheCall) run(t *testing.T, ingress bool) (body, settled string) {
 	return normalizeShadowClocks(string(raw)), cacheClocks.ReplaceAllString(normalizeShadowClocks(settled), "")
 }
 
-// asyncAuthorizeResponse is the fixture's authorization for a stream of route
+// asyncAuthorizeResponse is the fixture's authorization for a request of route
 // by provider. Only Anthropic's input count leaves out the cached tokens, and
 // the price snapshot must agree for a stream to settle async.
-func asyncAuthorizeResponse(t *testing.T, route, provider string, stageD bool) any {
+func asyncAuthorizeResponse(t *testing.T, route, provider string, stream, stageD bool) any {
 	t.Helper()
 	key := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{1}, 32))
 	t.Setenv("TR_ASYNC_SETTLE_TICKET_PUBLIC_KEYS", `{"test":"router-fixture~`+base64.RawURLEncoding.EncodeToString(key.Public().(ed25519.PublicKey))+`"}`)
@@ -468,7 +468,7 @@ func asyncAuthorizeResponse(t *testing.T, route, provider string, stageD bool) a
 		}
 		data["billing_snapshot_hash"], fixture.Claims["snapshot_hash"] = hash, hash
 	}
-	fixture.Claims["streamed"], fixture.Claims["route_type"] = true, route
+	fixture.Claims["streamed"], fixture.Claims["route_type"] = stream, route
 	fixture.Claims["iat"], fixture.Claims["exp"] = time.Now().Unix()-1, time.Now().Unix()+299
 	claims, _ := json.Marshal(fixture.Claims)
 	signed := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"EdDSA","kid":"test","typ":"tr-async-settle-v1"}`)) + "." + base64.RawURLEncoding.EncodeToString(claims)
