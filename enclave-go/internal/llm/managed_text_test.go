@@ -142,6 +142,9 @@ data: {"choices":[],"usage":{"prompt_tokens":9,"completion_tokens":6,"total_toke
 data: [DONE]
 
 `
+				if managedEditionID(tc.slug) != "" {
+					stream = strings.Replace(stream, `{"choices"`, `{"model":"`+tc.native+`","choices"`, 1)
+				}
 				headers := http.Header{"Content-Type": {"text/event-stream"}}
 				if tc.slug == "openuncensored" {
 					if wire.Routing == nil || wire.Routing.AllowFallbacks || len(wire.Routing.Only) != 1 || wire.Routing.Only[0] != tc.slug {
@@ -217,6 +220,31 @@ func TestOURequiresOneOwnAttempt(t *testing.T) {
 		h.Set(field, "other")
 		if ouServingMatch(h, "id") {
 			t.Fatal("accepted fallback receipt")
+		}
+	}
+}
+
+func TestManagedEditionRequiresIdentityAndFinalMeter(t *testing.T) {
+	const native = "lebrel/deepseek-v4.1-flash-uncensored"
+	const stream = `data: {"model":"lebrel/deepseek-v4.1-flash-uncensored","choices":[{"index":0,"delta":{"role":"assistant"}}],"usage":{"prompt_tokens":9,"completion_tokens":0,"total_tokens":9}}
+
+data: {"model":"lebrel/deepseek-v4.1-flash-uncensored","choices":[{"index":0,"delta":{"content":"OK"},"finish_reason":"stop"}]}
+
+data: {"choices":[],"usage":{"prompt_tokens":9,"completion_tokens":2,"total_tokens":11}}
+
+data: [DONE]
+
+`
+	run := func(s string) error {
+		return translateChatStreamForModel(strings.NewReader(s), io.Discard, "lebrel", standardChatStream, native)
+	}
+	if err := run(stream); err != nil {
+		t.Fatal(err)
+	}
+	for _, pair := range [][2]string{{native, "other"}, {`"total_tokens":11`, `"total_tokens":9`},
+		{`"choices":[]`, `"model":"other","choices":[]`}, {"data: [DONE]", ""}} {
+		if run(strings.Replace(stream, pair[0], pair[1], 1)) == nil {
+			t.Fatal("accepted mismatched edition or incomplete result")
 		}
 	}
 }
