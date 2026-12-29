@@ -5,6 +5,7 @@ import (
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/adapter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 )
 
 // Settlement happens AFTER the upstream generation has been made and paid for,
@@ -64,6 +65,87 @@ func TestApplyCacheUsageKeepsRequestedTierWhenReportIsUnusable(t *testing.T) {
 		})
 		if usage.ServiceTier != "priority" {
 			t.Errorf("reported %q overwrote the requested tier with %q", reported, usage.ServiceTier)
+		}
+	}
+}
+
+// An Ultrafast route's own price is the Ultrafast price. Settlement names a
+// tier only when OpenAI served the request at another one, so that the control
+// plane charges the model's standard price; what the caller asked for never
+// does, also when a fallback chose the route.
+func TestUltrafastRouteSettlesTheTierThatServed(t *testing.T) {
+	const route = "openai/gpt-6.2-astra-ultrafast@openai/prepaid"
+	for _, requested := range []string{"", "default", "priority", "auto"} {
+		for reported, want := range map[string]string{"ultrafast": "", "": "", "default": "default", "priority": "priority"} {
+			usage := trustedrouter.Usage{SelectedEndpoint: route,
+				ServiceTier: requestedServiceTierForSettlement(&types.OpenAIChatRequest{ServiceTier: requested})}
+			applyCacheUsage(&usage, adapter.StreamResult{Usage: &adapter.StreamUsage{InputTokens: 1, OutputTokens: 1, ServiceTier: reported}})
+			if usage.ServiceTier != want {
+				t.Errorf("requested %q reported %q settles %q, want %q", requested, reported, usage.ServiceTier, want)
+			}
+		}
+	}
+	noUsage := trustedrouter.Usage{SelectedEndpoint: route, ServiceTier: "default"}
+	applyCacheUsage(&noUsage, adapter.StreamResult{})
+	if noUsage.ServiceTier != "" {
+		t.Errorf("a stream without usage settles %q", noUsage.ServiceTier)
+	}
+	// Any other route keeps the tier its caller asked for, as before.
+	other := trustedrouter.Usage{SelectedEndpoint: "openai/gpt-6.2-astra@openai/prepaid", ServiceTier: "priority"}
+	applyCacheUsage(&other, adapter.StreamResult{Usage: &adapter.StreamUsage{ServiceTier: "ultrafast"}})
+	if other.ServiceTier != "priority" {
+		t.Errorf("another route settles %q", other.ServiceTier)
+	}
+}
+
+func TestWebSearchReportsTheTierThatServed(t *testing.T) {
+	const fast, plain, claude = "openai/gpt-6.2-astra-ultrafast@openai/prepaid", "openai/gpt-6.2-astra@openai/prepaid", "anthropic/claude-opus-5.6@anthropic/prepaid"
+	for _, tc := range []struct {
+		model, endpoint string
+		hidden          bool
+		reported, want  string
+	}{
+		{"openai/gpt-6.2-astra-ultrafast", fast, false, "ultrafast", "ultrafast"},
+		{"gpt-6.2-astra-ultrafast", fast, false, "default", "default"},
+		{"openai/gpt-6.2-astra-ultrafast", fast, false, "", ""},
+		{"openai/gpt-6-astra-ultrafast:nitro", fast, false, "default", "default"},
+		// Its fallbacks: a public one, and one that hides what serves it.
+		{"openai/gpt-6.2-astra-ultrafast", claude, false, "standard", "default"},
+		{"openai/gpt-6.2-astra-ultrafast", claude, false, "secret-host-tier", ""},
+		{"openai/gpt-6.2-astra-ultrafast", fast, true, "ultrafast", ""},
+		{"openai/gpt-6.2-astra-ultrafast", claude, true, "standard", "default"},
+		// Another model's fallback to it.
+		{"openai/gpt-6.2-astra", fast, false, "ultrafast", "ultrafast"},
+		{"openai/gpt-6.2-astra", fast, true, "ultrafast", ""},
+		{"private/proxy", fast, true, "default", ""},
+		// Other models answer as before.
+		{"openai/gpt-6.2-astra", plain, false, "default", ""},
+		{"anthropic/claude-opus-5.6", claude, false, "standard", ""},
+	} {
+		req := &types.OpenAIChatRequest{Model: tc.model, Response: &types.ResponseRequestMeta{ServiceTier: "default"}}
+		final := fusionCallResult{Endpoint: tc.endpoint, Authorization: &trustedrouter.Authorization{HidePublicMetadata: tc.hidden},
+			Result: adapter.StreamResult{Usage: &adapter.StreamUsage{ServiceTier: tc.reported}}}
+		setWebSearchServiceTier(req, final)
+		if got := req.Response.ActualServiceTier; got != tc.want {
+			t.Errorf("%+v: answer says %q", tc, got)
+		}
+		setWebSearchServiceTier(req, fusionCallResult{Endpoint: tc.endpoint})
+	}
+}
+
+func TestALongContextComboTakesUltrafastWhereItTakesItsModel(t *testing.T) {
+	for _, model := range []string{"openai/gpt-6-astra", "openai/gpt-6-astra-ultrafast"} {
+		req := &types.OpenAIChatRequest{Model: model, InternalLongContextCombo: true}
+		if err := constrainLongContextComboRoute(req); err != nil || len(req.Provider.Only) != 1 || req.Provider.Only[0] != "openai" {
+			t.Errorf("%s: %+v %v", model, req.Provider, err)
+		}
+	}
+}
+
+func TestAdvisorGivesUltrafastItsModelsOwnContext(t *testing.T) {
+	for _, model := range []string{"openai/gpt-6-astra-ultrafast", "gpt-6-astra-ultrafast"} {
+		if got, want := advisorContextLimitTokens(model), advisorContextLimitTokens("openai/gpt-6-astra"); got != want {
+			t.Errorf("%s: limit %d, want %d", model, got, want)
 		}
 	}
 }

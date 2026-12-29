@@ -14,7 +14,7 @@ type NativeCustomTools struct {
 
 func NativeCustomModel(model string) bool {
 	switch strings.TrimPrefix(model, "openai/") {
-	case "gpt-5.5", "gpt-6.2-astra":
+	case "gpt-5.5", "gpt-6.2-astra", "gpt-6.2-astra-ultrafast":
 		return true
 	}
 	return false
