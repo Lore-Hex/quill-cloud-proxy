@@ -99,20 +99,46 @@ func TestUltrafastRouteSettlesTheTierThatServed(t *testing.T) {
 }
 
 func TestWebSearchReportsTheTierThatServed(t *testing.T) {
-	for _, tc := range []struct{ model, reported, want string }{
-		{"openai/gpt-6.2-astra-ultrafast", "ultrafast", "ultrafast"}, {"gpt-6.2-astra-ultrafast", "default", "default"},
-		{"openai/gpt-6.2-astra-ultrafast", "", ""},
-		{"openai/gpt-6-astra-ultrafast:nitro", "default", "default"},
-		{"openai/gpt-6.2-astra-ultrafast", "standard", "default"}, {"openai/gpt-6.2-astra-ultrafast", "secret-host-tier", ""},
-		// Other models, and names that hide the provider, answer as before.
-		{"anthropic/claude-opus-5.6", "standard", ""}, {"private/proxy", "ultrafast", ""},
+	const fast, plain, claude = "openai/gpt-6.2-astra-ultrafast@openai/prepaid", "openai/gpt-6.2-astra@openai/prepaid", "anthropic/claude-opus-5.6@anthropic/prepaid"
+	for _, tc := range []struct {
+		model, endpoint string
+		hidden          bool
+		reported, want  string
+	}{
+		{"openai/gpt-6.2-astra-ultrafast", fast, false, "ultrafast", "ultrafast"},
+		{"gpt-6.2-astra-ultrafast", fast, false, "default", "default"},
+		{"openai/gpt-6.2-astra-ultrafast", fast, false, "", ""},
+		{"openai/gpt-6-astra-ultrafast:nitro", fast, false, "default", "default"},
+		// Its fallbacks: a public one, and one that hides what serves it.
+		{"openai/gpt-6.2-astra-ultrafast", claude, false, "standard", "default"},
+		{"openai/gpt-6.2-astra-ultrafast", claude, false, "secret-host-tier", ""},
+		{"openai/gpt-6.2-astra-ultrafast", fast, true, "ultrafast", ""},
+		{"openai/gpt-6.2-astra-ultrafast", claude, true, "standard", "default"},
+		// Another model's fallback to it.
+		{"openai/gpt-6.2-astra", fast, false, "ultrafast", "ultrafast"},
+		{"openai/gpt-6.2-astra", fast, true, "ultrafast", ""},
+		{"private/proxy", fast, true, "default", ""},
+		// Other models answer as before.
+		{"openai/gpt-6.2-astra", plain, false, "default", ""},
+		{"anthropic/claude-opus-5.6", claude, false, "standard", ""},
 	} {
 		req := &types.OpenAIChatRequest{Model: tc.model, Response: &types.ResponseRequestMeta{ServiceTier: "default"}}
-		setWebSearchServiceTier(req, adapter.StreamResult{Usage: &adapter.StreamUsage{ServiceTier: tc.reported}})
+		final := fusionCallResult{Endpoint: tc.endpoint, Authorization: &trustedrouter.Authorization{HidePublicMetadata: tc.hidden},
+			Result: adapter.StreamResult{Usage: &adapter.StreamUsage{ServiceTier: tc.reported}}}
+		setWebSearchServiceTier(req, final)
 		if got := req.Response.ActualServiceTier; got != tc.want {
-			t.Errorf("%s reported %q: answer says %q, want %q", tc.model, tc.reported, got, tc.want)
+			t.Errorf("%+v: answer says %q", tc, got)
 		}
-		setWebSearchServiceTier(req, adapter.StreamResult{})
+		setWebSearchServiceTier(req, fusionCallResult{Endpoint: tc.endpoint})
+	}
+}
+
+func TestALongContextComboTakesUltrafastWhereItTakesItsModel(t *testing.T) {
+	for _, model := range []string{"openai/gpt-6-astra", "openai/gpt-6-astra-ultrafast"} {
+		req := &types.OpenAIChatRequest{Model: model, InternalLongContextCombo: true}
+		if err := constrainLongContextComboRoute(req); err != nil || len(req.Provider.Only) != 1 || req.Provider.Only[0] != "openai" {
+			t.Errorf("%s: %+v %v", model, req.Provider, err)
+		}
 	}
 }
 

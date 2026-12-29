@@ -176,6 +176,7 @@ func PrepareChatRequest(provider, upstreamModel string, req *qtypes.OpenAIChatRe
 			if err := applyOpenAIChatReasoning(upstreamID, req, &reqBody); err != nil {
 				return PreparedChatRequest{}, err
 			}
+			dropUnsetChatOptions(&reqBody)
 			if req != nil {
 				if values, ok := req.Reasoning.(map[string]any); ok && values["summary"] != nil {
 					reqBody.Reasoning = map[string]any{"summary": values["summary"]}

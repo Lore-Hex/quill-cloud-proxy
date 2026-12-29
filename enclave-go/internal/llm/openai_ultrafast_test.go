@@ -135,3 +135,27 @@ func TestUltrafastTakesTheReasoningControlsOfThePlainModel(t *testing.T) {
 		}
 	}
 }
+
+func TestUltrafastIgnoresChatOptionsLeftAtTheirDefault(t *testing.T) {
+	zero, some, no, yes, none := 0.0, 0.5, false, true, 0
+	for _, tc := range []struct {
+		req qtypes.OpenAIChatRequest
+		ok  bool
+	}{
+		{qtypes.OpenAIChatRequest{FrequencyPenalty: &zero, PresencePenalty: &zero, Logprobs: &no, TopLogprobs: &none}, true},
+		{qtypes.OpenAIChatRequest{FrequencyPenalty: &some}, false},
+		{qtypes.OpenAIChatRequest{PresencePenalty: &some}, false},
+		{qtypes.OpenAIChatRequest{Logprobs: &yes}, false},
+	} {
+		req := tc.req
+		req.Model, req.Messages = "openai/gpt-6-astra-ultrafast", []qtypes.OpenAIChatMessage{{Role: "user", Content: "hello"}}
+		body, err := adapter.ToAnthropic(&req, req.Model)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := PrepareChatRequest("openai", "gpt-6-astra-ultrafast", &req, body, []ChatMessage{{Role: "user", Content: "hello"}}, ChatPreparationOptions{})
+		if (err == nil) != tc.ok || bytes.Contains(got.Bytes, []byte("penalty")) || bytes.Contains(got.Bytes, []byte("logprobs")) {
+			t.Errorf("%+v: %s %v", tc, got.Bytes, err)
+		}
+	}
+}
