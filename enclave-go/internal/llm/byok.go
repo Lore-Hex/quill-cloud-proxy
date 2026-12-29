@@ -805,9 +805,6 @@ func anthropicUpstreamMessages(
 	ctx context.Context,
 	body *qtypes.AnthropicMessagesRequest,
 ) ([]qtypes.AnthropicMessage, error) {
-	if body.NativeContent {
-		return body.Messages, nil
-	}
 	return anthropicMessagesWithFetchedImages(ctx, body)
 }
 

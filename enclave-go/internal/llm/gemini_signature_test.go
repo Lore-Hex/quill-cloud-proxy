@@ -391,12 +391,16 @@ func TestStudioKeepsSimilarIDsApart(t *testing.T) {
 func TestSingleBackendRoutesCleanSignedIDs(t *testing.T) {
 	body := &qtypes.AnthropicMessagesRequest{NativeContent: true, Messages: []qtypes.AnthropicMessage{
 		{Role: "assistant", Content: []any{map[string]any{"type": "tool_use", "id": "call_1::gas::U0lH"}}}}}
-	messages, err := anthropicMessagesWithFetchedImages(t.Context(), body)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if id := messages[0].Content.([]any)[0].(map[string]any)["id"]; id != plainToolID("call_1::gas::U0lH") {
-		t.Fatalf("Claude gets %q", id)
+	for name, build := range map[string]func(context.Context, *qtypes.AnthropicMessagesRequest) ([]qtypes.AnthropicMessage, error){
+		"direct": anthropicUpstreamMessages, "Vertex and Bedrock": anthropicMessagesWithFetchedImages,
+	} {
+		messages, err := build(t.Context(), body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if id := messages[0].Content.([]any)[0].(map[string]any)["id"]; id != plainToolID("call_1::gas::U0lH") {
+			t.Errorf("%s: Claude gets %q", name, id)
+		}
 	}
 	previous := cloudBYOKInvoker
 	t.Cleanup(func() { cloudBYOKInvoker = previous })
@@ -426,10 +430,46 @@ func TestVertexMatchesResultsOnTheWholeID(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if got := payload["contents"].([]map[string]any)[1]["parts"].([]map[string]any)[0]["thoughtSignature"]; got != "U0lH" {
+		t.Errorf("an ID from a client's history gives signature %v", got)
+	}
 	parts := payload["contents"].([]map[string]any)[2]["parts"].([]map[string]any)
 	for i, want := range []string{"weather", "temperature"} {
 		if got := parts[i]["functionResponse"].(map[string]any)["name"]; got != want {
 			t.Errorf("result %d is labelled %v, want %s", i, got, want)
+		}
+	}
+}
+
+// Gemini gives the first result to the first call of that name, so results that
+// arrive in another order must go out in the calls' order.
+func TestVertexResultsFollowTheirCalls(t *testing.T) {
+	call := func(id, city string) qtypes.OpenAIToolCall {
+		return qtypes.OpenAIToolCall{ID: id, Type: "function", Function: qtypes.OpenAIToolFunction{Name: "weather", Arguments: `{"city":"` + city + `"}`}}
+	}
+	result := func(id, text string) qtypes.OpenAIChatMessage {
+		return qtypes.OpenAIChatMessage{Role: "tool", ToolCallID: id, Content: text}
+	}
+	req := &qtypes.OpenAIChatRequest{Messages: []qtypes.OpenAIChatMessage{
+		{Role: "user", Content: "go"},
+		{Role: "assistant", ToolCalls: []qtypes.OpenAIToolCall{call("p", "Paris"), call("b", "Berlin"), call("r", "Rome")}},
+		result("unknown", "?"), result("r", "Rome"), result("b", "Berlin"), result("p", "Paris"),
+		// The same IDs again, as Vertex numbers its calls from 1 in every turn.
+		{Role: "assistant", ToolCalls: []qtypes.OpenAIToolCall{call("b", "Bonn"), call("p", "Porto")}},
+		result("p", "Porto"), result("b", "Bonn"),
+	}}
+	payload, err := vertexGeminiPayload(t.Context(), req, nil, "gemini-3.8-flash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	contents := payload["contents"].([]map[string]any)
+	for at, want := range map[int][]string{2: {"Paris", "Berlin", "Rome", "?"}, 4: {"Bonn", "Porto"}} {
+		var got []string
+		for _, part := range contents[at]["parts"].([]map[string]any) {
+			got = append(got, part["functionResponse"].(map[string]any)["response"].(map[string]any)["result"].(string))
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("results %v, want %v", got, want)
 		}
 	}
 }

@@ -10,8 +10,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/streamhttp"
@@ -157,6 +159,9 @@ func geminiPayload(
 	contents := make([]map[string]any, 0, len(req.Messages))
 	systemParts := make([]map[string]any, 0, 1)
 	toolNameByID := map[string]string{}
+	calls := 0
+	callOrder := map[string]int{} // by tool call ID, over the whole history
+	var resultOrder []int         // of the results in the last content
 	for _, message := range req.Messages {
 		var emptied bool
 		message.Content, emptied = withoutProviderHistory(message.Content)
@@ -193,9 +198,22 @@ func geminiPayload(
 			// user content — else "number of function response parts [must] equal
 			// the number of function call parts" (400). Merge consecutive tool
 			// results into the previous functionResponse content.
+			//
+			// They carry no ID: Gemini gives the first result to the first call of
+			// that name. Clients may answer in any order, so restore the calls'.
+			order, known := callOrder[message.ToolCallID]
+			if !known {
+				order = math.MaxInt
+			}
 			if n := len(contents); n > 0 && isGeminiFunctionResponseContent(contents[n-1]) {
-				contents[n-1]["parts"] = append(contents[n-1]["parts"].([]map[string]any), frPart)
+				at := len(resultOrder)
+				for at > 0 && resultOrder[at-1] > order {
+					at--
+				}
+				resultOrder = slices.Insert(resultOrder, at, order)
+				contents[n-1]["parts"] = slices.Insert(contents[n-1]["parts"].([]map[string]any), at, frPart)
 			} else {
+				resultOrder = []int{order}
 				contents = append(contents, map[string]any{
 					"role":  "user",
 					"parts": []map[string]any{frPart},
@@ -209,6 +227,8 @@ func geminiPayload(
 			}
 			for i, call := range message.ToolCalls {
 				toolNameByID[call.ID] = call.Function.Name
+				callOrder[call.ID] = calls
+				calls++
 				part := map[string]any{
 					"functionCall": map[string]any{
 						"name": call.Function.Name,

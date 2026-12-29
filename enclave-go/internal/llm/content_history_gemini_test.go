@@ -167,8 +167,9 @@ func TestProviderHistoryGeminiNativeClientTools(t *testing.T) {
 			{"functionCall": map[string]any{"name": "temperature", "args": map[string]any{"city": "Berlin", "unit": "C"}}},
 		}},
 		{"role": "user", "parts": []map[string]any{
-			{"functionResponse": map[string]any{"name": "temperature", "response": map[string]any{"result": "18 C"}}},
+			// In the order of the calls, not of the client's answers.
 			{"functionResponse": map[string]any{"name": "weather", "response": map[string]any{"result": "sunny"}}},
+			{"functionResponse": map[string]any{"name": "temperature", "response": map[string]any{"result": "18 C"}}},
 		}},
 	}
 	if !reflect.DeepEqual(wire["contents"], want) {
