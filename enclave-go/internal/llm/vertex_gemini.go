@@ -10,8 +10,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/streamhttp"
@@ -109,7 +111,7 @@ func vertexGeminiPayload(
 	id := strings.TrimPrefix(strings.ToLower(modelID), "google/")
 	streamArgs := req.Stream && strings.HasPrefix(id, "gemini-") && geminiVersionAtLeast(id, 3, 0) &&
 		!strings.HasPrefix(id, "gemini-3.1-flash-lite") && !vertexGeminiImageModel(id) && !req.ImageGeneration
-	return geminiPayload(ctx, req, body, modelID, streamArgs)
+	return geminiPayload(ctx, req, body, modelID, streamArgs, geminiSignatureDelimiter)
 }
 
 func vertexStreamsToolArgs(payload map[string]any) bool {
@@ -124,6 +126,7 @@ func geminiPayload(
 	body *qtypes.AnthropicMessagesRequest,
 	modelID string,
 	streamArgs bool,
+	signatureDelimiter string,
 ) (map[string]any, error) {
 	if body != nil && body.NativeContent {
 		// The Messages shim retains Anthropic client tool blocks. Reuse the
@@ -156,6 +159,9 @@ func geminiPayload(
 	contents := make([]map[string]any, 0, len(req.Messages))
 	systemParts := make([]map[string]any, 0, 1)
 	toolNameByID := map[string]string{}
+	calls := 0
+	callOrder := map[string]int{} // by tool call ID, over the whole history
+	var resultOrder []int         // of the results in the last content
 	for _, message := range req.Messages {
 		var emptied bool
 		message.Content, emptied = withoutProviderHistory(message.Content)
@@ -174,8 +180,7 @@ func geminiPayload(
 			// OpenAI tool result -> Gemini functionResponse part. Gemini needs
 			// the function NAME; OpenAI tool messages only carry tool_call_id, so
 			// correlate it from the assistant tool_calls seen earlier.
-			cleanID, _ := geminiSplitToolID(message.ToolCallID)
-			name := toolNameByID[cleanID]
+			name := toolNameByID[message.ToolCallID]
 			if name == "" {
 				name = strings.TrimSpace(message.Name)
 			}
@@ -193,9 +198,22 @@ func geminiPayload(
 			// user content — else "number of function response parts [must] equal
 			// the number of function call parts" (400). Merge consecutive tool
 			// results into the previous functionResponse content.
+			//
+			// They carry no ID: Gemini gives the first result to the first call of
+			// that name. Clients may answer in any order, so restore the calls'.
+			order, known := callOrder[message.ToolCallID]
+			if !known {
+				order = math.MaxInt
+			}
 			if n := len(contents); n > 0 && isGeminiFunctionResponseContent(contents[n-1]) {
-				contents[n-1]["parts"] = append(contents[n-1]["parts"].([]map[string]any), frPart)
+				at := len(resultOrder)
+				for at > 0 && resultOrder[at-1] > order {
+					at--
+				}
+				resultOrder = slices.Insert(resultOrder, at, order)
+				contents[n-1]["parts"] = slices.Insert(contents[n-1]["parts"].([]map[string]any), at, frPart)
 			} else {
+				resultOrder = []int{order}
 				contents = append(contents, map[string]any{
 					"role":  "user",
 					"parts": []map[string]any{frPart},
@@ -207,23 +225,19 @@ func geminiPayload(
 			if text := qtypes.ContentText(message.Content); strings.TrimSpace(text) != "" {
 				parts = append(parts, map[string]any{"text": text})
 			}
-			for _, call := range message.ToolCalls {
-				cleanID, signature := geminiSplitToolID(call.ID)
-				toolNameByID[cleanID] = call.Function.Name
+			for i, call := range message.ToolCalls {
+				toolNameByID[call.ID] = call.Function.Name
+				callOrder[call.ID] = calls
+				calls++
 				part := map[string]any{
 					"functionCall": map[string]any{
 						"name": call.Function.Name,
 						"args": geminiToolArgs(call.Function.Arguments),
 					},
 				}
-				// Gemini 3.x rejects a history functionCall with no thought_signature.
-				// Echo the real one when we captured it (solo Gemini round-trip); else
-				// attach a valid-base64 placeholder so cross-model histories (Fusion
-				// panels replaying another model's tool calls) are accepted.
-				if signature == "" {
-					signature = geminiPlaceholderSignature
+				if signature := geminiCallSignature(call.ID, signatureDelimiter, i); signature != "" {
+					part["thoughtSignature"] = signature
 				}
-				part["thoughtSignature"] = signature
 				parts = append(parts, part)
 			}
 			if len(parts) == 0 {
@@ -663,12 +677,16 @@ func translateGeminiStreamToAnthropic(r io.Reader, w io.Writer) error {
 }
 
 func translateGeminiStreamToAnthropicMode(r io.Reader, w io.Writer, strict bool) error {
+	return translateGeminiHostStream(r, w, strict, geminiSignatureDelimiter)
+}
+
+func translateGeminiHostStream(r io.Reader, w io.Writer, strict bool, signatureDelimiter string) error {
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, 64*1024), 64<<20)
 
 	stopReason := "end_turn"
 	var usage *openAIStreamUsage
-	tools := geminiToolStream{index: 1} // index 0 is reserved for text
+	tools := geminiToolStream{index: 1, delimiter: signatureDelimiter} // index 0 is reserved for text
 	sawTool := false
 	sawTerminal := false
 	var errorTail string
@@ -702,6 +720,11 @@ func translateGeminiStreamToAnthropicMode(r io.Reader, w io.Writer, strict bool)
 				return err
 			}
 		}
+		if len(calls) > 0 && !sawTool {
+			var response struct{ ResponseID string }
+			_ = json.Unmarshal([]byte(payload), &response) // Read above already.
+			tools.turn = response.ResponseID
+		}
 		for _, call := range calls {
 			sawTool = true
 			if err := tools.write(w, call); err != nil {
@@ -731,35 +754,6 @@ func translateGeminiStreamToAnthropicMode(r io.Reader, w io.Writer, strict bool)
 		stopReason = "tool_use"
 	}
 	return writeAnthropicStop(w, stopReason, usage, nil, nil, nil)
-}
-
-// geminiSignatureDelimiter stashes a Gemini-3 functionCall thought_signature
-// inside the OpenAI tool_call id — the only field that survives the
-// Gemini->Anthropic->OpenAI->(client)->Anthropic->Gemini round-trip. Gemini 3
-// requires the signature echoed back on every functionCall in history (a 400
-// otherwise), but OpenAI tool_calls have no field for it. ":" never appears in
-// base64, so this delimiter cannot collide with a real signature.
-const geminiSignatureDelimiter = "::gts::"
-
-// geminiPlaceholderSignature is a valid-base64 sentinel attached to functionCall
-// parts in history that carry NO real Gemini thought_signature. Gemini 3.x hard-
-// rejects a functionCall in history with no thought_signature (400 "Function call
-// is missing a thought_signature"), which broke the Fusion panel: it replays the
-// caller's multi-turn tool history (run_shell calls synthesized by a DIFFERENT
-// model / the fuser) to each Gemini panelist, so those calls never had a Gemini
-// signature to echo. The field is TYPE_BYTES and Gemini validates only that it is
-// syntactically base64 — it does NOT cryptographically verify the bytes on replay.
-// Verified live against gemini-3.1-pro-preview and gemini-3.5-flash: no signature
-// -> 400; non-base64 -> 400; ANY valid base64 ("skip", "AAAA") -> accepted and the
-// model answers normally. Real signatures (solo Gemini path, encoded via
-// geminiSignatureDelimiter in the tool id) always take precedence over this.
-const geminiPlaceholderSignature = "c2tpcA==" // base64("skip")
-
-func geminiSplitToolID(id string) (cleanID string, signature string) {
-	if idx := strings.Index(id, geminiSignatureDelimiter); idx != -1 {
-		return id[:idx], id[idx+len(geminiSignatureDelimiter):]
-	}
-	return id, ""
 }
 
 // isGeminiFunctionResponseContent reports whether a content is a user turn whose

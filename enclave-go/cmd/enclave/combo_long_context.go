@@ -28,6 +28,7 @@ var longContextComboProviders = map[string][]string{
 	"minimax/minimax-m3":              {"minimax", "novita"},
 	"qwen/qwen3.8-2.4t-a95b":          {"novita", "siliconflow", "together"},
 	"openai/gpt-6-astra":              {"openai"},
+	"openai/gpt-6-astra-ultrafast":    {"openai"}, // the same model at another tier
 	"anthropic/claude-fable-5.1":      {"anthropic"},
 	"google/gemini-3.8-flash":         {"google-ai-studio", "google-vertex"},
 	// Liberty 4.0 members, US-headquartered 1M hosts only, reviewed 2026-11-04.

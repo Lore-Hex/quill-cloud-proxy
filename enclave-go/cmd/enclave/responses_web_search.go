@@ -933,3 +933,22 @@ func writeResponsesWebSearchError(conn io.Writer, err error) {
 	}
 	writeOpenAIError(conn, statusFromControlPlaneError(err), messageFromControlPlaneError(err, "web search failed"), "server_error", "web_search_failed", "web_search")
 }
+
+// webSearchStreamError is the status and the message for the last event of a web
+// search that failed. The control plane refuses a call for reasons that are up to
+// the client, such as missing credits. They read as they do without streaming, and
+// not as the failure of a provider.
+func webSearchStreamError(err error) (int, string) {
+	var status int
+	var message string
+	var routerErr *adapter.AdapterError
+	if errors.As(err, &routerErr) {
+		status, message = routerErr.Status, routerErr.Message
+	} else if providerFailed(err) {
+		status, message = upstreamErrorResponse(err)
+	} else {
+		return statusFromControlPlaneError(err), messageFromControlPlaneError(err, "web search failed")
+	}
+	// A planner or final call on a hidden route may name what served it.
+	return status, publicOrchestrationErrorMessage(message, err)
+}

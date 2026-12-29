@@ -1149,7 +1149,7 @@ func writeGatewayAuthorizationError(w io.Writer, err error) {
 	observeBillingAuthorizationError(w, err, messageFromControlPlaneError(err, "gateway authorization failed"))
 	if controlErr, ok := idempotencyReplayError(err); ok {
 		writeOpenAIError(
-			w, http.StatusConflict, controlErr.Message,
+			w, http.StatusConflict, messageFromControlPlaneError(err, controlErr.Message),
 			"idempotency_replay", "idempotency_replay", "",
 		)
 		return
@@ -1479,10 +1479,11 @@ func providerErrorBody(err error, authorization *trustedrouter.Authorization) (i
 		source, d.Type = "router", "invalid_request_error"
 	}
 	// A hidden orchestration step's failure is redacted under any route.
-	hidden := (hidesUpstreamIdentity(authorization) || errorHidesUpstream(err)) && !isClientInputError(err)
+	hiddenStep := errorHidesUpstream(err)
+	hidden := (hidesUpstreamIdentity(authorization) || hiddenStep) && !isClientInputError(err)
 	// A granted item whose provider is hidden names it under no error at all,
-	// a fault in the request's own input included.
-	grantHidden := authorization.AuctionGranted() && hidesUpstreamIdentity(authorization)
+	// a fault in the request's own input included, and neither does such a step.
+	unnamed := hiddenStep || authorization.AuctionGranted() && hidesUpstreamIdentity(authorization)
 	funding := prepaidFundingFailure(err)
 	if hidden {
 		d.Message, d.Type, d.Code, d.Param = "upstream provider error", "provider_error", nil, nil
@@ -1491,11 +1492,11 @@ func providerErrorBody(err error, authorization *trustedrouter.Authorization) (i
 		// code and parameter along with its raw body.
 		d.Type, d.Code, d.Param = "provider_error", nil, nil
 	}
-	if grantHidden {
+	if unnamed {
 		// The provider's own error code and parameter name go too.
 		d.Code, d.Param = nil, nil
 	}
-	if !hidden && !grantHidden && !funding && d.Status == http.StatusBadGateway && d.Code == nil {
+	if !hidden && !unnamed && !funding && d.Status == http.StatusBadGateway && d.Code == nil {
 		if opt, ok := invokeAttemptOption(err); ok && opt.Provider == "near-ai" && opt.UsageType == "Credits" &&
 			opt.Model == "z-ai/glm-5.3-flash" && opt.UpstreamModel == opt.Model && opt.ProviderAPIKey == "" {
 			if code := llm.NearFailureCode(err); code != "" {
@@ -1504,7 +1505,7 @@ func providerErrorBody(err error, authorization *trustedrouter.Authorization) (i
 		}
 	}
 	body := map[string]any{"message": d.Message, "type": d.Type, "code": d.Code, "param": d.Param, "source": source, "status": d.Status}
-	if !hidden && !funding && !grantHidden && d.Raw != "" {
+	if !hidden && !funding && !unnamed && d.Raw != "" {
 		provider := ""
 		if option, ok := invokeAttemptOption(err); ok {
 			provider = option.Provider
@@ -1514,7 +1515,7 @@ func providerErrorBody(err error, authorization *trustedrouter.Authorization) (i
 		}
 		body["metadata"] = map[string]any{"provider_name": provider, "raw": d.Raw}
 	}
-	if requestID := upstreamerror.RequestID(err); requestID != "" && !hidden && !funding && !grantHidden {
+	if requestID := upstreamerror.RequestID(err); requestID != "" && !hidden && !funding && !unnamed {
 		// The provider's request ID lets an operator quote the failed call to
 		// the provider; it is a bounded plain identifier, never content.
 		metadata, _ := body["metadata"].(map[string]any)

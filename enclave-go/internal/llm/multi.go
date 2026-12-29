@@ -192,6 +192,7 @@ func (m *multiClient) InvokeStreaming(
 		}
 		return invokePeanut(ctx, req, out, option)
 	}
+	req, body = forRoute(req, body, option)
 	if provider == "stealth" {
 		return m.invokeStealthPreview(ctx, req, body, out, option)
 	}

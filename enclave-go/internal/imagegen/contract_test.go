@@ -1319,3 +1319,16 @@ func TestBFLJobOutcomes(t *testing.T) {
 		})
 	}
 }
+
+// The message of a provider has a limit. No character is broken at it.
+func TestLongProviderErrorsEndWithAWholeCharacter(t *testing.T) {
+	long := strings.Repeat("語", 300) // of three bytes
+	body, err := json.Marshal(map[string]any{"error": map[string]any{"message": long}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var failure *ProviderError
+	if !errors.As(decodeProviderError(http.StatusBadGateway, body), &failure) || failure.Message != long[:510] {
+		t.Fatalf("the error is %#v", failure)
+	}
+}

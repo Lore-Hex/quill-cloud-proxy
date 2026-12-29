@@ -1020,15 +1020,15 @@ window has at least as long left as the job's `end_bound` is beyond 28
 days after the create. For a managed job that is always so. For a Pool
 order of the longest lifetime, 28 days, it is 25 hours.
 
-Step 1 makes the next epoch when no held epoch has more than 24 hours of
-seal window left, and advertises it half an hour later. With that, the
-longest Pool orders would find no usable epoch for about an hour and a
-half every week. **This step changes that constant of step 1 from 24
-hours to 72.** Then a new epoch is advertised nearly two days before the
-old one stops taking the longest orders. Nothing else of step 1 changes:
-an epoch's own times are in its record, instances with either constant
-work together, and the one that reaches its threshold first makes the next
-epoch for all.
+Step 1 makes the next epoch when no held epoch has more than four days of
+seal window left, and advertises it half an hour later. That is nearly
+three days before the old one stops taking the longest orders. (With 24
+hours, which the constant was at first, the longest Pool orders would find
+no usable epoch for about an hour and a half every week.) A change of the
+constant changes nothing else of step 1: an epoch's own times are in its
+record, and instances with different constants work together. None of them
+makes an epoch while the list names both images. After that only instances
+of the image that it still names make one, by that image's constant.
 
 ## What a batch says about itself
 
@@ -1278,7 +1278,7 @@ know schema 2 does nothing with it.
   line; a job nobody held is finished by the next worker.
 - **Epochs**: each condition alone; the two minutes of grace open a sealed
   create and do not extend the hard end's rule; with the rotation constant
-  at 72 hours a usable epoch exists at every moment for every lifetime.
+  at four days a usable epoch exists at every moment for every lifetime.
 - **Schema**: an image of step 2 passes a schema 2 job over and leaves it
   byte for byte; every rewrite by one image of this step verifies in
   another.
@@ -1292,7 +1292,7 @@ The owner may want another answer; none is built yet.
 | Decision | Taken here | The other way |
 | --- | --- | --- |
 | The hard end | 1 hour after a managed deadline; 25 hours after a Pool order's lifetime | Shorter for Pool would end spot runs of large batches early; longer needs longer epochs |
-| Rotation of epochs | at 72 hours of seal window left, not 24 | Keep 24 and accept that the longest Pool orders are refused for about an hour and a half a week |
+| Rotation of epochs | at four days of seal window left, not one | Keep one day and accept that the longest Pool orders are refused for about an hour and a half a week, and that a release that does not end can stop sealed creates after a day |
 | The input | deleted when the job ends | Kept with the answers for the 7 days; nothing needs it |
 | Deleting | finished jobs only | A cancel route for running jobs is its own piece of work, with money in it |
 | The summary | in the clear, signed | Under the held key it could not be served after the key is lost |

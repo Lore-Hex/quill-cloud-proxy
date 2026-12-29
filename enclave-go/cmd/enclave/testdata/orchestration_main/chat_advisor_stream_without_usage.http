@@ -1,0 +1,92 @@
+HTTP/1.1 200 OK
+x-request-id: rlog_00000000000000000000000000000000
+request-id: rlog_00000000000000000000000000000000
+Access-Control-Allow-Origin: *
+Access-Control-Expose-Headers: X-Request-ID, Request-ID, Retry-After, X-Should-Retry, X-Inference-Receipt, X-TrustedRouter-Ignored-Parameters
+Transfer-Encoding: chunked
+Content-Type: text/event-stream
+Cache-Control: no-cache
+X-Accel-Buffering: no
+Connection: keep-alive
+
+6
+data: 
+fc
+{"choices":[],"created":946684800,"id":"chatcmpl-00000000000000000000000000000000","model":"trustedrouter/socrates-1.0","object":"chat.completion.chunk","trustedrouter":{"advisor":{"depth_initial":2,"event":"advisor.started","max_get_advice_calls":1}}}
+2
+
+
+
+6
+data: 
+10b
+{"choices":[],"created":946684800,"id":"chatcmpl-00000000000000000000000000000000","model":"trustedrouter/socrates-1.0","object":"chat.completion.chunk","trustedrouter":{"advisor":{"event":"worker.started","index":0,"model":"cerebras/gpt-oss-120b","stage":"worker"}}}
+2
+
+
+
+6
+data: 
+143
+{"choices":[],"created":946684800,"id":"chatcmpl-00000000000000000000000000000000","model":"trustedrouter/socrates-1.0","object":"chat.completion.chunk","trustedrouter":{"advisor":{"delta_type":"thinking_delta","event":"worker.thinking_delta","index":0,"model":"cerebras/gpt-oss-120b","stage":"worker","thinking":"some "}}}
+2
+
+
+
+6
+data: 
+145
+{"choices":[],"created":946684800,"id":"chatcmpl-00000000000000000000000000000000","model":"trustedrouter/socrates-1.0","object":"chat.completion.chunk","trustedrouter":{"advisor":{"delta_type":"thinking_delta","event":"worker.thinking_delta","index":0,"model":"cerebras/gpt-oss-120b","stage":"worker","thinking":"thought"}}}
+2
+
+
+
+6
+data: 
+13a
+{"choices":[],"created":946684800,"id":"chatcmpl-00000000000000000000000000000000","model":"trustedrouter/socrates-1.0","object":"chat.completion.chunk","trustedrouter":{"advisor":{"delta_type":"text_delta","event":"worker.text_delta","index":0,"model":"cerebras/gpt-oss-120b","stage":"worker","text":"this is "}}}
+2
+
+
+
+6
+data: 
+13b
+{"choices":[],"created":946684800,"id":"chatcmpl-00000000000000000000000000000000","model":"trustedrouter/socrates-1.0","object":"chat.completion.chunk","trustedrouter":{"advisor":{"delta_type":"text_delta","event":"worker.text_delta","index":0,"model":"cerebras/gpt-oss-120b","stage":"worker","text":"an answer"}}}
+2
+
+
+
+6
+data: 
+28e
+{"choices":[],"created":946684800,"id":"chatcmpl-00000000000000000000000000000000","model":"trustedrouter/socrates-1.0","object":"chat.completion.chunk","trustedrouter":{"advisor":{"detail":{"cache_read_input_tokens":5,"cost_microdollars":60,"endpoint":"cerebras/gpt-oss-120b@public-provider/prepaid","finish_reason":"stop","generation_id":"gen","input_tokens":20,"model":"cerebras/gpt-oss-120b","output_tokens":40,"provider":"public-provider","reasoning_tokens":12,"route_type":"advisor.worker","thinking":[{"text":"some thought"}],"visible_answer":"this is an answer"},"event":"worker.done","index":0,"model":"cerebras/gpt-oss-120b","stage":"worker"}}}
+2
+
+
+
+6
+data: 
+e1
+{"choices":[{"delta":{"content":"this is an answer"},"finish_reason":null,"index":0}],"created":946684800,"id":"chatcmpl-00000000000000000000000000000000","model":"trustedrouter/socrates-1.0","object":"chat.completion.chunk"}
+2
+
+
+
+6
+data: 
+c6
+{"choices":[{"delta":{},"finish_reason":"stop","index":0}],"created":946684800,"id":"chatcmpl-00000000000000000000000000000000","model":"trustedrouter/socrates-1.0","object":"chat.completion.chunk"}
+2
+
+
+
+e
+data: [DONE]
+
+
+0
+
+
+/internal/gateway/authorize 200 {"api_key_lookup_hash":"0000000000000000000000000000000000000000000000000000000000000000","estimated_input_tokens":417,"gateway_request_id":"rlog_00000000000000000000000000000000","idempotency_key":"chatcmpl-00000000000000000000000000000000:worker:0:0","invocation_nonce":"00000000000000000000000000000000","max_output_tokens":512,"max_tokens":null,"metadata":{"trustedrouter_advisor_model":"cerebras/gpt-oss-120b","trustedrouter_advisor_stage":"worker","trustedrouter_orchestration_depth":2,"trustedrouter_router":"trustedrouter/advisor"},"model":"cerebras/gpt-oss-120b","provider":{"sort":"throughput"},"region":"","route_type":"advisor.worker","stream":false}
+/internal/gateway/settle 200 {"actual_input_tokens":20,"actual_output_tokens":40,"app":"attested-gateway","authorization_id":"auth","cache_read_input_tokens":5,"elapsed_seconds":0.001,"finish_reason":"stop","gateway_request_id":"rlog_00000000000000000000000000000000","metadata":{"trustedrouter_advisor_model":"cerebras/gpt-oss-120b","trustedrouter_advisor_stage":"worker","trustedrouter_orchestration_depth":2,"trustedrouter_router":"trustedrouter/advisor"},"reasoning_tokens":12,"request_id":"chatcmpl-00000000000000000000000000000000:worker:0:0","route_type":"advisor.worker","selected_endpoint":"cerebras/gpt-oss-120b@public-provider/prepaid","selected_model":"cerebras/gpt-oss-120b","status":"success","streamed":true,"usage_estimated":false}

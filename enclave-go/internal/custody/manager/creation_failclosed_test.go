@@ -285,15 +285,15 @@ func TestRotationWaitsRandomTimeAndAsksPeersFirst(t *testing.T) {
 			defer n1.stop()
 			synctest.Wait()
 
-			// Give n1 epoch E1 at t=0 (seal_not_after = t + 7d; NeedsRotation at t + 6d).
+			// Give n1 epoch E1 at t=0 (seal_not_after = t + 7d; NeedsRotation at t + 3d).
 			e1, err := n1.mgr.Keyring().Create()
 			if err != nil {
 				t.Fatalf("Create E1: %v", err)
 			}
 
-			// Fast-forward idle days to 5d23h58m (2m before rotation window),
+			// Fast-forward idle days to 2d23h58m (2m before rotation window),
 			// refresh custody list and peer token, and start peer n2 with fresh E2.
-			vclock.Jump(5*24*time.Hour + 23*time.Hour + 58*time.Minute)
+			vclock.Jump(2*24*time.Hour + 23*time.Hour + 58*time.Minute)
 			lists.publish(digest)
 			// Sleep 30s so n1 refreshes its peer token and wakes requests_out cleanly.
 			n1.mgr.wakeDoc()
@@ -308,7 +308,7 @@ func TestRotationWaitsRandomTimeAndAsksPeersFirst(t *testing.T) {
 				t.Fatalf("n2 Create E2: %v", err)
 			}
 
-			// Advance 25m (past 6d + max 10m random delay + 2m poll):
+			// Advance 25m (past 3d + max 10m random delay + 2m poll):
 			// n1 should learn E2 from n2 and NOT create a 3rd epoch.
 			time.Sleep(25 * time.Minute)
 			synctest.Wait()
@@ -343,19 +343,19 @@ func TestRotationWaitsRandomTimeAndAsksPeersFirst(t *testing.T) {
 				t.Fatalf("Create E1: %v", err)
 			}
 
-			// Fast-forward to 5d23h58m and let loops settle on the new time (list fetch
-			// wakes requestsOutLoop so it schedules exact wakeup at 6d).
-			vclock.Jump(5*24*time.Hour + 23*time.Hour + 58*time.Minute)
+			// Fast-forward to 2d23h58m and let loops settle on the new time (list fetch
+			// wakes requestsOutLoop so it schedules exact wakeup at 3d).
+			vclock.Jump(2*24*time.Hour + 23*time.Hour + 58*time.Minute)
 			lists.publish(digest)
 			time.Sleep(1 * time.Minute)
 			synctest.Wait()
 
-			// Now at 5d23h59m; advance 1m01s -> 6d00m01s (NeedsRotation just held).
+			// Now at 2d23h59m; advance 1m01s -> 3d00m01s (NeedsRotation just held).
 			// Because of the random delay + 2m answer poll, E2 must NOT exist yet.
 			time.Sleep(1*time.Minute + time.Second)
 			synctest.Wait()
 			if got := epochIDSet(n1.mgr.Keyring()); len(got) != 1 || got[0] != e1.EpochID.String() {
-				t.Fatalf("rotation created immediately at 6d+1s without waiting delay+poll: %v", got)
+				t.Fatalf("rotation created immediately at 3d+1s without waiting delay+poll: %v", got)
 			}
 
 			// Advance 13 minutes (covers max 10m random delay + 2m poll + margin):

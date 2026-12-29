@@ -2,6 +2,7 @@ package llm
 
 import (
 	"bufio"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/adapter"
 	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/upstreamerror"
 )
@@ -74,6 +76,13 @@ func RelayOpenAIStream(r io.Reader, w io.Writer, provider string) error {
 	return translateOpenAIStreamToAnthropicForProvider(r, w, provider)
 }
 
+// RelayOwnChatStream is RelayOpenAIStream for a chat stream that this gateway has
+// written itself, for an answer made of several model calls. One delta there can
+// be a whole answer, so a line may be as long as a block of the encoders behind it.
+func RelayOwnChatStream(r io.Reader, w io.Writer) error {
+	return translateChatStreamWithLines(r, w, "", standardChatStream, "", adapter.MaxSSEBlockBytes)
+}
+
 func translateOpenAIStreamToAnthropicForProvider(r io.Reader, w io.Writer, provider string) error {
 	return translateChatStream(r, w, provider, standardChatStream)
 }
@@ -93,6 +102,10 @@ func translateChatStream(r io.Reader, w io.Writer, provider string, policy chatS
 }
 
 func translateChatStreamForModel(r io.Reader, w io.Writer, provider string, policy chatStreamPolicy, native string) error {
+	return translateChatStreamWithLines(r, w, provider, policy, native, 1<<20)
+}
+
+func translateChatStreamWithLines(r io.Reader, w io.Writer, provider string, policy chatStreamPolicy, native string, maxLineBytes int) error {
 	invalid := func() error {
 		return &upstreamHTTPError{status: http.StatusBadGateway, body: "Invalid upstream chat completion stream"}
 	}
@@ -126,11 +139,14 @@ func translateChatStreamForModel(r io.Reader, w io.Writer, provider string, poli
 	subq := normalized == "subquadratic"
 	var confAIModelSeen bool
 	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 0, 64*1024), 1<<20)
+	scanner.Buffer(make([]byte, 0, 64*1024), maxLineBytes)
 
 	stopReason := "end_turn"
 	toolCalls := map[int]*openAIToolCallAccumulator{}
 	var toolOrder []int
+	studio := isGoogleGeminiProvider(provider)
+	var studioIndexes studioToolIndexes
+	firstCall := "" // its signature or ID
 	var usage *openAIStreamUsage
 	serviceTier := ""
 	thinkingStarted := false
@@ -197,6 +213,8 @@ func translateChatStreamForModel(r io.Reader, w io.Writer, provider string, poli
 							Name      string `json:"name"`
 							Arguments string `json:"arguments"`
 						} `json:"function"`
+						// Raw, because only Google's shape is known.
+						ExtraContent json.RawMessage `json:"extra_content"`
 					} `json:"tool_calls"`
 				} `json:"delta"`
 				FinishReason *string `json:"finish_reason"`
@@ -371,6 +389,17 @@ func translateChatStreamForModel(r io.Reader, w io.Writer, provider string, poli
 			}
 		}
 		for _, delta := range choice.Delta.ToolCalls {
+			if studio {
+				var finished int
+				delta.Index, finished = studioIndexes.resolve(delta.Index, delta.ID, delta.Function.Name)
+				if finished >= 0 {
+					// A Messages client expects a block to end before the next.
+					toolOrder = slices.DeleteFunc(toolOrder, func(index int) bool { return index == finished })
+					if err := writeAnthropicToolStop(w, finished); err != nil {
+						return err
+					}
+				}
+			}
 			call := toolCalls[delta.Index]
 			if strict && (delta.Index < 0 || (delta.Type != "" && delta.Type != "function") ||
 				(call == nil && (delta.ID == "" || delta.Function.Name == "")) ||
@@ -382,6 +411,17 @@ func translateChatStreamForModel(r io.Reader, w io.Writer, provider string, poli
 				id := delta.ID
 				if id == "" {
 					id = fmt.Sprintf("call_%d", delta.Index)
+				}
+				if studio {
+					signature := studioSignature(delta.ExtraContent)
+					if len(toolCalls) == 0 {
+						firstCall = cmp.Or(signature, delta.ID)
+					} else if delta.ID == "" {
+						id = geminiUnsignedCallID(delta.Index, firstCall)
+					}
+					if signature != "" {
+						id += geminiStudioSignatureDelimiter + signature
+					}
 				}
 				call = &openAIToolCallAccumulator{ID: id, Name: delta.Function.Name}
 				toolCalls[delta.Index] = call
@@ -445,7 +485,9 @@ func translateChatStreamForModel(r io.Reader, w io.Writer, provider string, poli
 	}
 	// A Maple worker can finish a named call with "stop".
 	// Only upgrade a validated call after authenticated EOF.
-	if policy == mapleToolStream && stopReason == "end_turn" && len(toolCalls) > 0 {
+	// AI Studio finishes every call that way. Nothing else counts there: not a
+	// stream that was cut off, nor a reason that we don't know.
+	if (policy == mapleToolStream || (studio && finishReason == "stop")) && stopReason == "end_turn" && len(toolCalls) > 0 {
 		stopReason = "tool_use"
 	}
 	if provider == "tencent" && (!sawDone || !sawFinish || usage == nil || usage.PromptTokens <= 0 || usage.CompletionTokens < 0) {
@@ -1014,7 +1056,8 @@ func safeProviderCitationURL(raw string) string {
 		return ""
 	}
 	parsed.User = nil
-	return truncateProviderMetadata(parsed.String(), 4096)
+	address := strings.TrimSpace(parsed.String())
+	return address[:min(len(address), 4096)] // to the byte: sources are told apart by it
 }
 
 func truncateProviderMetadata(value string, limit int) string {
@@ -1022,7 +1065,7 @@ func truncateProviderMetadata(value string, limit int) string {
 	if len(value) <= limit {
 		return value
 	}
-	return value[:limit]
+	return strings.ToValidUTF8(value[:limit], "") // no part of a character at the end
 }
 
 func mapOpenAIFinishReason(reason string) string {
