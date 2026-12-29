@@ -1,9 +1,10 @@
 {
   "schema": "tr.custody-accepted/1",
   "plane": "gcp",
-  "issued_at": 1798508761,
-  "expires_at": 1799718361,
+  "issued_at": 1798511379,
+  "expires_at": 1799720979,
   "image_digests": [
+    "sha256:70258b0561d0581cab0a6078d05eb39617d272d6edbd56977b5a96a010798dce",
     "sha256:7a44edfafb8f907a2824a9d3d7475c7db7ff1dee9b7d5f1f9213576de035cfb2"
   ]
 }
