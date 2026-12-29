@@ -33,11 +33,8 @@ func (s *geminiToolStream) write(w io.Writer, call geminiFunctionCall) error {
 			if s.first == "" {
 				s.first = call.Signature
 			}
-		} else if s.first != "" {
-			// Only the first of several parallel calls is signed. Without a
-			// mark of their own, the others would have the same ID in every
-			// turn, and Anthropic refuses a conversation that repeats an ID.
-			id += "_" + shortToolHash(s.first, 4)
+		} else {
+			id = geminiParallelCallID(s.index, s.first)
 		}
 		if err := writeAnthropicToolStart(w, s.index, id, call.Name); err != nil {
 			return err

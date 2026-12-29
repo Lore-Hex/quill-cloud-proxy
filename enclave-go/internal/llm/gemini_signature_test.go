@@ -374,6 +374,30 @@ func TestStudioParallelCallsAreSeparateBlocks(t *testing.T) {
 	}
 }
 
+// AI Studio may leave IDs out. Ours must not repeat in the next turn.
+func TestStudioCallsWithoutIDsDifferBetweenTurns(t *testing.T) {
+	seen := map[string]bool{}
+	for _, signature := range []string{"U0lH", "U0lI"} {
+		stream := `data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"type":"function","function":{"name":"f","arguments":"{}"},"extra_content":{"google":{"thought_signature":"` + signature + `"}}},{"index":0,"type":"function","function":{"name":"f","arguments":"{}"}}]}}]}` +
+			"\n\n" + `data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}` + "\n\ndata: [DONE]\n\n"
+		var native bytes.Buffer
+		if err := translateChatStreamForModel(strings.NewReader(stream), &native, "google-ai-studio", standardChatStream, "m"); err != nil {
+			t.Fatal(err)
+		}
+		for _, line := range strings.Split(native.String(), "\n") {
+			var event struct {
+				ContentBlock struct{ ID string } `json:"content_block"`
+			}
+			if data, ok := strings.CutPrefix(line, "data: "); ok && json.Unmarshal([]byte(data), &event) == nil && event.ContentBlock.ID != "" {
+				seen[event.ContentBlock.ID] = true
+			}
+		}
+	}
+	if len(seen) != 4 || !seen["call_0::gas::U0lH"] {
+		t.Fatalf("IDs of two turns with two calls each: %v", seen)
+	}
+}
+
 // Two IDs that differ only in their signature stay two IDs, with their results.
 func TestStudioKeepsSimilarIDsApart(t *testing.T) {
 	signed := "x" + geminiStudioSignatureDelimiter + "U0lH"
@@ -434,10 +458,11 @@ func TestForRouteKeepsSignaturesForGemini(t *testing.T) {
 		if !tc.signed {
 			want = plainToolID(want)
 		}
-		req := &qtypes.OpenAIChatRequest{Messages: []qtypes.OpenAIChatMessage{{Role: "tool", ToolCallID: "x::gas::U0lH"}}}
+		req := &qtypes.OpenAIChatRequest{Messages: []qtypes.OpenAIChatMessage{
+			{Role: "assistant", ToolCalls: []qtypes.OpenAIToolCall{{ID: "x::gas::U0lH"}}}, {Role: "tool", ToolCallID: "x::gas::U0lH"}}}
 		sent, _ := forRoute(req, nil, InvokeOptions{Provider: tc.provider, UpstreamModel: tc.model})
-		if got := sent.Messages[0].ToolCallID; got != want {
-			t.Errorf("%s on %s gets %q, want %q", tc.model, tc.provider, got, want)
+		if call, result := sent.Messages[0].ToolCalls[0].ID, sent.Messages[1].ToolCallID; call != want || result != want {
+			t.Errorf("%s on %s gets call %q and result %q, want %q", tc.model, tc.provider, call, result, want)
 		}
 	}
 }

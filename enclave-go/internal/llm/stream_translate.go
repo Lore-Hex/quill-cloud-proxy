@@ -145,6 +145,7 @@ func translateChatStreamWithLines(r io.Reader, w io.Writer, provider string, pol
 	var toolOrder []int
 	studio := isGoogleGeminiProvider(provider)
 	var studioIndexes studioToolIndexes
+	firstSignature := ""
 	var usage *openAIStreamUsage
 	serviceTier := ""
 	thinkingStarted := false
@@ -410,8 +411,16 @@ func translateChatStreamWithLines(r io.Reader, w io.Writer, provider string, pol
 				if id == "" {
 					id = fmt.Sprintf("call_%d", delta.Index)
 				}
-				if signature := studioSignature(delta.ExtraContent); studio && signature != "" {
-					id += geminiStudioSignatureDelimiter + signature
+				if studio {
+					signature := studioSignature(delta.ExtraContent)
+					if len(toolCalls) == 0 {
+						firstSignature = signature
+					} else if delta.ID == "" {
+						id = geminiParallelCallID(delta.Index, firstSignature)
+					}
+					if signature != "" {
+						id += geminiStudioSignatureDelimiter + signature
+					}
 				}
 				call = &openAIToolCallAccumulator{ID: id, Name: delta.Function.Name}
 				toolCalls[delta.Index] = call

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -1605,6 +1606,13 @@ func advisorContextLimitTokens(model string) int {
 func advisorEstimatedMessageTokens(messages []types.OpenAIChatMessage) int {
 	chars := 0
 	for _, message := range messages {
+		// A Gemini signature in a tool call ID isn't part of the conversation,
+		// and only Gemini gets it.
+		message.ToolCallID = types.PlainToolID(message.ToolCallID)
+		message.ToolCalls = slices.Clone(message.ToolCalls)
+		for i := range message.ToolCalls {
+			message.ToolCalls[i].ID = types.PlainToolID(message.ToolCalls[i].ID)
+		}
 		if encoded, err := json.Marshal(message); err == nil {
 			chars += len(encoded)
 		} else {
