@@ -157,7 +157,9 @@ func PrepareChatRequest(provider, upstreamModel string, req *qtypes.OpenAIChatRe
 		// The route is the tier: a tier the caller names does not change it.
 		reqBody.Model, reqBody.ServiceTier = upstreamID, qtypes.ServiceTierUltrafast
 	}
-	nativeResponses := ultrafast || useOpenAIResponses(provider, reqBody)
+	nativeResponses := useOpenAIResponses(provider, reqBody)
+	chatRules := ultrafast && !nativeResponses
+	nativeResponses = nativeResponses || ultrafast
 	if req != nil && req.Response != nil && req.Response.NativeCustom != nil {
 		if normalizeDirectProvider(provider) != "openai" || bool(req.Deidentify) || !nativeResponses || !qtypes.NativeCustomModel(reqBody.Model) {
 			return PreparedChatRequest{}, responsesInputError("native custom tool route")
@@ -167,7 +169,19 @@ func PrepareChatRequest(provider, upstreamModel string, req *qtypes.OpenAIChatRe
 	if nativeResponses {
 		// Chat normalization retains effort only. Responses also understands
 		// summary preferences; validate the original object in its wire builder.
-		if req != nil {
+		if chatRules {
+			// The plain model would answer this one on Chat Completions: read its
+			// reasoning controls as that route does, so both names take the same
+			// requests. Only Responses can also honor a summary preference.
+			if err := applyOpenAIChatReasoning(upstreamID, req, &reqBody); err != nil {
+				return PreparedChatRequest{}, err
+			}
+			if req != nil {
+				if values, ok := req.Reasoning.(map[string]any); ok && values["summary"] != nil {
+					reqBody.Reasoning = map[string]any{"summary": values["summary"]}
+				}
+			}
+		} else if req != nil {
 			reqBody.Reasoning = req.Reasoning
 		}
 		// Responses has no thinking field. The reasoning object above carries

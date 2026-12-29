@@ -87,3 +87,51 @@ func TestUltrafastStandardRouteIsUnchanged(t *testing.T) {
 		t.Fatalf("%+v %s %v", prepared, prepared.Bytes, err)
 	}
 }
+
+// A caller who moves from the plain model to its Ultrafast name keeps every
+// reasoning control that worked: the plain model answers these on Chat.
+func TestUltrafastTakesTheReasoningControlsOfThePlainModel(t *testing.T) {
+	for name, tc := range map[string]struct {
+		req             qtypes.OpenAIChatRequest
+		thinking        any
+		native          bool
+		effort, summary any
+		refused         bool
+	}{
+		"none":             {summary: "auto"},
+		"switch":           {req: qtypes.OpenAIChatRequest{Reasoning: true}, effort: "medium", summary: "auto"},
+		"enabled":          {req: qtypes.OpenAIChatRequest{Reasoning: map[string]any{"enabled": true}}, effort: "medium", summary: "auto"},
+		"effort":           {req: qtypes.OpenAIChatRequest{ReasoningEffort: "high"}, effort: "high", summary: "auto"},
+		"summary":          {req: qtypes.OpenAIChatRequest{Reasoning: map[string]any{"effort": "low", "summary": "detailed"}}, effort: "low", summary: "detailed"},
+		"adaptive message": {thinking: map[string]any{"type": "adaptive"}, native: true, summary: "auto"},
+		"off":              {req: qtypes.OpenAIChatRequest{Reasoning: map[string]any{"enabled": false}}, refused: true},
+		"budget":           {req: qtypes.OpenAIChatRequest{Reasoning: map[string]any{"max_tokens": float64(2000)}}, refused: true},
+	} {
+		for _, model := range []string{"gpt-6-astra", "gpt-6.2-astra"} {
+			prepare := func(upstream string) (PreparedChatRequest, error) {
+				req := tc.req
+				req.Model, req.Messages = "openai/"+upstream, []qtypes.OpenAIChatMessage{{Role: "user", Content: "hello"}}
+				body, err := adapter.ToAnthropic(&req, req.Model)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if tc.native {
+					body.NativeContent, body.Thinking = true, tc.thinking
+				}
+				return PrepareChatRequest("openai", upstream, &req, body, []ChatMessage{{Role: "user", Content: "hello"}}, ChatPreparationOptions{})
+			}
+			_, plain := prepare(model)
+			got, err := prepare(model + "-ultrafast")
+			if (plain != nil) != tc.refused || (err != nil) != tc.refused {
+				t.Fatalf("%s %s: plain=%v ultrafast=%v", name, model, plain, err)
+			}
+			if tc.refused {
+				continue
+			}
+			var wire struct{ Reasoning map[string]any }
+			if err := json.Unmarshal(got.Bytes, &wire); err != nil || wire.Reasoning["effort"] != tc.effort || wire.Reasoning["summary"] != tc.summary {
+				t.Fatalf("%s %s: %s %v", name, model, got.Bytes, err)
+			}
+		}
+	}
+}
