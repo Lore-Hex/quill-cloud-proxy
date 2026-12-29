@@ -230,7 +230,9 @@ func TestEveryKindOfAuthorizeTellsItsTime(t *testing.T) {
 }
 
 // TestEveryClientTellsItsTime, however it was made: the enclave's is made from
-// what it is started with.
+// what it is started with. Its transport waits for an answer longer than the
+// control plane may work for one, which is 20 seconds however much it is told:
+// one that gave up sooner would leave holds that nobody uses.
 func TestEveryClientTellsItsTime(t *testing.T) {
 	withoutAsyncSwitches(t)
 	const url, token = "http://127.0.0.1:1", "internal"
@@ -249,6 +251,11 @@ func TestEveryClientTellsItsTime(t *testing.T) {
 				t.Setenv(name, "")
 			}
 			client := makes(t)
+			const works = 20 * time.Second
+			transport, ok := client.httpc.Transport.(*http.Transport)
+			if !ok || transport.ResponseHeaderTimeout != 0 && transport.ResponseHeaderTimeout <= works {
+				t.Fatalf("the transport %T waits %v for an answer, want more than %v", client.httpc.Transport, transport.ResponseHeaderTimeout, works)
+			}
 			synctest.Test(t, func(t *testing.T) {
 				// Its own but for the network and the length of a pause.
 				plane := &timeLeftPlane{t: t, takes: []time.Duration{20 * time.Second, time.Second}}
