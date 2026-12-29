@@ -1,0 +1,83 @@
+HTTP/1.1 200 OK
+x-request-id: rlog_00000000000000000000000000000000
+request-id: rlog_00000000000000000000000000000000
+Access-Control-Allow-Origin: *
+Access-Control-Expose-Headers: X-Request-ID, Request-ID, Retry-After, X-Should-Retry, X-Inference-Receipt, X-TrustedRouter-Ignored-Parameters
+Transfer-Encoding: chunked
+Content-Type: text/event-stream
+Cache-Control: no-cache
+X-Accel-Buffering: no
+Connection: keep-alive
+
+6
+data: 
+101
+{"choices":[],"created":946684800,"id":"chatcmpl-00000000000000000000000000000000","model":"trustedrouter/synth","object":"chat.completion.chunk","trustedrouter":{"synth":{"event":"synth.started","preset":"","selection_strategy":"synthesize_non_refusals"}}}
+2
+
+
+
+6
+data: 
+f6
+{"choices":[],"created":946684800,"id":"chatcmpl-00000000000000000000000000000000","model":"trustedrouter/synth","object":"chat.completion.chunk","trustedrouter":{"synth":{"event":"panel.started","index":0,"model":"model/panel","stage":"panel"}}}
+2
+
+
+
+6
+data: 
+125
+{"choices":[],"created":946684800,"id":"chatcmpl-00000000000000000000000000000000","model":"trustedrouter/synth","object":"chat.completion.chunk","trustedrouter":{"synth":{"delta_type":"text_delta","event":"panel.text_delta","index":0,"model":"model/panel","stage":"panel","text":"this is "}}}
+2
+
+
+
+6
+data: 
+126
+{"choices":[],"created":946684800,"id":"chatcmpl-00000000000000000000000000000000","model":"trustedrouter/synth","object":"chat.completion.chunk","trustedrouter":{"synth":{"delta_type":"text_delta","event":"panel.text_delta","index":0,"model":"model/panel","stage":"panel","text":"an answer"}}}
+2
+
+
+
+6
+data: 
+23e
+{"choices":[],"created":946684800,"id":"chatcmpl-00000000000000000000000000000000","model":"trustedrouter/synth","object":"chat.completion.chunk","trustedrouter":{"synth":{"detail":{"cache_read_input_tokens":5,"cost_microdollars":60,"endpoint":"model/panel@public-provider/prepaid","finish_reason":"stop","generation_id":"gen","input_tokens":20,"model":"model/panel","output_tokens":40,"provider":"public-provider","reasoning_tokens":12,"route_type":"fusion.panel","visible_answer":"this is an answer"},"event":"panel.done","index":0,"model":"model/panel","stage":"panel"}}}
+2
+
+
+
+6
+data: 
+f6
+{"choices":[],"created":946684800,"id":"chatcmpl-00000000000000000000000000000000","model":"trustedrouter/synth","object":"chat.completion.chunk","trustedrouter":{"synth":{"event":"judge.started","index":0,"model":"model/judge","stage":"judge"}}}
+2
+
+
+
+6
+data: 
+149
+{"choices":[],"created":946684800,"id":"chatcmpl-00000000000000000000000000000000","model":"trustedrouter/synth","object":"chat.completion.chunk","trustedrouter":{"synth":{"error":"trustedrouter: /internal/gateway/authorize http 402: Insufficient credits","event":"judge.failed","index":0,"model":"model/judge","stage":"judge"}}}
+2
+
+
+
+6
+data: 
+118
+{"choices":[],"created":946684800,"id":"chatcmpl-00000000000000000000000000000000","model":"trustedrouter/synth","object":"chat.completion.chunk","trustedrouter":{"synth":{"error":"trustedrouter: /internal/gateway/authorize http 402: Insufficient credits","event":"synth.error"}}}
+2
+
+
+
+e
+data: [DONE]
+
+
+
+/internal/gateway/authorize 200 {"api_key_lookup_hash":"0000000000000000000000000000000000000000000000000000000000000000","estimated_input_tokens":39,"gateway_request_id":"rlog_00000000000000000000000000000000","idempotency_key":"chatcmpl-00000000000000000000000000000000:panel:0","invocation_nonce":"00000000000000000000000000000000","max_output_tokens":32768,"max_tokens":32768,"metadata":{"trustedrouter_fusion_model":"model/panel","trustedrouter_fusion_stage":"panel","trustedrouter_router":"trustedrouter/synth"},"model":"model/panel","provider":{"sort":"throughput"},"region":"","route_type":"fusion.panel","stream":false}
+/internal/gateway/authorize 402 {"api_key_lookup_hash":"0000000000000000000000000000000000000000000000000000000000000000","estimated_input_tokens":111,"gateway_request_id":"rlog_00000000000000000000000000000000","idempotency_key":"chatcmpl-00000000000000000000000000000000:judge:0","invocation_nonce":"00000000000000000000000000000000","max_output_tokens":32768,"max_tokens":32768,"metadata":{"trustedrouter_fusion_model":"model/judge","trustedrouter_fusion_stage":"judge","trustedrouter_router":"trustedrouter/synth"},"model":"model/judge","provider":{"sort":"throughput"},"region":"","route_type":"fusion.judge","stream":false}
+/internal/gateway/settle 200 {"actual_input_tokens":20,"actual_output_tokens":40,"app":"attested-gateway","authorization_id":"auth","cache_read_input_tokens":5,"elapsed_seconds":0.001,"finish_reason":"stop","gateway_request_id":"rlog_00000000000000000000000000000000","metadata":{"trustedrouter_fusion_model":"model/panel","trustedrouter_fusion_stage":"panel","trustedrouter_router":"trustedrouter/synth"},"reasoning_tokens":12,"request_id":"chatcmpl-00000000000000000000000000000000:panel:0","route_type":"fusion.panel","selected_endpoint":"model/panel@public-provider/prepaid","selected_model":"model/panel","status":"success","streamed":true,"usage_estimated":false}

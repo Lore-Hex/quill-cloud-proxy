@@ -1273,26 +1273,7 @@ func writeStreamingProviderErrorAs(w io.Writer, routeType, requestID, model stri
 		return writeErr
 	}
 	if routeType == "responses" {
-		payload := map[string]any{
-			"type": "response.failed",
-			"response": map[string]any{
-				"id":         requestID,
-				"object":     "response",
-				"created_at": time.Now().Unix(),
-				"model":      model,
-				"status":     "failed",
-				"error":      errBody,
-			},
-		}
-		encoded, marshalErr := json.Marshal(payload)
-		if marshalErr != nil {
-			return marshalErr
-		}
-		if _, writeErr := fmt.Fprintf(w, "event: response.failed\ndata: %s\n\n", encoded); writeErr != nil {
-			return writeErr
-		}
-		_, writeErr := io.WriteString(w, "data: [DONE]\n\n")
-		return writeErr
+		return writeResponseFailed(w, requestID, model, errBody)
 	}
 	payload := map[string]any{
 		"id": requestID, "object": "chat.completion.chunk", "model": model, "created": time.Now().Unix(),
@@ -1304,6 +1285,30 @@ func writeStreamingProviderErrorAs(w io.Writer, routeType, requestID, model stri
 		return marshalErr
 	}
 	if _, writeErr := fmt.Fprintf(w, "data: %s\n\n", encoded); writeErr != nil {
+		return writeErr
+	}
+	_, writeErr := io.WriteString(w, "data: [DONE]\n\n")
+	return writeErr
+}
+
+// writeResponseFailed ends a stream of /v1/responses that has no answer.
+func writeResponseFailed(w io.Writer, responseID, model string, errBody map[string]any) error {
+	payload := map[string]any{
+		"type": "response.failed",
+		"response": map[string]any{
+			"id":         responseID,
+			"object":     "response",
+			"created_at": time.Now().Unix(),
+			"model":      model,
+			"status":     "failed",
+			"error":      errBody,
+		},
+	}
+	encoded, marshalErr := json.Marshal(payload)
+	if marshalErr != nil {
+		return marshalErr
+	}
+	if _, writeErr := fmt.Fprintf(w, "event: response.failed\ndata: %s\n\n", encoded); writeErr != nil {
 		return writeErr
 	}
 	_, writeErr := io.WriteString(w, "data: [DONE]\n\n")

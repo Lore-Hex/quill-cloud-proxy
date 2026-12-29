@@ -43,6 +43,8 @@ func PrepareChatRequest(provider, upstreamModel string, req *qtypes.OpenAIChatRe
 	if strings.TrimSpace(upstreamID) == "" {
 		return PreparedChatRequest{}, fmt.Errorf("llm/%s: missing authorized upstream model", provider)
 	}
+	// From here on the request is built for the model OpenAI knows.
+	upstreamID, ultrafast := openAIUltrafastBase(provider, upstreamID)
 	if err := validateKimiReasoningEffort(provider, req, upstreamID); err != nil {
 		return PreparedChatRequest{}, err
 	}
@@ -151,7 +153,13 @@ func PrepareChatRequest(provider, upstreamModel string, req *qtypes.OpenAIChatRe
 	var err error
 	var payload any = reqBody
 	path := directChatCompletionsPath(provider)
+	if ultrafast {
+		// The route is the tier: a tier the caller names does not change it.
+		reqBody.Model, reqBody.ServiceTier = upstreamID, qtypes.ServiceTierUltrafast
+	}
 	nativeResponses := useOpenAIResponses(provider, reqBody)
+	chatRules := ultrafast && !nativeResponses
+	nativeResponses = nativeResponses || ultrafast
 	if req != nil && req.Response != nil && req.Response.NativeCustom != nil {
 		if normalizeDirectProvider(provider) != "openai" || bool(req.Deidentify) || !nativeResponses || !qtypes.NativeCustomModel(reqBody.Model) {
 			return PreparedChatRequest{}, responsesInputError("native custom tool route")
@@ -161,16 +169,46 @@ func PrepareChatRequest(provider, upstreamModel string, req *qtypes.OpenAIChatRe
 	if nativeResponses {
 		// Chat normalization retains effort only. Responses also understands
 		// summary preferences; validate the original object in its wire builder.
-		if req != nil {
+		if chatRules {
+			// The plain model would answer this one on Chat Completions: read its
+			// reasoning controls as that route does, so both names take the same
+			// requests and get the same answer.
+			if err := applyOpenAIChatReasoning(upstreamID, req, &reqBody); err != nil {
+				return PreparedChatRequest{}, err
+			}
+			dropUnsetChatOptions(&reqBody)
+		} else if req != nil {
 			reqBody.Reasoning = req.Reasoning
 		}
 		// Responses has no thinking field. The reasoning object above carries
 		// the switch; a native thinking configuration still fails closed.
 		dropSynthesizedThinkingBudget(body, &reqBody)
-		payload, err = buildOpenAIResponsesRequest(reqBody)
+		var cacheOptions map[string]any
+		if chatRules {
+			// Both APIs take these, but only Responses sells a 12-hour write,
+			// at a price that is not charged here.
+			cacheOptions, reqBody.PromptCacheOptions = reqBody.PromptCacheOptions, nil
+			if ttl, set := cacheOptions["ttl"]; set && ttl != "30m" {
+				return PreparedChatRequest{}, responsesInputError("prompt_cache_options.ttl")
+			}
+		}
+		wire, err := buildOpenAIResponsesRequest(reqBody)
 		if err != nil {
 			return PreparedChatRequest{}, err
 		}
+		if chatRules {
+			if len(cacheOptions) != 0 {
+				wire["prompt_cache_options"] = cacheOptions
+			}
+			// Chat Completions returns no reasoning summary.
+			if reasoning, ok := wire["reasoning"].(map[string]any); ok {
+				delete(reasoning, "summary")
+				if len(reasoning) == 0 {
+					delete(wire, "reasoning")
+				}
+			}
+		}
+		payload = wire
 		path = "/responses"
 	} else if normalizeDirectProvider(provider) == "openai" {
 		if err := applyOpenAIChatReasoning(upstreamID, req, &reqBody); err != nil {

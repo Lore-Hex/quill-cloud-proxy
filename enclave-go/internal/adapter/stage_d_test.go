@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -198,6 +199,56 @@ func TestStageDToolArgumentsAreSlicedBeforeEncoding(t *testing.T) {
 	}
 	if !strings.Contains(output.String(), `"name":"lookup"`) {
 		t.Fatal("cohort arguments.done omitted function name")
+	}
+}
+
+// A long delta goes out in many slices, but what went out of it is put together once,
+// also if the stream ends in the middle of it.
+func TestLongDeltasOfResponsesArePutTogetherOnce(t *testing.T) {
+	const long = 1 << 20
+	thoughts, arguments := strings.Repeat("t", long), strings.Repeat("a", long)
+	provider := strings.Join([]string{
+		`event: content_block_start`, `data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}`, "",
+		`event: content_block_delta`, `data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"` + thoughts + `"}}`, "",
+		`event: content_block_start`, `data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"call_1","name":"lookup"}}`, "",
+		`event: content_block_delta`, `data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"` + arguments + `"}}`, "",
+		`event: content_block_stop`, `data: {"type":"content_block_stop","index":1}`, "",
+		`event: message_stop`, `data: {"type":"message_stop"}`, "", "",
+	}, "\n")
+	for _, tt := range []struct {
+		ends                string // in the third slice of this delta
+		thoughts, arguments int
+	}{{"", long, long}, {"thinking_delta", 2 * MaxMeterSliceBytes, 0}, {"input_json_delta", long, 2 * MaxMeterSliceBytes}} {
+		slices := 0
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		result, err := TransformResponsesStreamControlled(strings.NewReader(provider), io.Discard, "resp_long", "model", 1, nil, nil, nil, &StreamControl{
+			BeforeSlice: func(delta StreamDelta) error {
+				if delta.Type == tt.ends {
+					if slices++; slices == 3 {
+						return &ControlledTermination{FinishReason: "length", TRFinishReason: "cap_reached"}
+					}
+				}
+				return nil
+			},
+		})
+		runtime.ReadMemStats(&after)
+		if err != nil {
+			t.Fatal(err)
+		}
+		called := ""
+		if len(result.ToolCalls) > 0 {
+			called = result.ToolCalls[0].Arguments
+		}
+		if JoinThinking(result.Thinking) != thoughts[:tt.thoughts] || called != arguments[:tt.arguments] {
+			t.Errorf("ends in %q: %d bytes of the thoughts and %d of the arguments", tt.ends, len(JoinThinking(result.Thinking)), len(called))
+		}
+		// To copy what there is for every slice would take 2 GB for each of the two.
+		if used := (after.TotalAlloc - before.TotalAlloc) >> 20; used > 512 {
+			t.Errorf("ends in %q: it took %d MB", tt.ends, used)
+		} else {
+			t.Logf("ends in %q: it took %d MB", tt.ends, used)
+		}
 	}
 }
 

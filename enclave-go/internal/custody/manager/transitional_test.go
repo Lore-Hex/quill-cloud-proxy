@@ -146,8 +146,8 @@ func TestRotationRefusedUnderTransitionalListThenSucceeds(t *testing.T) {
 			t.Fatalf("manager still holds single-image list before rotation: digests=%v", accepted.Digests())
 		}
 
-		// Advance into the final 24 hours of the seal window so rotation is due.
-		clock.Jump(6*24*time.Hour + time.Minute)
+		// Advance into the final 4 days of the seal window so rotation is due.
+		clock.Jump(3*24*time.Hour + time.Minute)
 		time.Sleep(32 * time.Minute)
 		synctest.Wait()
 

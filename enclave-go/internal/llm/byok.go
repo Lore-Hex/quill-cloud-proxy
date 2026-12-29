@@ -39,6 +39,7 @@ func invokeBYOKStreaming(
 	if strings.TrimSpace(options.ProviderAPIKey) == "" {
 		return false, nil
 	}
+	req, body = forRoute(req, body, options)
 	provider := normalizeDirectProvider(options.Provider)
 	switch {
 	case provider == "anthropic":
@@ -575,6 +576,9 @@ func buildOpenAICompatibleRequest(
 	}
 	applyFireworksReasoningContract(provider, upstreamID, req, body, &reqBody)
 	applyGeminiParameterContract(provider, upstreamID, &reqBody)
+	if isGoogleGeminiProvider(provider) {
+		reqBody.Messages = studioToolCalls(upstreamID, msgs)
+	}
 	applyMistral5ParameterContract(provider, upstreamID, req, body, &reqBody)
 	applyRiverReasoningContract(provider, upstreamID, req, body, &reqBody)
 	applySubquadraticParameterContract(provider, req, body, &reqBody)
@@ -801,9 +805,6 @@ func anthropicUpstreamMessages(
 	ctx context.Context,
 	body *qtypes.AnthropicMessagesRequest,
 ) ([]qtypes.AnthropicMessage, error) {
-	if body.NativeContent {
-		return body.Messages, nil
-	}
 	return anthropicMessagesWithFetchedImages(ctx, body)
 }
 

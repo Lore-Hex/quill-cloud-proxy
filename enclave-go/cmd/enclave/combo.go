@@ -68,7 +68,7 @@ func serveSelectorNonStreaming(
 	requestLogID string,
 ) {
 	requestStarted := time.Now()
-	requestID := newRequestID()
+	requestID := newOrchestrationID(req)
 	panel, err := runFusionPanel(ctx, br, req, config, trGateway, secretCache, bearer, requestID, requestLogID)
 	if err != nil {
 		writeFusionError(ctx, conn, trGateway, err)
@@ -85,16 +85,15 @@ func serveSelectorNonStreaming(
 	var body bytes.Buffer
 	if err := writeFusionChatCompletionResponse(
 		&body,
+		req,
 		requestID,
 		responseModel,
-		selected.Result.Text,
+		selected.Result,
 		adapter.JoinThinking(selected.Result.Thinking),
-		selected.Result.ToolCalls,
 		totalIn,
 		totalOut,
 		fusionAggregateStreamUsage(totalIn, totalOut, panel, selectorAttempts),
 		time.Now().Unix(),
-		selected.Result.FinishReason,
 		details,
 	); err != nil {
 		writeSpentError(conn, 500, "selector response encoding error")
@@ -121,12 +120,12 @@ func serveSelectorStreaming(
 	originalInput any,
 	requestLogID string,
 ) {
-	requestID := newRequestID()
+	requestID := newOrchestrationID(req)
 	created := time.Now().Unix()
 	if err := writeResponseHead(conn, 200, "text/event-stream"); err != nil {
 		return
 	}
-	chunkW := newChunkedWriter(conn)
+	chunkW := newOrchestrationStream(ctx, conn, req, requestID)
 	defer chunkW.Close()
 	statsW := newStreamStatsWriter(chunkW)
 	_ = writeFusionStreamEvent(statsW, requestID, req.Model, created, map[string]any{
@@ -137,12 +136,16 @@ func serveSelectorStreaming(
 	})
 	panel, err := runFusionPanel(ctx, br, req, config, trGateway, secretCache, bearer, requestID, requestLogID)
 	if err != nil {
-		_ = writeFusionStreamError(statsW, requestID, req.Model, created, err)
+		if !failOrchestration(chunkW, err, false) {
+			_ = writeFusionStreamError(statsW, requestID, req.Model, created, err)
+		}
 		return
 	}
 	selected, selectorAttempts, decision, err := runSelectorDecision(ctx, br, req, config, selectorModels, panel, trGateway, secretCache, bearer, requestID, requestLogID)
 	if err != nil {
-		_ = writeFusionStreamError(statsW, requestID, req.Model, created, err)
+		if !failOrchestration(chunkW, err, false) {
+			_ = writeFusionStreamError(statsW, requestID, req.Model, created, err)
+		}
 		return
 	}
 	_ = writeFusionStreamEvent(statsW, requestID, req.Model, created, map[string]any{
@@ -152,17 +155,13 @@ func serveSelectorStreaming(
 		"selected": fusionCallDetails(selected),
 	})
 	responseModel := orchestrationStepResponseModel(req, selected, selected.Model)
-	if len(selected.Result.ToolCalls) > 0 {
-		if err := writeFusionStreamToolCalls(statsW, requestID, responseModel, created, selected.Result.ToolCalls); err != nil {
-			return
-		}
-	} else if selected.Result.Text != "" {
-		_ = writeFusionStreamDelta(statsW, requestID, responseModel, created, map[string]any{"content": selected.Result.Text}, "")
+	if err := writeFusionStreamAnswer(statsW, req, requestID, responseModel, created, selected.Result); err != nil {
+		return
 	}
 	if err := writeFusionStreamDelta(statsW, requestID, responseModel, created, map[string]any{}, fusionFinishReason(selected.Result)); err != nil {
 		return
 	}
-	if chatIncludeUsage(req) {
+	if chatIncludeUsage(req) || answersResponses(req) {
 		totalIn, totalOut := fusionUsageTotals(panel, selectorAttempts)
 		selected.InputTokens = totalIn
 		selected.OutputTokens = totalOut
@@ -329,7 +328,7 @@ func serveMapReduceNonStreaming(
 	requestLogID string,
 ) {
 	requestStarted := time.Now()
-	requestID := newRequestID()
+	requestID := newOrchestrationID(req)
 	result, details, err := runMapReduce(ctx, br, req, config, trGateway, secretCache, bearer, originalInput, requestID, requestLogID)
 	if err != nil {
 		writeFusionError(ctx, conn, trGateway, err)
@@ -341,16 +340,15 @@ func serveMapReduceNonStreaming(
 	var body bytes.Buffer
 	if err := writeFusionChatCompletionResponse(
 		&body,
+		req,
 		requestID,
 		responseModel,
-		result.Result.Text,
+		result.Result,
 		adapter.JoinThinking(result.Result.Thinking),
-		result.Result.ToolCalls,
 		totalIn,
 		totalOut,
 		fusionAggregateStreamUsage(totalIn, totalOut, details.MapperAttempts, details.Parts, details.ReducerAttempts),
 		time.Now().Unix(),
-		result.Result.FinishReason,
 		responseDetails,
 	); err != nil {
 		writeSpentError(conn, 500, "mapreduce response encoding error")
@@ -375,12 +373,12 @@ func serveMapReduceStreaming(
 	originalInput any,
 	requestLogID string,
 ) {
-	requestID := newRequestID()
+	requestID := newOrchestrationID(req)
 	created := time.Now().Unix()
 	if err := writeResponseHead(conn, 200, "text/event-stream"); err != nil {
 		return
 	}
-	chunkW := newChunkedWriter(conn)
+	chunkW := newOrchestrationStream(ctx, conn, req, requestID)
 	defer chunkW.Close()
 	statsW := newStreamStatsWriter(chunkW)
 	_ = writeFusionStreamEvent(statsW, requestID, req.Model, created, map[string]any{
@@ -390,7 +388,9 @@ func serveMapReduceStreaming(
 	})
 	result, details, err := runMapReduce(ctx, br, req, config, trGateway, secretCache, bearer, originalInput, requestID, requestLogID)
 	if err != nil {
-		_ = writeFusionStreamError(statsW, requestID, req.Model, created, err)
+		if !failOrchestration(chunkW, err, false) {
+			_ = writeFusionStreamError(statsW, requestID, req.Model, created, err)
+		}
 		return
 	}
 	_ = writeFusionStreamEvent(statsW, requestID, req.Model, created, map[string]any{
@@ -399,17 +399,13 @@ func serveMapReduceStreaming(
 		"details": mapReduceResponseDetails(config, details, result, orchestrationStepResponseModel(req, result, result.Model)),
 	})
 	responseModel := orchestrationStepResponseModel(req, result, result.Model)
-	if len(result.Result.ToolCalls) > 0 {
-		if err := writeFusionStreamToolCalls(statsW, requestID, responseModel, created, result.Result.ToolCalls); err != nil {
-			return
-		}
-	} else if result.Result.Text != "" {
-		_ = writeFusionStreamDelta(statsW, requestID, responseModel, created, map[string]any{"content": result.Result.Text}, "")
+	if err := writeFusionStreamAnswer(statsW, req, requestID, responseModel, created, result.Result); err != nil {
+		return
 	}
 	if err := writeFusionStreamDelta(statsW, requestID, responseModel, created, map[string]any{}, fusionFinishReason(result.Result)); err != nil {
 		return
 	}
-	if chatIncludeUsage(req) {
+	if chatIncludeUsage(req) || answersResponses(req) {
 		totalIn, totalOut := mapReduceUsageTotals(details)
 		result.InputTokens = totalIn
 		result.OutputTokens = totalOut

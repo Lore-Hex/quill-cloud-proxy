@@ -12,6 +12,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 )
 
 const (
@@ -401,6 +403,12 @@ func nativeRetentionAllowed(job job, requests []Request) bool {
 		if json.Unmarshal(request.Body, &body) != nil || len(body.Models) > 0 ||
 			strings.Contains(body.Model, ":") {
 			return false
+		}
+		for _, model := range []string{job.Model, body.Model} {
+			if _, ultrafast := types.OpenAIUltrafastBase(model); ultrafast {
+				// OpenAI's Batch API has no Ultrafast tier.
+				return false
+			}
 		}
 		if rawTools, present := rawBody["tools"]; present {
 			var tools []struct {

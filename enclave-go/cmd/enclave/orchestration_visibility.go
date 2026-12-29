@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"net/http"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
@@ -107,6 +108,50 @@ func markHiddenUpstreamError(err error, authorization *trustedrouter.Authorizati
 		return err
 	}
 	return &hiddenUpstreamError{err: err, model: model}
+}
+
+// hiddenPresetFailure is the status and the message for the failure of a preset
+// that hides its models. It gives a reason only if the caller may not call any
+// model, or if the time is up: the text of any other failure may name a model.
+func hiddenPresetFailure(err error) (status int, message string) {
+	if errors.Is(err, errAdvisorDeadline) {
+		return errAdvisorDeadline.Status, errAdvisorDeadline.Message
+	}
+	status, message = statusFromControlPlaneError(err), "model request failed"
+	var refusal *trustedrouter.ControlPlaneError
+	if errors.As(err, &refusal) && refusesCaller(refusal) {
+		message = messageFromControlPlaneError(err, message)
+	}
+	return status, message
+}
+
+// refusesCaller reports whether the control plane refused a call for the caller's
+// key, credits or workspace. The text of such a refusal names no model.
+func refusesCaller(refusal *trustedrouter.ControlPlaneError) bool {
+	switch refusal.StatusCode {
+	case http.StatusUnauthorized, http.StatusPaymentRequired:
+		return true
+	}
+	switch refusal.Type { // "provider_rate_limited" is about a provider
+	case "insufficient_scope", "key_window_limit_exceeded", "rate_limited":
+		return true
+	}
+	switch refusal.Message {
+	case "billing_paused", "Workspace billing is paused", "Workspace is unavailable", "API key is unavailable":
+		return true
+	}
+	return false
+}
+
+// providerFailed reports whether err is the failure of a provider in a run, or says
+// that no provider may be asked for now. The other failures of a run's call are the
+// router's own, or those of the control plane, which may refuse a call or its bill,
+// or give no reply.
+func providerFailed(err error) bool {
+	var call *orchestrationCallError
+	var refunded *fusionRefundedProviderError
+	_, paused := providerCircuitOpenFrom(err)
+	return paused || errors.As(err, &call) || errors.As(err, &refunded)
 }
 
 func errorHidesUpstream(err error) bool {

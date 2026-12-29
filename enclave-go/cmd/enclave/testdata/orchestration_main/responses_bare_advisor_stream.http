@@ -1,0 +1,11 @@
+HTTP/1.1 400 Bad Request
+x-request-id: rlog_00000000000000000000000000000000
+request-id: rlog_00000000000000000000000000000000
+Access-Control-Allow-Origin: *
+Access-Control-Expose-Headers: X-Request-ID, Request-ID, Retry-After, X-Should-Retry, X-Inference-Receipt, X-TrustedRouter-Ignored-Parameters
+Content-Type: application/json
+Content-Length: 220
+Connection: keep-alive
+
+{"error":{"code":"invalid_request","message":"trustedrouter/advisor requires explicit worker_models and advisor_models; use trustedrouter/socrates-1.0 or another named model for a preset","source":"router","status":400}}
+/internal/gateway/validate 200 {"api_key_lookup_hash":"0000000000000000000000000000000000000000000000000000000000000000","route_type":"/v1/responses"}

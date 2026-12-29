@@ -1,0 +1,13 @@
+HTTP/1.1 429 Too Many Requests
+x-request-id: rlog_00000000000000000000000000000000
+request-id: rlog_00000000000000000000000000000000
+Access-Control-Allow-Origin: *
+Access-Control-Expose-Headers: X-Request-ID, Request-ID, Retry-After, X-Should-Retry, X-Inference-Receipt, X-TrustedRouter-Ignored-Parameters
+Content-Type: application/json
+Content-Length: 97
+Connection: keep-alive
+
+{"error":{"code":"rate_limit_exceeded","message":"fusion failed","source":"router","status":429}}
+/internal/gateway/authorize 200 {"api_key_lookup_hash":"0000000000000000000000000000000000000000000000000000000000000000","estimated_input_tokens":80,"gateway_request_id":"rlog_00000000000000000000000000000000","idempotency_key":"chatcmpl-00000000000000000000000000000000:mapreduce:mapper:0","invocation_nonce":"00000000000000000000000000000000","max_output_tokens":32768,"max_tokens":32768,"metadata":{"trustedrouter_fusion_model":"model/mapper","trustedrouter_fusion_stage":"mapreduce.mapper","trustedrouter_router":"trustedrouter/synth"},"model":"model/mapper","provider":{"sort":"throughput"},"region":"","route_type":"fusion.mapreduce.mapper","stream":false}
+/internal/gateway/refund 200 {"app":"attested-gateway","authorization_id":"auth","elapsed_seconds":0.001,"error_status":502,"error_type":"provider_error","gateway_request_id":"rlog_00000000000000000000000000000000","metadata":{"trustedrouter_fusion_model":"model/mapper","trustedrouter_fusion_stage":"mapreduce.mapper","trustedrouter_router":"trustedrouter/synth"},"route_type":"fusion.mapreduce.mapper","selected_endpoint":"model/mapper@public-provider/prepaid","selected_model":"model/mapper","streamed":true}
+/internal/gateway/validate 200 {"api_key_lookup_hash":"0000000000000000000000000000000000000000000000000000000000000000","route_type":"/v1/chat/completions"}

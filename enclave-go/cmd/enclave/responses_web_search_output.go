@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -28,6 +27,7 @@ func serveResponsesWebSearchJSON(
 	text, annotations := ensureWebSearchCitations(outcome.Final.Result.Text, outcome.WebCalls, responseTextConfig(req))
 	req.Response.WebSearchCalls = outcome.WebCalls
 	req.Response.OutputAnnotations = annotations
+	setWebSearchServiceTier(req, outcome.Final)
 	var body bytes.Buffer
 	if err := adapter.WriteResponsesResponse(
 		&body,
@@ -52,6 +52,25 @@ func serveResponsesWebSearchJSON(
 		return
 	}
 	writeJSONResponse(conn, http.StatusOK, annotated)
+}
+
+// setWebSearchServiceTier reports the tier that served, in place of the one the
+// caller asked for, when the caller named an Ultrafast model or a public one
+// served. Another provider's own word for a tier is never repeated, and a
+// hidden route never says Ultrafast: only OpenAI has it.
+func setWebSearchServiceTier(req *types.OpenAIChatRequest, final fusionCallResult) {
+	usage, hidden := final.Result.Usage, hidesUpstreamIdentity(final.publicAuthorization())
+	_, named := types.OpenAIUltrafastBase(req.Model)
+	if usage == nil || !named && (hidden || !types.OpenAIUltrafastEndpoint(final.Endpoint)) {
+		return
+	}
+	tier := adapter.NeutralServiceTier(usage.ServiceTier, false)
+	if !hidden && strings.EqualFold(usage.ServiceTier, types.ServiceTierUltrafast) {
+		tier = types.ServiceTierUltrafast
+	}
+	if tier != "" {
+		req.Response.ActualServiceTier = tier
+	}
 }
 
 func annotateResponsesWebSearchUsage(body []byte, outcome responsesWebSearchOutcome) ([]byte, error) {
@@ -436,6 +455,7 @@ func (emitter *responsesWebSearchEmitter) Finish(outcome responsesWebSearchOutco
 	text, annotations := ensureWebSearchCitations(outcome.Final.Result.Text, outcome.WebCalls, responseTextConfig(emitter.req))
 	emitter.req.Response.WebSearchCalls = outcome.WebCalls
 	emitter.req.Response.OutputAnnotations = annotations
+	setWebSearchServiceTier(emitter.req, outcome.Final)
 	completed := adapter.BuildResponsesObject(
 		emitter.responseID, emitter.model, text, outcome.Final.Result.ToolCalls,
 		outcome.InputTokens, outcome.OutputTokens, outcome.CachedTokens, outcome.ReasoningTokens,
@@ -495,7 +515,7 @@ func responseFunctionCallStreamingItem(responseID string, index int, call types.
 		callID = id
 	}
 	name, namespace := adapter.ResponseFunctionCallName(call.Name, meta)
-	item := map[string]any{"id": id, "type": "function_call", "status": "completed", "call_id": callID, "name": name, "arguments": call.Arguments}
+	item := map[string]any{"id": types.PlainToolID(id), "type": "function_call", "status": "completed", "call_id": callID, "name": name, "arguments": call.Arguments}
 	if namespace != "" {
 		item["namespace"] = namespace
 	}
@@ -518,13 +538,7 @@ func annotateResponsesWebSearchObject(payload map[string]any, outcome responsesW
 }
 
 func (emitter *responsesWebSearchEmitter) Fail(err error) error {
-	status, message := upstreamErrorResponse(err)
-	var adapterErr *adapter.AdapterError
-	if errors.As(err, &adapterErr) {
-		status, message = adapterErr.Status, adapterErr.Message
-	}
-	// A planner or final call on a hidden route may name what served it.
-	message = publicOrchestrationErrorMessage(message, err)
+	status, message := webSearchStreamError(err)
 	failed := adapter.BuildResponsesObject(
 		emitter.responseID, emitter.model, "", nil, 0, 0, 0, 0,
 		emitter.created, "failed", responseTextConfig(emitter.req), emitter.req.Response,
