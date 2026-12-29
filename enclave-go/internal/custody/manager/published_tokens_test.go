@@ -216,7 +216,7 @@ func TestPublishedAnswerLifecycle(t *testing.T) {
 			digest := testDigest("v1")
 			lists.publish(digest)
 
-			// Set draining so the node does not create a replacement epoch at 6d/42d.
+			// Set draining so the node does not create a replacement epoch at 3d/42d.
 			node := startNodeWithClock(t, context.Background(), store, launcher, lists, vclock.Now, "exp", digest, "us-central1-a", nil)
 			defer node.stop()
 			synctest.Wait()

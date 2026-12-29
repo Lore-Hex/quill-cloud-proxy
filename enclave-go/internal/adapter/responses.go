@@ -2786,7 +2786,7 @@ func truncateString(value string, max int) string {
 	if len(value) <= max {
 		return value
 	}
-	return value[:max]
+	return strings.ToValidUTF8(value[:max], "") // no part of a character at the end
 }
 
 func chatToolFromResponsesTool(tool any) (map[string]any, error) {

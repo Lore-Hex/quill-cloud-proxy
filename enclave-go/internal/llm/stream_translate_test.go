@@ -779,3 +779,34 @@ func TestTranslateOpenAIStreamSurfacesNonStandardCacheFields(t *testing.T) {
 		})
 	}
 }
+
+// What a source says has a limit. No character is broken at it.
+func TestLongSourceTextsEndWithAWholeCharacter(t *testing.T) {
+	long := strings.Repeat("語", 3000) // of three bytes
+	results := mergeProviderSearchResults(nil, []qtypes.ProviderSearchResult{{
+		URL: "https://example.com/", Title: long, Date: long, LastUpdated: long, Snippet: long, Source: long,
+	}})
+	if len(results) != 1 {
+		t.Fatalf("results = %#v", results)
+	}
+	for limit, texts := range map[int][]string{
+		64: {results[0].Source}, 128: {results[0].Date, results[0].LastUpdated}, 512: {results[0].Title}, 8192: {results[0].Snippet},
+	} {
+		for _, text := range texts {
+			if text != long[:limit/3*3] {
+				t.Errorf("limit %d gives %d bytes that end with %q", limit, len(text), text[len(text)-3:])
+			}
+		}
+	}
+}
+
+// An address is cut, too, but to the byte: two sources stay two if theirs differ up to
+// the limit.
+func TestSourcesWithLongAddressesStayApart(t *testing.T) {
+	first := "https://example.com/?q=" + strings.Repeat("a", 4072) // a byte less than the limit
+	citations := mergeProviderCitations([]string{first + "語"}, []string{first, "https://example.org/"})
+	results := mergeProviderSearchResults(nil, []qtypes.ProviderSearchResult{{URL: first + "語"}, {URL: first}})
+	if len(citations) != 3 || len(citations[0]) != 4096 || citations[1] != first || citations[2] != "https://example.org/" || len(results) != 2 || len(results[0].URL) != 4096 || results[1].URL != first {
+		t.Fatalf("%d citations and %d results", len(citations), len(results))
+	}
+}

@@ -55,9 +55,9 @@ Why these limits:
   hours to spare, as for a managed job. A summary that is made after H leaves less
   time for reading, and possibly none. A longer life needs a shorter time for
   reading or another rule of the store, and has to be worked out again.
-- The longer rotation margin of step 3 ("Epochs", 72 hours) is needed for orders
-  of about 28 days. The check at the create, that H is at least seven days before
-  the epoch's `open_not_after`, stays and is made with this H.
+- Orders of about 28 days would also need a rotation margin of more than a day
+  (step 3, "Epochs"). It is four days. The check at the create, that H is at least
+  seven days before the epoch's `open_not_after`, stays and is made with this H.
 
 **The numbers fit the signed summary**, whose integers end at 2^53. The sum of
 the input bounds and the sum of the output caps of a create's requests are each at

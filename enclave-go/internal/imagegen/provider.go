@@ -1230,7 +1230,7 @@ func decodeProviderError(status int, body []byte) error {
 		message = strings.TrimSpace(decoded.Error.Message)
 	}
 	if len(message) > 512 {
-		message = message[:512]
+		message = strings.ToValidUTF8(message[:512], "") // no part of a character at the end
 	}
 	message = strings.NewReplacer("\r", " ", "\n", " ").Replace(message)
 	return &ProviderError{StatusCode: status, Message: message}

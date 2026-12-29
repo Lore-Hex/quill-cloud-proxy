@@ -1026,7 +1026,8 @@ func safeProviderCitationURL(raw string) string {
 		return ""
 	}
 	parsed.User = nil
-	return truncateProviderMetadata(parsed.String(), 4096)
+	address := strings.TrimSpace(parsed.String())
+	return address[:min(len(address), 4096)] // to the byte: sources are told apart by it
 }
 
 func truncateProviderMetadata(value string, limit int) string {
@@ -1034,7 +1035,7 @@ func truncateProviderMetadata(value string, limit int) string {
 	if len(value) <= limit {
 		return value
 	}
-	return value[:limit]
+	return strings.ToValidUTF8(value[:limit], "") // no part of a character at the end
 }
 
 func mapOpenAIFinishReason(reason string) string {
