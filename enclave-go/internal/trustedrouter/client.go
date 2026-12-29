@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -32,6 +33,13 @@ import (
 )
 
 const internalTokenHeader = "x-trustedrouter-internal-token"
+
+// timeLeftHeader tells the control plane how many milliseconds an authorize's
+// caller goes on waiting, counted from the moment this try is sent. All tries
+// share one budget, so a second try has less than the control plane's own
+// limit; a hold that it made after this client had given up would belong to no
+// request and stay until it expires.
+const timeLeftHeader = "X-TR-Time-Left-Ms"
 
 const trustedSyntheticApp = "TrustedRouter Synthetic"
 
@@ -1972,6 +1980,9 @@ func (c *Client) postToControlPlaneWithBootAuth(
 		if path == "/internal/gateway/authorize" {
 			if allowed := videoAllowedProviders(ctx); allowed != nil && !sealedRequest(ctx, nil) {
 				req.Header.Set("X-Quill-Video-Allowed-Providers", strings.Join(allowed, ","))
+			}
+			if deadline, ok := ctx.Deadline(); ok {
+				req.Header.Set(timeLeftHeader, strconv.FormatInt(max(0, time.Until(deadline).Milliseconds()), 10))
 			}
 			requesttiming.FromContext(ctx).AuthorizeAttempt(req.URL.String())
 		}
