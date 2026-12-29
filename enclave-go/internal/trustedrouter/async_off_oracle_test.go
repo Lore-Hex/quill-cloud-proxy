@@ -28,6 +28,7 @@ func TestAsyncOffFrozenMainTranscripts(t *testing.T) {
 					body, _ := io.ReadAll(r.Body)
 					headers := r.Header.Clone()
 					headers.Del("Content-Length")
+					headers.Del("X-TR-Time-Left-Ms") // the clock's: authorize_time_left_test.go
 					reply := `{"data":{"authorization_id":"auth-oracle","generation_id":"generation-oracle","invocation_nonce":"nonce-oracle","workspace_id":"workspace-oracle","model":"test-model","provider":"openai","endpoint_id":"endpoint-oracle","usage_type":"Credits","additional_cost_reservation_microdollars":1,"settlement_mode":"async","billing_snapshot":{"future":true},"settlement_ticket":"opaque","async_eligible":true}}`
 					if r.URL.Path != "/internal/gateway/authorize" {
 						reply = `{"data":{"generation_id":"generation-oracle","cost_microdollars":17,"cost":0.000017,"trusted_router_settlement":{"v":1,"settlement_status":"pending","cost_microdollars":99},"settled":true,"input_tokens":3,"output_tokens":2}}`

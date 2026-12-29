@@ -1,0 +1,138 @@
+package trustedrouter
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"slices"
+	"strings"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/spendlease"
+	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
+)
+
+const authorizedReply = `{"data":{"authorization_id":"auth_once","workspace_id":"ws_1","api_key_hash":"key_1","model":"openai/gpt-4o-mini","endpoint_id":"endpoint_1","provider":"openai","usage_type":"Credits","limit_usage_type":"Credits","route_candidates":[]}}`
+
+// timeLeftPlane is a control plane whose nth reply takes the nth of takes and
+// is a 503, but for the last, which authorizes. A reply that its caller stops
+// waiting for never comes. told are the times left that each try told.
+type timeLeftPlane struct {
+	takes []time.Duration
+	told  [][]string
+	// undialable are the hosts that nothing connects to, a second late.
+	undialable string
+}
+
+func (p *timeLeftPlane) RoundTrip(r *http.Request) (*http.Response, error) {
+	p.told = append(p.told, r.Header.Values(timeLeftHeader))
+	if r.URL.Host == p.undialable {
+		time.Sleep(time.Second)
+		return nil, &dialFailure{err: errors.New("refused")}
+	}
+	takes := p.takes[0]
+	p.takes = p.takes[1:]
+	answers := time.NewTimer(takes)
+	defer answers.Stop()
+	select {
+	case <-r.Context().Done():
+		return nil, r.Context().Err()
+	case <-answers.C:
+	}
+	status, body := http.StatusServiceUnavailable, `{"error":{"message":"contended","type":"service_unavailable"}}`
+	if len(p.takes) == 0 {
+		status, body = http.StatusOK, authorizedReply
+	}
+	return &http.Response{StatusCode: status, Header: make(http.Header), Request: r, Body: io.NopCloser(strings.NewReader(body))}, nil
+}
+
+// TestEachTryTellsHowLongTheClientStillWaits: every try of an authorize tells
+// what is left of the one budget that all its tries share, or of its caller's
+// own deadline when that ends first.
+func TestEachTryTellsHowLongTheClientStillWaits(t *testing.T) {
+	const second = time.Second
+	for _, tc := range []struct {
+		name       string
+		caller     time.Duration
+		takes      []time.Duration
+		undialable string
+		want       [][]string
+		fails      bool
+	}{
+		{"one try", 0, []time.Duration{second}, "", [][]string{{"28000"}}, false},
+		{"a first try of twenty seconds", 0, []time.Duration{20 * second, 6 * second}, "", [][]string{{"28000"}, {"7000"}}, false},
+		{"three tries", 0, []time.Duration{second, 2*second + 1, second}, "", [][]string{{"28000"}, {"26000"}, {"22999"}}, false},
+		{"a caller that waits less", 9 * second, []time.Duration{2 * second, second}, "", [][]string{{"9000"}, {"6000"}}, false},
+		{"a caller that waits longer", time.Hour, []time.Duration{second}, "", [][]string{{"28000"}}, false},
+		{"another endpoint", 0, []time.Duration{second}, "127.0.0.1:1", [][]string{{"28000"}, {"27000"}}, false},
+		{"no time for the second try", 0, []time.Duration{20 * second, 8 * second}, "", [][]string{{"28000"}, {"7000"}}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				plane := &timeLeftPlane{takes: tc.takes, undialable: tc.undialable}
+				client := New("http://127.0.0.1:1,http://127.0.0.1:2", "internal", &http.Client{Transport: plane})
+				client.authorizeRetry.sleep = func(ctx context.Context, _ time.Duration) error {
+					time.Sleep(second)
+					return ctx.Err()
+				}
+				ctx := t.Context()
+				if tc.caller > 0 {
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithTimeout(ctx, tc.caller)
+					defer cancel()
+				}
+				_, err := client.Authorize(ctx, "sk-test", &qtypes.OpenAIChatRequest{Model: "openai/gpt-4o-mini",
+					Messages: []qtypes.OpenAIChatMessage{{Role: "user", Content: "private input"}}})
+				if (err != nil) != tc.fails {
+					t.Fatalf("Authorize: %v", err)
+				}
+				if !slices.EqualFunc(plane.told, tc.want, slices.Equal) {
+					t.Fatalf("told %q, want %q", plane.told, tc.want)
+				}
+			})
+		})
+	}
+}
+
+// TestOnlyAnAuthorizeWithADeadlineTellsItsTime: a request without a deadline
+// says nothing, one whose deadline has passed says 0, and no other request
+// says anything.
+func TestOnlyAnAuthorizeWithADeadlineTellsItsTime(t *testing.T) {
+	for _, tc := range []struct {
+		path     string
+		deadline time.Duration
+		want     []string
+	}{
+		{spendlease.AuthorizePath, 5 * time.Second, []string{"5000"}},
+		{spendlease.AuthorizePath, -time.Second, []string{"0"}},
+		{spendlease.AuthorizePath, 0, nil},
+		{settlePath, 5 * time.Second, nil},
+		{refundPath, 5 * time.Second, nil},
+		{HeartbeatPath, 5 * time.Second, nil},
+		{"/internal/gateway/validate", 5 * time.Second, nil},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			ctx := t.Context()
+			if tc.deadline != 0 {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, tc.deadline)
+				defer cancel()
+			}
+			var told [][]string
+			client := New("http://127.0.0.1:1", "internal", &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				told = append(told, r.Header.Values(timeLeftHeader))
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Request: r, Body: http.NoBody}, nil
+			})})
+			resp, err := client.postToFirstDialable(ctx, tc.path, []byte("{}"))
+			if err == nil {
+				resp.Body.Close()
+			}
+			if len(told) != 1 || !slices.Equal(told[0], tc.want) {
+				t.Errorf("%s with %v left told %q, want %q (%v)", tc.path, tc.deadline, told, tc.want, err)
+			}
+		})
+	}
+}
