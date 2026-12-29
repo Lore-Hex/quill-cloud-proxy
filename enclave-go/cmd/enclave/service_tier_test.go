@@ -5,6 +5,7 @@ import (
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/adapter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 )
 
 // Settlement happens AFTER the upstream generation has been made and paid for,
@@ -65,5 +66,27 @@ func TestApplyCacheUsageKeepsRequestedTierWhenReportIsUnusable(t *testing.T) {
 		if usage.ServiceTier != "priority" {
 			t.Errorf("reported %q overwrote the requested tier with %q", reported, usage.ServiceTier)
 		}
+	}
+}
+
+// An Ultrafast route's own price is the Ultrafast price. Settlement names a
+// tier only when OpenAI served the request at another one, so that the control
+// plane charges the model's standard price; what the caller asked for never
+// does.
+func TestUltrafastRouteSettlesTheTierThatServed(t *testing.T) {
+	const route = "openai/gpt-6.2-astra-ultrafast"
+	for _, tc := range []struct{ requested, reported, want string }{
+		{"", "ultrafast", ""}, {"default", "ultrafast", ""}, {"priority", "ultrafast", ""},
+		{"default", "", ""}, {"", "default", "default"}, {"default", "default", "default"}, {"", "priority", "priority"},
+	} {
+		req := &types.OpenAIChatRequest{Model: route, ServiceTier: tc.requested}
+		usage := trustedrouter.Usage{ServiceTier: requestedServiceTierForSettlement(req)}
+		applyCacheUsage(&usage, adapter.StreamResult{Usage: &adapter.StreamUsage{InputTokens: 1, OutputTokens: 1, ServiceTier: tc.reported}})
+		if usage.ServiceTier != tc.want {
+			t.Errorf("requested %q reported %q settles %q, want %q", tc.requested, tc.reported, usage.ServiceTier, tc.want)
+		}
+	}
+	if got := requestedServiceTierForSettlement(&types.OpenAIChatRequest{Model: "openai/gpt-6.2-astra", ServiceTier: "default"}); got != "default" {
+		t.Errorf("the standard route settles %q", got)
 	}
 }

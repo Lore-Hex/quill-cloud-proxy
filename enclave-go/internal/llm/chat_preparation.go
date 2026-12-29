@@ -43,6 +43,8 @@ func PrepareChatRequest(provider, upstreamModel string, req *qtypes.OpenAIChatRe
 	if strings.TrimSpace(upstreamID) == "" {
 		return PreparedChatRequest{}, fmt.Errorf("llm/%s: missing authorized upstream model", provider)
 	}
+	// From here on the request is built for the model OpenAI knows.
+	upstreamID, ultrafast := openAIUltrafastBase(provider, upstreamID)
 	if err := validateKimiReasoningEffort(provider, req, upstreamID); err != nil {
 		return PreparedChatRequest{}, err
 	}
@@ -151,7 +153,11 @@ func PrepareChatRequest(provider, upstreamModel string, req *qtypes.OpenAIChatRe
 	var err error
 	var payload any = reqBody
 	path := directChatCompletionsPath(provider)
-	nativeResponses := useOpenAIResponses(provider, reqBody)
+	if ultrafast {
+		// The route is the tier: a tier the caller names does not change it.
+		reqBody.Model, reqBody.ServiceTier = upstreamID, ServiceTierUltrafast
+	}
+	nativeResponses := ultrafast || useOpenAIResponses(provider, reqBody)
 	if req != nil && req.Response != nil && req.Response.NativeCustom != nil {
 		if normalizeDirectProvider(provider) != "openai" || bool(req.Deidentify) || !nativeResponses || !qtypes.NativeCustomModel(reqBody.Model) {
 			return PreparedChatRequest{}, responsesInputError("native custom tool route")

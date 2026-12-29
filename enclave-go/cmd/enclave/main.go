@@ -3418,7 +3418,12 @@ func applyCacheUsage(usage *trustedrouter.Usage, result adapter.StreamResult) {
 	// than were written.
 	usage.CacheCreation1hInputTokens = max(min(result.Usage.CacheCreation1hInputTokens, result.Usage.CacheCreationInputTokens), 0)
 	usage.InputExcludesCache = result.Usage.InputExcludesCache
-	if tier, ok := canonicalServiceTier(result.Usage.ServiceTier); ok {
+	if strings.EqualFold(result.Usage.ServiceTier, llm.ServiceTierUltrafast) {
+		// Only an Ultrafast route is served at this tier, and its own price is
+		// the tier's. "default" on such a route tells the control plane that
+		// the provider served the request at the standard tier instead.
+		usage.ServiceTier = ""
+	} else if tier, ok := canonicalServiceTier(result.Usage.ServiceTier); ok {
 		usage.ServiceTier = tier
 	}
 }
@@ -3450,7 +3455,8 @@ func canonicalServiceTier(reported string) (string, bool) {
 }
 
 func requestedServiceTierForSettlement(req *types.OpenAIChatRequest) string {
-	if req == nil {
+	if req == nil || llm.OpenAIUltrafastModel(req.Model) {
+		// What the caller asked for says nothing about the tier that served.
 		return ""
 	}
 	switch strings.ToLower(strings.TrimSpace(req.ServiceTier)) {
