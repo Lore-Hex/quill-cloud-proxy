@@ -238,12 +238,12 @@ func (c *stageDController) beforeSlice(delta adapter.StreamDelta) error {
 	defer c.mu.Unlock()
 	now := time.Now()
 	if c.heartbeatLost {
-		return &adapter.ControlledTermination{FinishReason: "stop", TRFinishReason: "heartbeat_lost"}
+		return c.heartbeatTerminationLocked()
 	}
 	if now.Sub(c.lastAccepted) >= stageDHeartbeatInterval || c.meter.outputTokens()-c.lastOutput >= stageDHeartbeatOutputTokenDelta {
 		if err := c.sendHeartbeatLocked(c.seq + 1); err != nil {
 			c.markHeartbeatLostLocked(err)
-			return &adapter.ControlledTermination{FinishReason: "stop", TRFinishReason: "heartbeat_lost"}
+			return c.heartbeatTerminationLocked()
 		}
 	}
 	if c.meter.localWorker && (delta.Type != "text_delta" || delta.LocalOutputTokens <= 0 ||
@@ -281,13 +281,24 @@ func (c *stageDController) markHeartbeatLostLocked(err error) {
 	fmt.Fprintf(os.Stderr, "enclave.stage_d_heartbeat_lost auth_id=%q err=%q\n", c.auth.AuthorizationID, errorClass(err))
 }
 
+// heartbeatTerminationLocked is how a stream ends after the heartbeat that ended it.
+// The control plane refuses a heartbeat with more usage than was authorized, so that
+// stream has reached its limit, and says so as one that this meter stops there
+// (beforeSlice): its text is cut off, and not finished as "stop" would tell the client.
+func (c *stageDController) heartbeatTerminationLocked() *adapter.ControlledTermination {
+	if c.heartbeatLostReason == trustedrouter.HeartbeatUsageExceedsCap {
+		return &adapter.ControlledTermination{FinishReason: "length", TRFinishReason: "cap_reached"}
+	}
+	return &adapter.ControlledTermination{FinishReason: "stop", TRFinishReason: "heartbeat_lost"}
+}
+
 func (c *stageDController) termination() *adapter.ControlledTermination {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if !c.heartbeatLost {
 		return nil
 	}
-	return &adapter.ControlledTermination{FinishReason: "stop", TRFinishReason: "heartbeat_lost"}
+	return c.heartbeatTerminationLocked()
 }
 
 func (c *stageDController) afterSlice(delta adapter.StreamDelta) error {
@@ -301,7 +312,7 @@ func (c *stageDController) afterSlice(delta adapter.StreamDelta) error {
 	if !c.heartbeatLost && (time.Since(c.lastAccepted) >= stageDHeartbeatInterval || c.meter.outputTokens()-c.lastOutput >= stageDHeartbeatOutputTokenDelta) {
 		if err := c.sendHeartbeatLocked(c.seq + 1); err != nil {
 			c.markHeartbeatLostLocked(err)
-			return &adapter.ControlledTermination{FinishReason: "stop", TRFinishReason: "heartbeat_lost"}
+			return c.heartbeatTerminationLocked()
 		}
 	}
 	return nil

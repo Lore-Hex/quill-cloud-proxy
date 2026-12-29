@@ -186,7 +186,8 @@ func TestSealedItemsPauseGoesByTheRefusalBeforeIt(t *testing.T) {
 		{0, 8 * time.Second}, // "-3"
 	}
 	for name, authorize := range authorizeForItem {
-		t.Run(name, func(t *testing.T) {
+		// On a clock of its own: a header tells how much time is left.
+		t.Run(name, onOwnClock(func(t *testing.T) {
 			cp := &admissionControlPlane{hints: []string{"soon", "15", "2", "15", "-3"}}
 			cp.answer = func(attempt int, _ *http.Request) (int, string, error) {
 				if attempt > len(want) {
@@ -212,7 +213,7 @@ func TestSealedItemsPauseGoesByTheRefusalBeforeIt(t *testing.T) {
 					t.Fatalf("attempt %d sent %s with %v, want what the first one sent: %s with %v", i+1, cp.bodies[i], header, cp.bodies[0], cp.headers[0])
 				}
 			}
-		})
+		}))
 	}
 }
 

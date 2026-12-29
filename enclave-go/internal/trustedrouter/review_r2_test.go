@@ -15,7 +15,8 @@ import (
 
 func TestReviewR2AllOrdinaryHeadersParity(t *testing.T) {
 	for _, signed := range []bool{false, true} {
-		t.Run(map[bool]string{false: "stageD-off", true: "stageD-on"}[signed], func(t *testing.T) {
+		// On a clock of its own: a header tells how much time is left.
+		t.Run(map[bool]string{false: "stageD-off", true: "stageD-on"}[signed], onOwnClock(func(t *testing.T) {
 			var headers []http.Header
 			var bodies []string
 			c := New("http://127.0.0.1:18080", "internal", &http.Client{Transport: stageDWireRoundTripFunc(func(req *http.Request) (*http.Response, error) {
@@ -45,7 +46,7 @@ func TestReviewR2AllOrdinaryHeadersParity(t *testing.T) {
 				t.Fatal(headers, bodies)
 			}
 			t.Logf("identical headers: %v", headers[0])
-		})
+		}))
 	}
 }
 func TestReviewR2CallbackPanicPreservesCallerCancellation(t *testing.T) {
