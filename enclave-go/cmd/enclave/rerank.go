@@ -115,7 +115,6 @@ func serveRerank(ctx context.Context, conn io.Writer, br llm.Client, rawBody []b
 	}
 	phases := requesttiming.FromContext(ctx)
 	invocation := phases.InvokeStart()
-	authorization.RecordShadowInvocation(option.EndpointID, option.Provider)
 	resp, err := reranker.InvokeRerank(ctx, req, option)
 	phases.InvokeComplete(invocation)
 	if err == nil && resp == nil {

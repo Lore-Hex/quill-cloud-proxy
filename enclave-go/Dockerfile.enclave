@@ -73,7 +73,7 @@ ARG TARGETARCH=amd64
 ARG BUILD_TAGS=cloud_aws,llm_bedrock
 ENV CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH}
 RUN go build -trimpath -tags "${BUILD_TAGS}" \
-      -ldflags="-s -w -extldflags=-static -X github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter.ShadowBuildRevision=${SOURCE_REVISION}" \
+      -ldflags="-s -w -extldflags=-static -X github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter.BuildRevision=${SOURCE_REVISION}" \
       -o /out/quill-enclave ./cmd/enclave
 
 # The scratch runtime contains only the explicitly copied runtime components.
@@ -112,10 +112,8 @@ COPY --from=maple /out/maple-transport /maple-transport
 COPY --from=maple /src/MAPLE-LICENSE /licenses/maple-MIT.txt
 # AWS negotiates async settlement as the GCP regions do (2026-11-21). Its
 # billing authority is the same router (https://trustedrouter.com), which
-# signs the tickets this keyring verifies and accepts the handoff. Shadow and
-# negotiation exclude each other, so shadow is off. The way back is these two
-# pins as they were (shadow on, negotiate off) in a new measured image.
-ENV TR_ASYNC_SETTLE_SHADOW=off
+# signs the tickets this keyring verifies and accepts the handoff. The way
+# back is negotiate off in a new measured image.
 ENV TR_ASYNC_SETTLE_NEGOTIATE=on
 # TR_ASYNC_SETTLE_TICKET_PUBLIC_KEYS: JSON {"kid":"issuer~base64url_key"}; empty disables negotiation.
 ENV TR_ASYNC_SETTLE_TICKET_PUBLIC_KEYS='{"tr-async-settle-2026-10a":"https://api.trustedrouter.com~7zJCBn9dfwXC1cTBqLYY0rGzvuESaM-JxHBQ66oRzzQ"}'

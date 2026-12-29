@@ -378,7 +378,7 @@ func TestSealedShadowReportsWiringSourcePins(t *testing.T) {
 		}
 		return found
 	}
-	served := index(func(text string) bool { return strings.Contains(text, "serveWithShadowV2Startup(") })
+	served := index(func(text string) bool { return strings.Contains(text, "serveUntilCanceled(") })
 	flushed := index(func(text string) bool {
 		return strings.HasPrefix(text, "if trGateway.Enabled() {") && strings.Contains(text, "flushSettlements(settlementRetries")
 	})

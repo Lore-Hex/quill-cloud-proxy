@@ -354,7 +354,6 @@ func serveNativeImageAuthorized(
 		return
 	}
 	// As above, the provider's outcome determines settlement, not the socket.
-	authorization.RecordShadowInvocation(option.EndpointID, option.Provider)
 	nativeRequest.OpenAISafetyIdentifier = option.OpenAISafetyIdentifier
 	nativeRequest.ManagedKeyGeneration = option.ManagedKeyGeneration
 	result, err := imageProviderGateway.Generate(

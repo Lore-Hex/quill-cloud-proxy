@@ -16,12 +16,12 @@ func TestRerankWireGoldenAndNoAsync(t *testing.T) {
 	if asyncCohort("rerank") || liveAsyncRoute("rerank") {
 		t.Fatal("rerank must remain synchronous")
 	}
-	for _, mode := range []string{"off", "negotiate", "shadow", "both"} {
+	for _, mode := range []string{"off", "negotiate"} {
 		t.Run(mode, func(t *testing.T) {
 			var transcript []map[string]any
 			httpc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 				body, _ := io.ReadAll(r.Body)
-				if r.Header.Get(asyncSettlementHeader) != "" || r.Header.Get(shadowPolicyHeader) != "" || r.Header.Get(shadowSettlementHeader) != "" {
+				if r.Header.Get(asyncSettlementHeader) != "" {
 					t.Error("rerank negotiated asynchronous settlement")
 				}
 				reply := `{"data":{"authorization_id":"auth-oracle","generation_id":"generation-oracle","invocation_nonce":"nonce-oracle","workspace_id":"workspace-oracle","model":"voyage/rerank-3","upstream_model":"rerank-3","provider":"voyage","endpoint_id":"endpoint-oracle","usage_type":"Credits","settlement_mode":"async","settlement_ticket":"opaque","async_eligible":true}}`
@@ -38,8 +38,7 @@ func TestRerankWireGoldenAndNoAsync(t *testing.T) {
 				return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(reply))}, nil
 			})}
 			c := New("https://trustedrouter.com", "oracle-token", httpc)
-			c.asyncNegotiate = mode == "negotiate" || mode == "both"
-			c.asyncShadow = mode == "shadow" || mode == "both"
+			c.asyncNegotiate = mode == "negotiate"
 			c.asyncTicketKeys = map[string]asyncTicketKey{"test": {}}
 			invocation := &authorizationInvocation{nonce: "nonce-oracle"}
 			invocation.once.Do(func() {})

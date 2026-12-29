@@ -31,7 +31,7 @@ func TestReadRequestKeepsTheSealedReadHeadersApart(t *testing.T) {
 	const tail = "Content-Length: 0\r\n\r\n"
 	read := func(t *testing.T, raw string) (string, string, string, string, requestAttributionHeaders, batchapi.SealedReadHeaders, []byte) {
 		t.Helper()
-		method, path, bearer, key, attribution, sealedRead, body, err := readRequestWithSealedRead(bufio.NewReader(strings.NewReader(raw)), nil, nil)
+		method, path, bearer, key, attribution, sealedRead, body, err := readRequestWithSealedRead(bufio.NewReader(strings.NewReader(raw)), nil, nil, nil)
 		if err != nil {
 			t.Fatalf("readRequestWithSealedRead: %v", err)
 		}
@@ -127,7 +127,7 @@ func TestReadRequestDropsSealedHeadersOnError(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			br := bufio.NewReader(strings.NewReader(start + tc.tail))
-			_, _, _, _, _, headers, _, err := readRequestWithSealedRead(br, nil, nil)
+			_, _, _, _, _, headers, _, err := readRequestWithSealedRead(br, nil, nil, nil)
 			if !errors.Is(err, tc.want) || headers != (batchapi.SealedReadHeaders{}) {
 				t.Fatalf("read error = %v, want %v with no sealed headers", err, tc.want)
 			}

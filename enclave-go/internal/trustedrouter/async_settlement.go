@@ -60,15 +60,14 @@ type asyncSettlementRequest struct {
 	Terminal billingv1.TerminalEnvelope `json:"terminal"`
 }
 
-func asyncCohort(route string) bool { return route == "chat.completions" || route == "responses" }
+// asyncCohort is a route that AuthorizeWithRoute asks a ticket for. The router
+// gives one on "messages" only while it is switched on there.
+func asyncCohort(route string) bool {
+	return route == "chat.completions" || route == "responses" || route == "messages"
+}
 
-// ticketRoute is a route that AuthorizeWithRoute asks a ticket for. The router
-// gives one on "messages" only while it is switched on there, and shadow
-// admission stays on asyncCohort.
-func ticketRoute(route string) bool { return asyncCohort(route) || route == "messages" }
-
-// liveAsyncRoute is a route that can be settled with a ticket: hosted decisions too.
-func liveAsyncRoute(route string) bool { return ticketRoute(route) || route == "decide" }
+// liveAsyncRoute includes hosted decisions.
+func liveAsyncRoute(route string) bool { return asyncCohort(route) || route == "decide" }
 
 func asyncFlag(boot *qtypes.BootstrapData) bool {
 	if value, exists := os.LookupEnv("TR_ASYNC_SETTLE_NEGOTIATE"); exists {
@@ -86,11 +85,11 @@ func (c *Client) asyncNow() time.Time {
 // AsyncSettlementNegotiated is enclave-local provenance; parsed wire fields
 // alone cannot activate settlement or change streaming behavior.
 func (c *Client) AsyncSettlementNegotiated(a *Authorization) bool {
-	return c != nil && !c.asyncShadow && c.asyncNegotiate && a != nil && a.async != nil && a.auctionRun == nil
+	return c != nil && c.asyncNegotiate && a != nil && a.async != nil && a.auctionRun == nil
 }
 
 func (c *Client) bindAsyncAuthorization(a *Authorization, req *qtypes.OpenAIChatRequest, route string) {
-	if c.asyncShadow || !c.asyncNegotiate || !liveAsyncRoute(route) || !bool(a.AsyncEligible) {
+	if !c.asyncNegotiate || !liveAsyncRoute(route) || !bool(a.AsyncEligible) {
 		return
 	}
 	if a.SettlementStatusURL != "/v1/settlements/"+url.PathEscape(a.AuthorizationID+".settle") {

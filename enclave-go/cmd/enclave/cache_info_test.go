@@ -295,7 +295,7 @@ type cacheCall struct {
 }
 
 // cacheClocks are the parts of a settlement that differ from one run to the
-// next, beyond normalizeShadowClocks'.
+// next, beyond normalizeTranscriptClocks'.
 var cacheClocks = regexp.MustCompile(`"(?:request_id|cache_affinity_key|settlement_ticket)":"[^"]*"`)
 
 func (c cacheCall) run(t *testing.T, ingress bool) (body, settled string) {
@@ -429,7 +429,7 @@ func (c cacheCall) run(t *testing.T, ingress bool) (body, settled string) {
 	if asyncSettled := strings.Contains(settled, `"terminal"`); asyncSettled != (async && !c.cut) {
 		t.Fatalf("async settlement = %t: %s", asyncSettled, settled)
 	}
-	return normalizeShadowClocks(string(raw)), cacheClocks.ReplaceAllString(normalizeShadowClocks(settled), "")
+	return normalizeTranscriptClocks(string(raw)), cacheClocks.ReplaceAllString(normalizeTranscriptClocks(settled), "")
 }
 
 // asyncAuthorizeResponse is the fixture's authorization for a request of route

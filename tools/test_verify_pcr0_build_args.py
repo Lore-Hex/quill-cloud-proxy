@@ -181,7 +181,7 @@ class VerifyPcr0BuildArgs(unittest.TestCase):
             )
 
     def test_source_revision_reads_an_assigned_repo_root(self) -> None:
-        # SOURCE_REVISION is linked into the binary (ShadowBuildRevision), so it
+        # SOURCE_REVISION is linked into the binary (BuildRevision), so it
         # is measured. release-aws-enclave.sh once read "$REPO_ROOT" without
         # assigning it: under set -u the command substitution failed inside the
         # argument and the image built with SOURCE_REVISION empty.

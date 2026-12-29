@@ -124,7 +124,7 @@ ARG PQ_POLICY=optional
 ENV CGO_ENABLED=0 GOOS=linux GOARCH=amd64
 RUN case "$PQ_POLICY" in optional) pq='' ;; required) pq=',pq_required' ;; *) exit 2 ;; esac \
     && go build -trimpath -tags "cloud_gcp,llm_multi${pq}" \
-      -ldflags="-s -w -extldflags=-static -X github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter.ShadowBuildRevision=${SOURCE_REVISION}" \
+      -ldflags="-s -w -extldflags=-static -X github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter.BuildRevision=${SOURCE_REVISION}" \
       -o /out/quill-enclave ./cmd/enclave
 
 RUN mkdir -p /out/rootfs/tmp && chmod 1777 /out/rootfs/tmp
@@ -339,7 +339,6 @@ ENV QUILL_ZAI_SECRET=trustedrouter-zai-api-key
 ENV QUILL_ZERO_G_SECRET=trustedrouter-zero-g-api-key
 ENV QUILL_ZRO_SECRET=trustedrouter-zro-api-key
 ENV TR_ASYNC_SETTLE_NEGOTIATE=on
-ENV TR_ASYNC_SETTLE_SHADOW=off
 ENV TR_RERANK_ENABLED=true
 # Public settlement verification keyring, format {"kid":"issuer~base64url_key"}.
 ENV TR_ASYNC_SETTLE_TICKET_PUBLIC_KEYS='{"tr-async-settle-2026-10a":"https://api.trustedrouter.com~7zJCBn9dfwXC1cTBqLYY0rGzvuESaM-JxHBQ66oRzzQ"}'

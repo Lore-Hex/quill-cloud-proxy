@@ -317,25 +317,18 @@ func TestPostFrozenRefundSendsOnceDespiteCancellation(t *testing.T) {
 	}
 }
 
-// Compaction drops the authorization's async and shadow state, so a retry
-// never sent those headers. A frozen replay never sends them either, even on a
-// context that still carries them.
-func TestPostFrozenTerminalDropsAsyncAndShadowHeaders(t *testing.T) {
-	setShadowRevision(t)
-	c, auth := shadowAuth(t)
-	server, captured := frozenTestGateway(t, nil)
-	c.baseURLs, c.httpc, c.internalToken = server.baseURLs, server.httpc, server.internalToken
-	auth.pinControlPlaneEndpoint(1)
-	usage := shadowUsage()
+// Compaction drops the authorization's async state, so a retry never sent the
+// settlement mode header. A frozen replay never sends it either, even on a
+// context that still carries it.
+func TestPostFrozenTerminalDropsAsyncHeader(t *testing.T) {
+	c, captured := frozenTestGateway(t, nil)
+	auth := frozenTestAuthorization()
+	usage := frozenTestUsage()
 	ctx := frozenTestContext(t.Context())
+	inherited := context.WithValue(ctx, asyncModeKey{}, "sync")
 
-	// Positive controls: the request path sends the shadow header, and a
-	// context carrying an async mode would send it on an ordinary post.
-	if _, err := c.Settle(ctx, auth, usage); err != nil {
-		t.Fatal(err)
-	}
-	leftover := context.WithValue(context.WithValue(ctx, asyncModeKey{}, "sync"), shadowHeaderKey{}, "")
-	if err := c.postSettlement(leftover, 1, auth.AuthorizationID, []byte(`{}`), "", nil); err != nil {
+	// Positive control: an ordinary post sends the mode the context carries.
+	if err := c.postSettlement(inherited, 1, auth.AuthorizationID, []byte(`{}`), "", nil); err != nil {
 		t.Fatal(err)
 	}
 	compacted := retryCompactedAuthorization(auth)
@@ -347,7 +340,6 @@ func TestPostFrozenTerminalDropsAsyncAndShadowHeaders(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	inherited := context.WithValue(context.WithValue(ctx, asyncModeKey{}, "sync"), shadowHeaderKey{}, "inherited-shadow")
 	if _, err := c.PostFrozenTerminal(inherited, *frozen); err != nil {
 		t.Fatal(err)
 	}
@@ -359,20 +351,20 @@ func TestPostFrozenTerminalDropsAsyncAndShadowHeaders(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := captured()
-	if len(got) != 5 {
-		t.Fatalf("requests = %d, want 5", len(got))
+	if len(got) != 4 {
+		t.Fatalf("requests = %d, want 4", len(got))
 	}
-	if got[0].header.Get(shadowSettlementHeader) == "" || got[1].header.Get(asyncSettlementHeader) != "sync" {
-		t.Fatal("positive controls did not send the async or shadow header")
+	if got[0].header.Get(asyncSettlementHeader) != "sync" {
+		t.Fatal("positive control did not send the settlement mode header")
 	}
-	for i, sent := range got[2:] {
-		for _, header := range []string{asyncSettlementHeader, shadowSettlementHeader, shadowPolicyHeader, "X-TR-Boot-Auth"} {
+	for i, sent := range got[1:] {
+		for _, header := range []string{asyncSettlementHeader, "X-TR-Boot-Auth"} {
 			if sent.header.Get(header) != "" {
 				t.Fatalf("replay %d sent %s", i, header)
 			}
 		}
 	}
-	if got[3].body != got[2].body || got[3].endpoint != got[2].endpoint {
+	if got[2].body != got[1].body || got[2].endpoint != got[1].endpoint {
 		t.Fatal("frozen settle differs from today's compacted retry")
 	}
 }

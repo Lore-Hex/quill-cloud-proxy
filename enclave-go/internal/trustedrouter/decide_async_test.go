@@ -119,24 +119,16 @@ func decideWireResponse(status int, value any) *http.Response {
 
 func TestDecideAsyncAuthorizeWire(t *testing.T) {
 	if asyncCohort("decide") {
-		t.Fatal("decide entered shadow cohort")
+		t.Fatal("decide entered the chat cohort")
 	}
-	for _, name := range []string{"hosted", "images", "embeddings", "native", "off", "no_keys", "shadow", "shadow_native"} {
+	for _, name := range []string{"hosted", "images", "embeddings", "native", "off", "no_keys"} {
 		t.Run(name, func(t *testing.T) {
-			c, a, f := loadDecideAsync(t)
+			c, a, _ := loadDecideAsync(t)
 			if name == "off" {
 				c.asyncNegotiate = false
 			}
 			if name == "no_keys" {
 				c.asyncTicketKeys = nil
-			}
-			if name == "shadow" || name == "shadow_native" {
-				c.asyncShadow = true
-				f.Claims["aud"], f.Claims["async_eligible"] = "router-shadow", false
-				f.Claims["exp"] = f.Claims["iat"].(float64) + 172800
-				payload, _ := json.Marshal(f.Claims)
-				header := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"EdDSA","kid":"test","typ":"tr-async-settle-shadow-v1"}`))
-				a.BillingShadowBinding = BillingSnapshotDigest(header + "." + base64.RawURLEncoding.EncodeToString(payload) + "." + base64.RawURLEncoding.EncodeToString(make([]byte, 64)))
 			}
 			var bodies [][]byte
 			var modes [][]string
@@ -144,9 +136,6 @@ func TestDecideAsyncAuthorizeWire(t *testing.T) {
 				b, _ := io.ReadAll(r.Body)
 				bodies = append(bodies, b)
 				modes = append(modes, r.Header.Values(asyncSettlementHeader))
-				if len(r.Header.Values(shadowSettlementHeader)) != 0 {
-					t.Error("decide acquired shadow header")
-				}
 				return decideWireResponse(200, map[string]any{"data": a}), nil
 			})}
 			req := &qtypes.EmbeddingRequest{Model: a.Model, IdempotencyKey: "stable", User: "user", SessionID: "session"}
@@ -159,7 +148,7 @@ func TestDecideAsyncAuthorizeWire(t *testing.T) {
 				invocation := explicitAuthorizationInvocation(ctx)
 				invocation.once.Do(func() { invocation.nonce = a.InvocationNonce })
 				req.Tags = nil
-				if name == "native" || name == "shadow_native" {
+				if name == "native" {
 					return c.AuthorizeWithRoute(ctx, "test", &qtypes.OpenAIChatRequest{Model: a.Model, IdempotencyKey: "stable"}, "decide")
 				}
 				if name == "images" {
@@ -174,9 +163,6 @@ func TestDecideAsyncAuthorizeWire(t *testing.T) {
 			want := name == "hosted"
 			if c.AsyncSettlementNegotiated(got) != want {
 				t.Error("unexpected binding")
-			}
-			if got.shadowSettlement != nil {
-				t.Error("decide retained shadow state")
 			}
 			if want {
 				if len(modes[0]) != 1 || modes[0][0] != "async-v1" {

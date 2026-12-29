@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -141,7 +142,6 @@ func (c messagesTicketCall) run(t *testing.T) (ran messagesTicketRun) {
 	t.Setenv("QUILL_USAGE_HEARTBEAT", "off")
 	t.Setenv("QUILL_TERMINATE_AT_CAP", "off")
 	t.Setenv("QUILL_SETTLE_BEFORE_TERMINAL_MS", "2000")
-	t.Setenv("TR_ASYNC_SETTLE_SHADOW", "off")
 	t.Setenv("TR_ASYNC_SETTLE_NEGOTIATE", map[bool]string{true: "on", false: "off"}[c.asks])
 	resetProviderCircuitsForTest(t, time.Now)
 	originalQueue := settlementRetries
@@ -172,10 +172,15 @@ func (c messagesTicketCall) run(t *testing.T) (ran messagesTicketRun) {
 		}
 		data["async_eligible"] = false
 	}
+	// noted is held to write or read what the router was sent: a settle that is
+	// late is still with the router when the request has been answered.
+	var noted sync.Mutex
 	settles, authorizes := 0, 0
 	router := withoutNetwork(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		mode := r.Header.Get("X-TR-Settlement-Mode")
+		noted.Lock()
+		defer noted.Unlock()
 		switch r.URL.Path {
 		case "/internal/gateway/authorize":
 			authorizes++
@@ -186,7 +191,7 @@ func (c messagesTicketCall) run(t *testing.T) (ran messagesTicketRun) {
 			_ = json.NewEncoder(w).Encode(authorized)
 		case "/internal/gateway/settle", "/v1/internal/gateway/settle": // the second goes around the serving nodes
 			settles++
-			ran.settle, ran.mode = cacheClocks.ReplaceAllString(normalizeShadowClocks(string(body)), ""), mode
+			ran.settle, ran.mode = cacheClocks.ReplaceAllString(normalizeTranscriptClocks(string(body)), ""), mode
 			var sent struct {
 				Ticket   string                      `json:"settlement_ticket"`
 				Endpoint string                      `json:"selected_endpoint"`
@@ -200,7 +205,9 @@ func (c messagesTicketCall) run(t *testing.T) (ran messagesTicketRun) {
 				sent.Endpoint = sent.Terminal.SelectedEndpoint
 			}
 			if c.answer == "late" {
+				noted.Unlock()
 				<-r.Context().Done()
+				noted.Lock()
 				return
 			}
 			if mode != "async-v1" {
@@ -234,6 +241,8 @@ func (c messagesTicketCall) run(t *testing.T) (ran messagesTicketRun) {
 	ctx := withRequestReceived(t.Context(), time.Now())
 	serveMessages(ctx, &out, afterAFailedRoute{c.first, rawMessagesStream(c.wire)}, []byte(request), gateway, nil, "key", "", "ticket", requestAttributionHeaders{})
 	response, body := readRawHTTPResponse(t, []byte(out.String()))
+	noted.Lock()
+	defer noted.Unlock()
 	wantSettles, wantRetries := 1, 0
 	if c.answer == "late" {
 		wantRetries = 1
@@ -243,7 +252,7 @@ func (c messagesTicketCall) run(t *testing.T) (ran messagesTicketRun) {
 	if response.StatusCode != 200 || authorizes != 1 || settles != wantSettles || len(settlementRetries.jobs) != wantRetries {
 		t.Fatalf("status %d, %d authorizes, %d settles, %d retries: %s", response.StatusCode, authorizes, settles, len(settlementRetries.jobs), body)
 	}
-	ran.reply = normalizeShadowClocks(string(body))
+	ran.reply = normalizeTranscriptClocks(string(body))
 	return ran
 }
 
