@@ -1450,6 +1450,9 @@ func (c *Client) authorizeEmbeddingsWithRoute(ctx context.Context, bearer string
 type SettleResult struct {
 	// Set only by verified async acceptance; legacy decoding ignores this extension.
 	TrustedRouterSettlement *PendingSettlement `json:"-"`
+	// ByTicket is an answer to a settle with a ticket: it gives the cost, and
+	// not what served or how that was paid.
+	ByTicket bool `json:"-"`
 	// CostMicrodollarsKnown preserves a real zero across JSON decoding. A
 	// missing/null cost must never become a reported free request.
 	CostMicrodollarsKnown bool    `json:"-"`

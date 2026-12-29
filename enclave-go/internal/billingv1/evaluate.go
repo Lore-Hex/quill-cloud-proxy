@@ -30,7 +30,13 @@ func RequireEligible(c Eligibility) error {
 	if c.Authority != "local" {
 		return failure("settlement_authority")
 	}
-	if c.RouteType != "chat.completions" && c.RouteType != "responses" && (c.RouteType != "decide" || c.Streamed) {
+	switch c.RouteType {
+	case "chat.completions", "responses", "messages":
+	case "decide":
+		if c.Streamed {
+			return failure("unsupported_route")
+		}
+	default:
 		return failure("unsupported_route")
 	}
 	if c.ServiceTier != nil && *c.ServiceTier != "default" {

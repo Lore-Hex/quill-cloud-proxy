@@ -20,7 +20,7 @@ mutations = [
     ("A_drop_flag", client, "!sealed && c.asyncNegotiate && asyncCohort(routeType)",
      "!sealed && asyncCohort(routeType)", "TestAsyncAuthorizeNegotiationGuards/false/chat.completions"),
     ("B_non_cohort", client, "!sealed && c.asyncNegotiate && asyncCohort(routeType)",
-     "!sealed && c.asyncNegotiate", "TestAsyncAuthorizeNegotiationGuards/true/messages"),
+     "!sealed && c.asyncNegotiate", "TestAsyncAuthorizeNegotiationGuards/true/embeddings"),
     ("C_ignore_eligible", source, "|| !bool(a.AsyncEligible)", "",
      "TestAsyncEligibilityAndTicketGuards/not_eligible|TestAsyncExpiryAndUsageFallback/ineligible"),
     ("D_sync_required_accepted", source,
