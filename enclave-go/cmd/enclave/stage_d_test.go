@@ -12,10 +12,12 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unicode/utf8"
 
@@ -41,7 +43,7 @@ type stageDTerminalOrderConn struct {
 }
 
 func (w *stageDTerminalOrderConn) Write(p []byte) (int, error) {
-	if bytes.Contains(p, []byte(`"tr_finish_reason":`)) && !w.settled.Load() {
+	if (bytes.Contains(p, []byte(`"tr_finish_reason":`)) || bytes.Contains(p, []byte(`"finish_reason":"`))) && !w.settled.Load() {
 		return 0, errors.New("terminal written before settle")
 	}
 	w.mu.Lock()
@@ -441,6 +443,10 @@ func TestStageDUsagePricingUsesHalfUpAndTinyPositiveFloor(t *testing.T) {
 }
 
 func TestDueHeartbeatStallsSliceUntilPinnedAcceptance(t *testing.T) {
+	onTestClock(testDueHeartbeatStallsSliceUntilPinnedAcceptance)(t)
+}
+
+func testDueHeartbeatStallsSliceUntilPinnedAcceptance(t *testing.T) {
 	requestSeen := make(chan struct{})
 	release := make(chan struct{})
 	signer, err := receipt.NewSigner()
@@ -463,15 +469,16 @@ func TestDueHeartbeatStallsSliceUntilPinnedAcceptance(t *testing.T) {
 	}
 	done := make(chan error, 1)
 	go func() { done <- controller.beforeSlice(adapter.StreamDelta{Type: "text_delta", Text: "abcd"}) }()
+	synctest.Wait()
 	select {
 	case <-requestSeen:
-	case <-time.After(hang):
+	default:
 		t.Fatal("heartbeat was not sent")
 	}
 	select {
 	case err := <-done:
 		t.Fatalf("slice escaped before acceptance: %v", err)
-	case <-time.After(20 * time.Millisecond):
+	default:
 	}
 	close(release)
 	if err := <-done; err != nil {
@@ -562,6 +569,72 @@ func TestStageDControllerPreHeaderSendsPinnedHeartbeatBytes(t *testing.T) {
 	}
 }
 
+// atEnd calls end once, when all of a stream has been read and before that is told.
+type atEnd struct {
+	stream io.Reader
+	end    func()
+}
+
+func (r *atEnd) Read(p []byte) (int, error) {
+	n, err := r.stream.Read(p)
+	if n == 0 && err == io.EOF && r.end != nil {
+		r.end()
+		r.end = nil
+	}
+	return n, err
+}
+
+// A provider can end its stream without an event that says so, just as the cadence's
+// heartbeat is refused. The client is told of the refusal then too.
+func TestAStreamThatOnlyStopsEndsAsItsRefusedHeartbeatSays(t *testing.T) {
+	for _, route := range []string{"chat.completions", "responses"} {
+		for refused, reason := range map[string]string{"usage_exceeds_cap": "cap_reached", "stale_seq": "heartbeat_lost", "": ""} {
+			settlement := map[string]string{"cap_reached": "length cap_reached", "heartbeat_lost": "stop heartbeat_lost", "": "stop "}[reason]
+			t.Run(route+"/"+refused, onTestClock(func(t *testing.T) {
+				heartbeats := 0
+				gateway := stageDStreamingGateway(t, func(request *http.Request) (*http.Response, error) {
+					if heartbeats++; heartbeats > 1 && refused != "" {
+						return replayHTTPResponse(request, 409, string(enclaveStageDFixture(t, "rejection_"+refused+".json"))), nil
+					}
+					return replayHTTPResponse(request, 200, fmt.Sprintf(`{"accepted":true,"seq":%d,"cap_micro":300}`, heartbeats)), nil
+				})
+				c := newStageDController(t.Context(), gateway, stageDStreamingAuthorization(), nil, nil,
+					stageDConfig{heartbeatBudget: time.Second}, time.Now(), "anthropic/test", 0)
+				if err := c.preHeader(); err != nil {
+					t.Fatal(err)
+				}
+				defer c.stopCadence()
+				provider := &atEnd{stream: strings.NewReader("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hello\"}}\n\n"), end: func() {
+					time.Sleep(stageDHeartbeatInterval)
+					synctest.Wait()
+				}}
+				var out bytes.Buffer
+				var settled []string // the reasons that a settlement is asked for, each with what the client is told by then
+				var before []byte
+				control := &adapter.StreamControl{BeforeSlice: c.beforeSlice, AfterSlice: c.afterSlice, ObserveUsage: c.observeUsage,
+					Termination: c.termination, BeforeTerminal: func(s adapter.StreamTerminal) error {
+						settled, before = append(settled, s.FinishReason+" "+s.TRFinishReason), bytes.Clone(out.Bytes())
+						return s.Emit()
+					}}
+				var err error
+				if route == "responses" {
+					_, err = adapter.TransformResponsesStreamControlled(provider, &out, "resp_test", "model", 84, nil, nil, nil, control)
+				} else {
+					_, err = adapter.TransformStreamCaptureControlled(provider, &out, "test", "model", true, nil, nil, control)
+				}
+				if err != nil || heartbeats != 2 {
+					t.Fatalf("%v after %d heartbeats: %s", err, heartbeats, out.String())
+				}
+				if !slices.Equal(settled, []string{settlement}) || strings.Contains(string(before), "[DONE]") || strings.Contains(string(before), `"finish_reason":"`) ||
+					strings.Contains(string(before), "response.incomplete") || strings.Contains(string(before), "response.completed") {
+					t.Errorf("settled for %q, want %q once, before the end: %s", settled, settlement, before)
+				}
+				holdStream(t, out.Bytes(), strings.TrimSpace(route+" that only stops "+reason), "model", nil, nil)
+			}))
+		}
+	}
+}
+
 func TestChatControlBlocksAllOutputBeforeFirstSliceAcceptance(t *testing.T) {
 	provider := strings.NewReader("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hello\"}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
 	entered := make(chan struct{})
@@ -611,6 +684,59 @@ func stageDStreamingGateway(t *testing.T, transport stageDRoundTripFunc) *truste
 	client := trustedrouter.New("http://127.0.0.1:18080", "internal", &http.Client{Transport: transport})
 	client.ConfigureStageDBoot(signer)
 	return client
+}
+
+// A stream whose heartbeat is refused has reached its limit if the refusal is of its
+// usage, and has lost its heartbeat for any other reason and without an answer.
+// Wherever the heartbeat was sent, each later question gets the same end.
+func TestStageDEndsAsItsRefusedHeartbeatSays(t *testing.T) {
+	limit := adapter.ControlledTermination{FinishReason: "length", TRFinishReason: "cap_reached"}
+	lost := adapter.ControlledTermination{FinishReason: "stop", TRFinishReason: "heartbeat_lost"}
+	delta := adapter.StreamDelta{Type: "text_delta", Text: "abcd"}
+	for reason, want := range map[string]adapter.ControlledTermination{
+		"usage_exceeds_cap": limit, "usage_regression": lost, "stale_seq": lost, "already_terminal": lost,
+		"unknown_authorization": lost, "out_of_cohort": lost, "boot_not_accepted": lost, "endpoint_mismatch": lost,
+		"": lost, // no answer
+	} {
+		for sender, send := range map[string]func(*stageDController) error{
+			"before a slice": func(c *stageDController) error { return c.beforeSlice(delta) },
+			"after a slice":  func(c *stageDController) error { return c.afterSlice(delta) },
+			"between slices": func(c *stageDController) error { // the cadence sends it
+				c.mu.Lock()
+				c.startCadenceLocked()
+				c.mu.Unlock()
+				time.Sleep(stageDHeartbeatInterval)
+				synctest.Wait()
+				c.stopCadence()
+				return c.termination()
+			},
+		} {
+			t.Run(reason+"/"+sender, onTestClock(func(t *testing.T) {
+				gateway := stageDStreamingGateway(t, func(request *http.Request) (*http.Response, error) {
+					if reason == "" {
+						return nil, errors.New("no answer")
+					}
+					return &http.Response{
+						StatusCode: 409, Header: make(http.Header), Request: request,
+						Body: io.NopCloser(bytes.NewReader(enclaveStageDFixture(t, "rejection_"+reason+".json"))),
+					}, nil
+				})
+				controller := newStageDController(
+					t.Context(), gateway, stageDStreamingAuthorization(), nil, nil,
+					stageDConfig{heartbeatBudget: time.Second}, time.Now(), "anthropic/test", 0,
+				)
+				if end := controller.termination(); end != nil {
+					t.Fatalf("ended before its heartbeat: %+v", end)
+				}
+				for asked, ended := range []error{send(controller), controller.beforeSlice(delta), controller.termination()} {
+					var end *adapter.ControlledTermination
+					if !errors.As(ended, &end) || *end != want {
+						t.Errorf("answer %d: %+v, want %+v", asked, ended, want)
+					}
+				}
+			}))
+		}
+	}
 }
 
 func TestServeStreamingStageDPreHeaderWaitsForHeartbeatAcceptance(t *testing.T) {
@@ -767,6 +893,13 @@ func TestServeStreamingStageDClassifiesReapedSnapshotAsSettleLostAndCompletes(t 
 }
 
 func TestServeStreamingStageDSettleTimeoutLooksUpDispositionThenTerminates(t *testing.T) {
+	onTestClock(testServeStreamingStageDSettleTimeoutLooksUpDispositionThenTerminates)(t)
+}
+
+func testServeStreamingStageDSettleTimeoutLooksUpDispositionThenTerminates(t *testing.T) {
+	originalQueue := settlementRetries
+	defer func() { settlementRetries = originalQueue }()
+	settlementRetries = &settlementRetryQueue{jobs: make(chan settlementRetryJob, 1)}
 	t.Setenv("QUILL_USAGE_HEARTBEAT", "on")
 	t.Setenv("QUILL_TERMINATE_AT_CAP", "off")
 	t.Setenv("QUILL_SETTLE_BEFORE_TERMINAL_MS", "10")
