@@ -235,8 +235,9 @@ func plainToolIDSet(ids map[string]bool) (map[string]bool, bool) {
 // Studio's OpenAI-compatible API reads. The messages passed in are not changed.
 func studioToolCalls(modelID string, messages []chatMessage) []chatMessage {
 	out := slices.Clone(messages)
+	ids := studioToolIDs{sent: map[string]string{}, used: map[string]bool{}}
 	for i := range out {
-		out[i].ToolCallID = studioToolID(out[i].ToolCallID)
+		out[i].ToolCallID = ids.plain(out[i].ToolCallID)
 		if len(out[i].ToolCalls) == 0 {
 			continue
 		}
@@ -248,7 +249,7 @@ func studioToolCalls(modelID string, messages []chatMessage) []chatMessage {
 				signature = ""
 			}
 			calls[j] = maps.Clone(call)
-			calls[j]["id"] = studioToolID(id)
+			calls[j]["id"] = ids.plain(id)
 			if signature != "" {
 				calls[j]["extra_content"] = map[string]any{"google": map[string]any{"thought_signature": signature}}
 			}
@@ -258,13 +259,26 @@ func studioToolCalls(modelID string, messages []chatMessage) []chatMessage {
 	return out
 }
 
-// studioToolID gives AI Studio its own IDs back, and a short one for any other
-// signed ID.
-func studioToolID(id string) string {
-	if clean, signature, _ := strings.Cut(id, geminiStudioSignatureDelimiter); signature != "" {
-		return clean
+// studioToolIDs gives AI Studio its own IDs back, and a short one in place of any
+// other signed ID. Two IDs that differ only in their signature stay different.
+type studioToolIDs struct {
+	sent map[string]string // the client's ID -> the one sent
+	used map[string]bool
+}
+
+func (s studioToolIDs) plain(id string) string {
+	if plain, ok := s.sent[id]; ok || id == "" {
+		return plain
 	}
-	return plainToolID(id)
+	plain, signature, _ := strings.Cut(id, geminiStudioSignatureDelimiter)
+	if signature == "" {
+		plain = plainToolID(id)
+	}
+	if s.used[plain] {
+		plain = "call_" + shortToolHash(id, 12)
+	}
+	s.sent[id], s.used[plain] = plain, true
+	return plain
 }
 
 // geminiRequiresSignature is true for Gemini 3 and later, and for names without
@@ -281,20 +295,26 @@ type studioToolIndexes struct {
 	latest map[int]int // AI Studio's index -> ours, for the last call it named
 }
 
-func (s *studioToolIndexes) resolve(index int, id, name string) int {
+// resolve returns our index for a piece of a call. finished is the call that a new
+// one with the same index replaces, or -1: nothing more can come for that one.
+func (s *studioToolIndexes) resolve(index int, id, name string) (at, finished int) {
+	previous, ok := s.latest[index]
 	if id != "" {
 		if at := slices.Index(s.ids, id); at >= 0 {
-			return at
+			return at, -1
 		}
-	} else if at, ok := s.latest[index]; ok && name == "" {
-		return at // More of a call that has started.
+	} else if ok && name == "" {
+		return previous, -1 // More of a call that has started.
+	}
+	if !ok {
+		previous = -1
 	}
 	if s.latest == nil {
 		s.latest = map[int]int{}
 	}
 	s.latest[index] = len(s.ids)
 	s.ids = append(s.ids, id)
-	return s.latest[index]
+	return s.latest[index], previous
 }
 
 func studioSignature(extraContent json.RawMessage) string {

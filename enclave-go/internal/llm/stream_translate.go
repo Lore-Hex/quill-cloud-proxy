@@ -388,7 +388,15 @@ func translateChatStreamWithLines(r io.Reader, w io.Writer, provider string, pol
 		}
 		for _, delta := range choice.Delta.ToolCalls {
 			if studio {
-				delta.Index = studioIndexes.resolve(delta.Index, delta.ID, delta.Function.Name)
+				var finished int
+				delta.Index, finished = studioIndexes.resolve(delta.Index, delta.ID, delta.Function.Name)
+				if finished >= 0 {
+					// A Messages client expects a block to end before the next.
+					toolOrder = slices.DeleteFunc(toolOrder, func(index int) bool { return index == finished })
+					if err := writeAnthropicToolStop(w, finished); err != nil {
+						return err
+					}
+				}
 			}
 			call := toolCalls[delta.Index]
 			if strict && (delta.Index < 0 || (delta.Type != "" && delta.Type != "function") ||
@@ -467,9 +475,9 @@ func translateChatStreamWithLines(r io.Reader, w io.Writer, provider string, pol
 	}
 	// A Maple worker can finish a named call with "stop".
 	// Only upgrade a validated call after authenticated EOF.
-	// AI Studio finishes every call that way, so there the finish must have come:
-	// a stream that was cut off is not a finished call.
-	if (policy == mapleToolStream || (studio && sawFinish)) && stopReason == "end_turn" && len(toolCalls) > 0 {
+	// AI Studio finishes every call that way. Nothing else counts there: not a
+	// stream that was cut off, nor a reason that we don't know.
+	if (policy == mapleToolStream || (studio && finishReason == "stop")) && stopReason == "end_turn" && len(toolCalls) > 0 {
 		stopReason = "tool_use"
 	}
 	if provider == "tencent" && (!sawDone || !sawFinish || usage == nil || usage.PromptTokens <= 0 || usage.CompletionTokens < 0) {

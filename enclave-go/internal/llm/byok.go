@@ -39,6 +39,7 @@ func invokeBYOKStreaming(
 	if strings.TrimSpace(options.ProviderAPIKey) == "" {
 		return false, nil
 	}
+	req, body = forRoute(req, body, options)
 	provider := normalizeDirectProvider(options.Provider)
 	switch {
 	case provider == "anthropic":

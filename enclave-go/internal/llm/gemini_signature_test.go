@@ -4,6 +4,7 @@ package llm
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -352,11 +353,75 @@ func TestNativeAIStudioUsesItsOwnSignatures(t *testing.T) {
 	}
 }
 
+// A Messages client expects each block to end before the next one starts.
+func TestStudioParallelCallsAreSeparateBlocks(t *testing.T) {
+	var native bytes.Buffer
+	if err := translateChatStreamForModel(strings.NewReader(studioCallStream(1)), &native, "google-ai-studio", standardChatStream, "m"); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, line := range strings.Split(native.String(), "\n") {
+		var event struct {
+			Type  string
+			Index int
+		}
+		if data, ok := strings.CutPrefix(line, "data: "); ok && json.Unmarshal([]byte(data), &event) == nil && strings.HasPrefix(event.Type, "content_block_") {
+			got = append(got, fmt.Sprintf("%s %d", strings.TrimPrefix(event.Type, "content_block_"), event.Index))
+		}
+	}
+	if want := []string{"start 0", "delta 0", "stop 0", "start 1", "delta 1", "stop 1"}; !slices.Equal(got, want) {
+		t.Fatalf("blocks %v, want %v", got, want)
+	}
+}
+
+// Two IDs that differ only in their signature stay two IDs, with their results.
+func TestStudioKeepsSimilarIDsApart(t *testing.T) {
+	signed := "x" + geminiStudioSignatureDelimiter + "U0lH"
+	wire := studioToolCalls("gemini-3.8-flash", []chatMessage{
+		{Role: "assistant", ToolCalls: []map[string]any{{"id": signed}, {"id": "x"}}},
+		{Role: "tool", ToolCallID: "x"}, {Role: "tool", ToolCallID: signed}})
+	first, second := wire[0].ToolCalls[0]["id"], wire[0].ToolCalls[1]["id"]
+	if first != "x" || first == second || wire[1].ToolCallID != second || wire[2].ToolCallID != first {
+		t.Fatalf("calls %v and %v, results %q and %q", first, second, wire[1].ToolCallID, wire[2].ToolCallID)
+	}
+}
+
+// Builds with one backend have no dispatcher that picks a provider, but take
+// customers' own keys and build Claude's messages themselves.
+func TestSingleBackendRoutesCleanSignedIDs(t *testing.T) {
+	body := &qtypes.AnthropicMessagesRequest{NativeContent: true, Messages: []qtypes.AnthropicMessage{
+		{Role: "assistant", Content: []any{map[string]any{"type": "tool_use", "id": "call_1::gas::U0lH"}}}}}
+	messages, err := anthropicMessagesWithFetchedImages(t.Context(), body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id := messages[0].Content.([]any)[0].(map[string]any)["id"]; id != plainToolID("call_1::gas::U0lH") {
+		t.Fatalf("Claude gets %q", id)
+	}
+	previous := cloudBYOKInvoker
+	t.Cleanup(func() { cloudBYOKInvoker = previous })
+	for model, want := range map[string]string{"claude-haiku-4-5": plainToolID("x::gts::U0lH"), "gemini-3.8-flash": "x::gts::U0lH"} {
+		got := ""
+		cloudBYOKInvoker = func(_ context.Context, _ string, req *qtypes.OpenAIChatRequest, _ *qtypes.AnthropicMessagesRequest, _ io.Writer, _ InvokeOptions) (bool, error) {
+			got = req.Messages[0].ToolCallID
+			return true, nil
+		}
+		req := &qtypes.OpenAIChatRequest{Messages: []qtypes.OpenAIChatMessage{{Role: "tool", ToolCallID: "x::gts::U0lH"}}}
+		if _, err := invokeBYOKStreaming(t.Context(), req, nil, io.Discard, InvokeOptions{Provider: "google-vertex", UpstreamModel: model, ProviderAPIKey: "fixture"}); err != nil {
+			t.Fatal(err)
+		}
+		if got != want {
+			t.Errorf("%s with a customer's key gets %q, want %q", model, got, want)
+		}
+	}
+}
+
 // Results are matched on the whole ID, so two IDs that differ only in their
-// signature don't share a name.
+// signature don't share a name. The marker is spelled out: IDs in clients'
+// histories have it, so it must not change.
 func TestVertexMatchesResultsOnTheWholeID(t *testing.T) {
 	req := &qtypes.OpenAIChatRequest{Messages: answered([]qtypes.OpenAIChatMessage{{Role: "user", Content: "go"}}, []qtypes.ToolCall{
-		{ID: "x" + geminiStudioSignatureDelimiter + "U0lH", Name: "weather", Arguments: "{}"}, {ID: "x", Name: "temperature", Arguments: "{}"}}, sameID)}
+		{ID: "x::gts::U0lH", Name: "weather", Arguments: "{}"}, {ID: "x", Name: "temperature", Arguments: "{}"}}, sameID)}
 	payload, err := vertexGeminiPayload(t.Context(), req, nil, "gemini-3.8-flash")
 	if err != nil {
 		t.Fatal(err)
@@ -393,22 +458,23 @@ func TestStudioToolIndexes(t *testing.T) {
 		id, name string
 	}
 	for name, tc := range map[string]struct {
-		deltas []delta
-		want   []int
+		deltas         []delta
+		want, finished []int
 	}{
-		"every call has index 0":       {[]delta{{0, "a", "f"}, {0, "b", "f"}, {0, "c", "g"}}, []int{0, 1, 2}},
-		"calls without an ID":          {[]delta{{0, "", "f"}, {0, "", "f"}}, []int{0, 1}},
-		"arguments in later pieces":    {[]delta{{0, "a", "f"}, {0, "", ""}, {0, "b", "f"}, {0, "", ""}}, []int{0, 0, 1, 1}},
-		"ID on every piece":            {[]delta{{0, "a", "f"}, {0, "a", ""}, {0, "a", "f"}}, []int{0, 0, 0}},
-		"correct indexes, interleaved": {[]delta{{0, "a", "f"}, {1, "b", "f"}, {0, "", ""}, {1, "", ""}}, []int{0, 1, 0, 1}},
+		"every call has index 0":       {[]delta{{0, "a", "f"}, {0, "b", "f"}, {0, "c", "g"}}, []int{0, 1, 2}, []int{-1, 0, 1}},
+		"calls without an ID":          {[]delta{{0, "", "f"}, {0, "", "f"}}, []int{0, 1}, []int{-1, 0}},
+		"arguments in later pieces":    {[]delta{{0, "a", "f"}, {0, "", ""}, {0, "b", "f"}, {0, "", ""}}, []int{0, 0, 1, 1}, []int{-1, -1, 0, -1}},
+		"ID on every piece":            {[]delta{{0, "a", "f"}, {0, "a", ""}, {0, "a", "f"}}, []int{0, 0, 0}, []int{-1, -1, -1}},
+		"correct indexes, interleaved": {[]delta{{0, "a", "f"}, {1, "b", "f"}, {0, "", ""}, {1, "", ""}}, []int{0, 1, 0, 1}, []int{-1, -1, -1, -1}},
 	} {
 		var indexes studioToolIndexes
-		var got []int
+		var got, finished []int
 		for _, d := range tc.deltas {
-			got = append(got, indexes.resolve(d.index, d.id, d.name))
+			at, done := indexes.resolve(d.index, d.id, d.name)
+			got, finished = append(got, at), append(finished, done)
 		}
-		if !slices.Equal(got, tc.want) {
-			t.Errorf("%s: %v, want %v", name, got, tc.want)
+		if !slices.Equal(got, tc.want) || !slices.Equal(finished, tc.finished) {
+			t.Errorf("%s: %v finishing %v, want %v finishing %v", name, got, finished, tc.want, tc.finished)
 		}
 	}
 }
@@ -427,6 +493,7 @@ func TestStudioStreamRulesAreScoped(t *testing.T) {
 		{"gemini", whole, "tool_calls", 2, true},
 		{"google-ai-studio", strings.Replace(whole, `"stop"`, `"length"`, 1), "length", 2, true},
 		{"google-ai-studio", cut, "stop", 2, true},
+		{"google-ai-studio", strings.Replace(whole, `"stop"`, `"MALFORMED_FUNCTION_CALL"`, 1), "stop", 2, true},
 		{"deepseek", whole, "stop", 1, false},
 	} {
 		var native, client bytes.Buffer
