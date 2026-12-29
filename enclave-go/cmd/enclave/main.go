@@ -893,6 +893,7 @@ func serveOneRequest(
 			// timeout: authenticated clients may upload large prompt payloads.
 			_ = conn.SetReadDeadline(time.Time{})
 		},
+		func() error { return statsConn.WriteContinue(ctx) },
 		phases,
 	)
 	processingStartedAt := time.Now()
@@ -1943,7 +1944,7 @@ func serveOneRequest(
 }
 
 func closeWithoutReadErrorResponse(err error) bool {
-	if errors.Is(err, io.EOF) {
+	if errors.Is(err, io.EOF) || errors.Is(err, errContinueNotSent) {
 		return true
 	}
 	// A connection from the load balancer that does not begin with a valid

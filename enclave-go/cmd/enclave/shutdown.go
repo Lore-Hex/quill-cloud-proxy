@@ -44,6 +44,25 @@ func beginConnectionRequest(ctx context.Context) bool {
 	return true
 }
 
+// beforeConnectionCloses runs change unless shutdown has begun, and reports
+// whether it did. Shutdown closes idle connections, one that still waits for a
+// request's body among them, under a write deadline of its own: a change to
+// that deadline made here can never come after shutdown's.
+func beforeConnectionCloses(ctx context.Context, change func()) bool {
+	c, ok := ctx.Value(drainConnectionKey{}).(*drainConnection)
+	if !ok {
+		change()
+		return true
+	}
+	c.owner.mu.Lock()
+	defer c.owner.mu.Unlock()
+	if c.owner.draining || c.owner.shutdown.Err() != nil {
+		return false
+	}
+	change()
+	return true
+}
+
 func markConnectionIdle(ctx context.Context) bool {
 	c, ok := ctx.Value(drainConnectionKey{}).(*drainConnection)
 	if !ok {

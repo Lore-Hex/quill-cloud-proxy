@@ -500,7 +500,7 @@ func TestSealedReadRouteBoundaries(t *testing.T) {
 			raw := "GET /api/beta/batches/" + job.batch.ID + "?partial=1 HTTP/1.1\r\n" +
 				"Authorization: Bearer owner-key\r\nTR-Sealed-Header: " + job.headers.Header +
 				"\r\nTR-Sealed-Enc: " + job.headers.Enc + "\r\n\r\n"
-			method, target, bearer, _, _, headers, body, err := readRequestWithSealedRead(bufio.NewReader(strings.NewReader(raw)), nil, nil)
+			method, target, bearer, _, _, headers, body, err := readRequestWithSealedRead(bufio.NewReader(strings.NewReader(raw)), nil, nil, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
