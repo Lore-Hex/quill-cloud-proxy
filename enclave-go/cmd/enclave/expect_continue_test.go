@@ -46,9 +46,13 @@ func testAClientThatWaitsForContinueIsAnswered(t *testing.T) {
 		if _, err := io.WriteString(client, "GET /health HTTP/1.1\r\nHost: test\r\nExpect: 100-continue\r\nContent-Length: 6\r\n\r\n"); err != nil {
 			t.Fatal(err)
 		}
+		asked := time.Now()
 		interim := make([]byte, len(interimContinue))
 		if _, err := io.ReadFull(reader, interim); err != nil || string(interim) != interimContinue {
 			t.Fatalf("request %d: got %q (%v) before the body, want %q", request, interim, err, interimContinue)
+		}
+		if waited := time.Since(asked); waited != 0 {
+			t.Fatalf("request %d: the client waited %s to be told to go on", request, waited)
 		}
 		if _, err := io.WriteString(client, "abcdef"); err != nil {
 			t.Fatal(err)
@@ -109,6 +113,8 @@ func TestContinueIsSentOnlyWhenTheClientWaitsForIt(t *testing.T) {
 		{"did not ask", "1.1", "Content-Length: 6\r\n", []string{"", "abcdef"}, false, 200},
 		{"after a quoted comma", "1.1", "Expect: note=\"a\\\",b\", 100-continue\r\nContent-Length: 6\r\n", []string{"", "abcdef"}, true, 200},
 		{"inside a quoted value", "1.1", "Expect: note=\"a,100-continue,b\"\r\nContent-Length: 6\r\n", []string{"", "abcdef"}, false, 200},
+		{"second field", "1.1", "Expect: other\r\nExpect: 100-continue\r\nContent-Length: 6\r\n", []string{"", "abcdef"}, true, 200},
+		{"quote across fields", "1.1", "Expect: note=\"a\r\nExpect: b\", 100-continue\r\nContent-Length: 6\r\n", []string{"", "abcdef"}, true, 200},
 		{"unfinished quote", "1.1", "Expect: note=\"a,100-continue\\\r\nContent-Length: 6\r\n", []string{"", "abcdef"}, false, 200},
 		{"another expectation", "1.1", "Expect: 100-continued\r\nContent-Length: 6\r\n", []string{"", "abcdef"}, false, 200},
 		{"no body", "1.1", expect, nil, false, 200},
@@ -150,6 +156,7 @@ func TestContinueIsSentOnlyWhenTheClientWaitsForIt(t *testing.T) {
 type deadlineConn struct {
 	*chunkConn
 	onWrite   func()
+	refuse    error
 	writes    int
 	deadlines []time.Time
 	closed    bool
@@ -157,7 +164,7 @@ type deadlineConn struct {
 
 func (c *deadlineConn) SetWriteDeadline(deadline time.Time) error {
 	c.deadlines = append(c.deadlines, deadline)
-	return nil
+	return c.refuse
 }
 
 func (c *deadlineConn) Write(p []byte) (int, error) {
@@ -193,6 +200,16 @@ func TestAFailedContinueEndsTheConnection(t *testing.T) {
 	}
 	if !strings.Contains(logs, "enclave.request_end") || !strings.Contains(logs, " status=0 ") {
 		t.Fatalf("logged %q, want an end without a status", logs)
+	}
+}
+
+// Without a deadline the interim write could wait for the client for ever.
+func TestAContinueIsNotWrittenWithoutADeadline(t *testing.T) {
+	conn := newWaitingConn()
+	conn.refuse = errors.New("no deadline")
+	stats := &responseStatsConn{Conn: conn}
+	if err := stats.WriteContinue(t.Context()); !errors.Is(err, errContinueNotSent) || !errors.Is(err, conn.refuse) || conn.writes != 0 {
+		t.Fatalf("error %v after %d writes, want the deadline's error and no write", err, conn.writes)
 	}
 }
 

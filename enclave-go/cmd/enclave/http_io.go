@@ -185,22 +185,26 @@ var errContinueNotSent = errors.New("client was not told to send its body")
 func (c *responseStatsConn) WriteContinue(ctx context.Context) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
+	var err error
 	open := beforeConnectionCloses(ctx, func() {
 		if responseWriteTimeout > 0 {
-			_ = c.Conn.SetWriteDeadline(time.Now().Add(responseWriteTimeout))
+			err = c.Conn.SetWriteDeadline(time.Now().Add(responseWriteTimeout))
 		}
 	})
 	if !open {
 		return errContinueNotSent
 	}
-	if _, err := io.WriteString(c.Conn, "HTTP/1.1 100 Continue\r\n\r\n"); err != nil {
+	if err != nil {
+		return fmt.Errorf("%w: %w", errContinueNotSent, err)
+	}
+	if _, err = io.WriteString(c.Conn, "HTTP/1.1 100 Continue\r\n\r\n"); err != nil {
 		return fmt.Errorf("%w: %w", errContinueNotSent, err)
 	}
 	beforeConnectionCloses(ctx, func() { _ = c.Conn.SetWriteDeadline(time.Time{}) })
 	return nil
 }
 
-// expectsContinue reports whether an Expect field asks for "100 Continue". A
+// expectsContinue reports whether the Expect field asks for "100 Continue". A
 // comma inside a quoted value does not separate expectations.
 func expectsContinue(field string) bool {
 	start, quoted := 0, false
@@ -503,7 +507,7 @@ func readRequestWithSealedRead(
 	contentLengthSeen := false
 	hostSeen := false
 	transferEncodingSeen := false
-	expectContinue := false
+	expect := ""
 	headerCount := 0
 	// The app's public name: the first non-empty of X-NYTE-Title,
 	// X-OpenRouter-Title and X-Title, resolved after every field is read so
@@ -664,11 +668,12 @@ func readRequestWithSealedRead(
 		case "transfer-encoding":
 			transferEncodingSeen = true
 		case "expect":
-			// HTTP/1.0 has no interim responses. Any other expectation is
-			// ignored, as it always was.
-			if attribution.httpVersion == "HTTP/1.1" && expectsContinue(v) {
-				expectContinue = true
+			// Repeated fields combine as one comma-separated list; the header
+			// byte limit above bounds the total.
+			if expect != "" {
+				expect += ", "
 			}
+			expect += v
 		}
 	}
 	for _, title := range []string{nyteTitle, openRouterTitle, legacyTitle} {
@@ -692,7 +697,10 @@ func readRequestWithSealedRead(
 	if headersRead != nil {
 		headersRead()
 	}
-	if expectContinue && contentLength > 0 && br.Buffered() == 0 && sendContinue != nil {
+	// HTTP/1.0 has no interim responses. Any other expectation is ignored, as it
+	// always was.
+	if sendContinue != nil && contentLength > 0 && br.Buffered() == 0 &&
+		attribution.httpVersion == "HTTP/1.1" && expectsContinue(expect) {
 		if err := sendContinue(); err != nil {
 			return "", "", "", "", attribution, batchapi.SealedReadHeaders{}, nil, err
 		}
