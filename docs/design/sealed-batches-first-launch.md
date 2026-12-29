@@ -841,7 +841,11 @@ through that release too. An epoch that is made is not sealed to at
 once either: an instance advertises it after it has held it for thirty
 minutes (or the epoch is twelve hours old) and the epoch has spread (D,
 "The keyring"), and when its document names it. An alert fires when the
-newest epoch has less than twelve hours of seal window left.
+epoch that an instance prefers has less than three days of seal window left.
+Epochs that are made in time always leave more, also at an instance that has
+just started and still prefers the one before the newest. After a release is
+taken back to an image that makes the next epoch on day six, the alert fires
+from day four on.
 
 If that state lasted until every epoch had expired, five weeks after
 the last seal window closed, no instance would hold anything and no

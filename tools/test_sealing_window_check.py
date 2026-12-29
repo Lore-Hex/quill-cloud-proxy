@@ -132,13 +132,13 @@ class LookTests(unittest.TestCase):
                               self.output.getvalue(), re.MULTILINE)),
             ["203.0.113.1", "203.0.113.2", "203.0.113.3", NAME])
 
-    def test_the_preferred_key_needs_twelve_hours_at_every_address(self) -> None:
-        self.assertEqual(self.look(answer(12 * HOUR), api=answer(12 * HOUR)), [])
+    def test_the_preferred_key_needs_three_days_at_every_address(self) -> None:
+        self.assertEqual(self.look(answer(72 * HOUR), api=answer(72 * HOUR)), [])
         said = "{}: its key for new batches is good for {} hours more"
-        self.assertEqual(self.look(answer(GOOD), answer(12 * HOUR - 1), answer(GOOD)),
-                         [said.format("203.0.113.2", "12.0")])
-        self.assertEqual(self.look(answer(11 * HOUR), answer(9 * HOUR)),
-                         [said.format("203.0.113.1", "11.0"), said.format("203.0.113.2", "9.0")])
+        self.assertEqual(self.look(answer(GOOD), answer(72 * HOUR - 1), answer(GOOD)),
+                         [said.format("203.0.113.2", "72.0")])
+        self.assertEqual(self.look(answer(71 * HOUR), answer(9 * HOUR)),
+                         [said.format("203.0.113.1", "71.0"), said.format("203.0.113.2", "9.0")])
         self.assertEqual(self.look(api=answer(HOUR)), [said.format(NAME, "1.0")])
 
     def test_another_key_does_not_help(self) -> None:
@@ -278,7 +278,7 @@ class LookTests(unittest.TestCase):
 class RuleTests(unittest.TestCase):
     def test_the_preferred_key_is_judged_as_in_the_shared_vectors(self) -> None:
         """Each case that is not about the list's bundle: with the minute's margin of a
-        client in place of the twelve hours, the check takes the answers that a
+        client in place of the three days, the check takes the answers that a
         client takes, and no other."""
         keys = skc.StaticKeySource({key["kid"]: skc.parse_rsa_jwk(key)
                                     for key in json.loads(VECTORS["jwks_json"])["keys"]})
@@ -426,9 +426,22 @@ class RepositoryTests(unittest.TestCase):
         spec.loader.exec_module(module)
         self.assertEqual(window.MAX_LIST_AGE_SECONDS, module.MAX_AGE_SECONDS)
         design = (ROOT / "docs/design/sealed-batches-first-launch.md").read_text(encoding="utf-8")
-        self.assertIn("newest epoch has less than twelve hours of seal window left",
+        self.assertIn("epoch that an instance prefers has less than three days of seal window left.",
                       " ".join(design.split()))
-        self.assertEqual(window.MIN_SEAL_SECONDS, 12 * HOUR)
+        self.assertEqual(window.MIN_SEAL_SECONDS, 72 * HOUR)
+
+    def test_keys_that_are_made_in_time_raise_no_alarm(self) -> None:
+        """The next key is due when the newest has four days left. A gateway that has just
+        started can prefer the one before until the new one is half a day old. That
+        leaves half a day for a release that is under way when a key is due."""
+        source = (ROOT / "enclave-go/internal/custody/limits.go").read_text(encoding="utf-8")
+
+        def hours(name: str, unit: str) -> int:
+            return int(re.search(rf"^\t{name} int64 = (\d+) \* {unit}60 \* 60$", source, re.MULTILINE)[1])
+
+        due, old = hours("rotationMarginSeconds", r"24 \* ") * 24, hours("oldEpochSeconds", "")
+        self.assertEqual((due, old), (96, 12))
+        self.assertEqual((due - old) * HOUR - window.MIN_SEAL_SECONDS, 12 * HOUR)
 
     def test_the_membership_record_is_the_one_that_the_dns_job_writes(self) -> None:
         source = (ROOT / "tools/reconcile-enclave-dns.py").read_text(encoding="utf-8")
