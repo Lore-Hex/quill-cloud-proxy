@@ -18,7 +18,7 @@ import (
 const (
 	model    = "z-ai/glm-5.3-flash"
 	endpoint = "https://cloud-api.near.ai/v1/chat/completions"
-	gateway  = "efe336dd37af641ca30fadf454560db472f7a9befa3c069d04bcd57f406f74e3"
+	gateway  = "e3c3fa00bff8be50c7342431af1c5c8fe0ce8ad0a2458839a15a0feecb3eb7ae"
 	worker   = "d7871cce53c04f1ceae14ec277e2c33b83d275ce0ee8158bac3362113d67f19b"
 	// The machine whose history was reviewed, from its measured boot events.
 	instance = "19aea1693533dc2d529db03e3f725f20bde8d66d"
