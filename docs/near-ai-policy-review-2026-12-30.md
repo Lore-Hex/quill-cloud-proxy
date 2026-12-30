@@ -25,9 +25,10 @@ and provenance were verified again.
 The whole text of both compose files was compared. Apart from comments, the change
 only removes:
 
-- the `usage-signing-helper` service, which supplied AWS credentials for usage
-  reports to SQS. `usage-events-signing-helper`, which supplies them for usage
-  events (SNS topics and the spill queue), stays, with the same configuration;
+- the `usage-signing-helper` service, configured to supply AWS credentials for
+  usage reports to SQS. `usage-events-signing-helper`, configured to supply them
+  for usage events (SNS topics and the spill queue), stays, with the same
+  configuration;
 - the database settings of `cloud-api`, and the part of `api-init` that wrote the
   database password and CA files;
 - the model discovery URL, refresh interval and timeout, the SQS usage queue
