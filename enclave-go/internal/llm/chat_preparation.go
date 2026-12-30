@@ -63,7 +63,11 @@ func PrepareChatRequest(provider, upstreamModel string, req *qtypes.OpenAIChatRe
 	}
 	reqBody := buildOpenAICompatibleRequest(provider, upstreamID, req, body, msgs)
 	if provider == "openuncensored" {
-		reqBody.Routing = &ouRouting{Only: []string{"openuncensored"}, AllowFallbacks: false}
+		host := ouHost(model, upstreamID)
+		if host == "" {
+			return PreparedChatRequest{}, fmt.Errorf("llm/openuncensored: missing authorized host")
+		}
+		reqBody.Routing = &ouRouting{Only: []string{host}, AllowFallbacks: false}
 	}
 	if managedTextProvider(provider) {
 		// Only the default text tariff is metered. No paid search or priority.

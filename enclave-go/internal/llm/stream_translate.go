@@ -123,12 +123,12 @@ func translateChatStreamWithLines(r io.Reader, w io.Writer, provider string, pol
 		// The serving checkpoint is returned on every chunk, including usage.
 		expectedModel = relicNative + "/lc7chat-s3r400-step425"
 	}
-	edition := managedEditionID(normalized)
-	if edition != "" {
-		if native != edition {
+	edition := openEditionProvider(normalized)
+	if edition {
+		if !managedTextID(normalized, native) {
 			return invalid()
 		}
-		expectedModel = edition
+		expectedModel = native
 	} else if normalized == "river" {
 		if !riverChatID(native) {
 			return invalid()
@@ -190,14 +190,18 @@ func translateChatStreamWithLines(r io.Reader, w io.Writer, provider string, pol
 		}
 
 		var chunk struct {
-			ID            json.RawMessage               `json:"id"`
-			Model         json.RawMessage               `json:"model"`
-			Error         *json.RawMessage              `json:"error"`
-			ServiceTier   string                        `json:"service_tier"`
-			Citations     []string                      `json:"citations"`
-			SearchResults []qtypes.ProviderSearchResult `json:"search_results"`
-			Decision      json.RawMessage               `json:"decision"`
-			Choices       []struct {
+			OU struct {
+				Estimated bool `json:"usage_estimated"`
+			} `json:"ou"`
+			UsageEstimated bool                          `json:"usage_estimated"`
+			ID             json.RawMessage               `json:"id"`
+			Model          json.RawMessage               `json:"model"`
+			Error          *json.RawMessage              `json:"error"`
+			ServiceTier    string                        `json:"service_tier"`
+			Citations      []string                      `json:"citations"`
+			SearchResults  []qtypes.ProviderSearchResult `json:"search_results"`
+			Decision       json.RawMessage               `json:"decision"`
+			Choices        []struct {
 				Index json.RawMessage `json:"index"`
 				Delta struct {
 					Error   *json.RawMessage `json:"error"`
@@ -256,9 +260,12 @@ func translateChatStreamWithLines(r io.Reader, w io.Writer, provider string, pol
 			// Check every event, including the usage trailer. A different
 			// upstream ID is not an alias just because the text looks valid.
 			var model string
+			if edition && (chunk.UsageEstimated || chunk.OU.Estimated || (chunk.Usage != nil && chunk.Usage.Estimated)) {
+				return invalid()
+			}
 			// Some direct editions omit the model on their usage-only trailer.
 			// Never allow that exception on an answer or a conflicting ID.
-			meterOnly := edition != "" && sawFinish && len(chunk.Model) == 0 && len(chunk.Choices) == 0 && chunk.Usage != nil
+			meterOnly := edition && sawFinish && len(chunk.Model) == 0 && len(chunk.Choices) == 0 && chunk.Usage != nil
 			if !meterOnly && (json.Unmarshal(chunk.Model, &model) != nil || model != expectedModel) {
 				return invalid()
 			}
@@ -728,6 +735,7 @@ type openAIToolCallAccumulator struct {
 // openAIStreamUsage is the OpenAI chat-completions stream usage object.
 // Also constructed by the Gemini path from usageMetadata.
 type openAIStreamUsage struct {
+	Estimated               bool                      `json:"usage_estimated,omitempty"`
 	PromptTokens            int                       `json:"prompt_tokens"`
 	CompletionTokens        int                       `json:"completion_tokens"`
 	TotalTokens             int                       `json:"total_tokens"`

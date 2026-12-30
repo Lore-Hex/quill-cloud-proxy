@@ -204,9 +204,15 @@ func (m *multiClient) InvokeStreaming(
 		if client == nil || req == nil || option.Model == "" || option.EndpointID != option.Model+"@"+provider+"/prepaid" ||
 			!strings.EqualFold(option.UsageType, "Credits") || option.ProviderAPIKey != "" ||
 			!managedTextID(provider, option.UpstreamModel) || (provider == "onton" && option.Model != option.UpstreamModel) ||
-			(managedEditionID(provider) != "" && !openEditionAllowed(req.Provider, provider, option.Model)) ||
+			(openEditionProvider(provider) && !openEditionAllowed(req.Provider, provider, option.Model, option.UpstreamModel)) ||
 			(provider == "general-reasoning" && option.Model != "general-reasoning/"+relicNative) {
 			return fmt.Errorf("llm/%s: managed text chat route required", provider)
+		}
+		if openEditionProvider(provider) {
+			// Bind host selection to the authorized route, not a caller alias.
+			authorized := *req
+			authorized.Model = option.Model
+			req = &authorized
 		}
 		return client.InvokeStreaming(ctx, req, body, out, options...)
 	}
@@ -517,9 +523,8 @@ func (m *multiClient) standardChatAdapter(provider string) *openAICompatibleClie
 	}
 }
 
-func openEditionAllowed(p *qtypes.ProviderRouting, provider, model string) bool {
-	native := managedEditionID(provider)
-	if native == "" || model != provider+"/"+strings.TrimPrefix(native, provider+"/") {
+func openEditionAllowed(p *qtypes.ProviderRouting, provider, model, native string) bool {
+	if !openEditionMatches(provider, model, native) {
 		return false
 	}
 	if p == nil {
