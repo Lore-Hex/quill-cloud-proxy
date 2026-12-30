@@ -469,7 +469,7 @@ func invokeOpenAICompatibleStreamingWithClientOptions(
 		}
 		return &upstreamHTTPError{status: resp.StatusCode, body: string(errBody), requestID: providerRequestID(resp.Header)}
 	}
-	if provider == "openuncensored" && !ouServingMatch(resp.Header, upstreamID) {
+	if provider == "openuncensored" && !ouServingMatch(resp.Header, upstreamID, ouHost(req.Model, upstreamID)) {
 		return fmt.Errorf("llm/openuncensored: unconfirmed serving route")
 	}
 	if provider == "openai" {
@@ -1416,8 +1416,11 @@ func doublewordChatID(id string) bool {
 const ontonNative = "onton/ontology-neural"
 
 // Never treat an aggregator's cheapest offer as its own GPU route.
-func ouServingMatch(headers http.Header, model string) bool {
-	for field, want := range map[string]string{"X-OU-Model": model, "X-OU-Provider": "openuncensored", "X-OU-Attempts": "1"} {
+func ouServingMatch(headers http.Header, model, host string) bool {
+	if host == "" {
+		return false
+	}
+	for field, want := range map[string]string{"X-OU-Model": model, "X-OU-Provider": host, "X-OU-Attempts": "1"} {
 		values := headers.Values(field)
 		if len(values) != 1 || values[0] != want {
 			return false
@@ -1426,20 +1429,51 @@ func ouServingMatch(headers http.Header, model string) bool {
 	return true
 }
 
-// Restrict these managed editions to an exact catalog ID and native ID.
-// Lebrel here is the Open relay only, never a verified worker connection.
-func managedEditionID(provider string) string {
+func openEditionProvider(provider string) bool {
 	switch provider {
-	case "heabsy":
-		return "qwen38-unc"
-	case "refuseless":
-		return "glm-5.3-flash-abliterated"
-	case "lebrel":
-		return "lebrel/deepseek-v4.1-flash-uncensored"
-	case "openuncensored":
-		return "deepseek-v4.1-flash-1214-uncensored"
+	case "heabsy", "refuseless", "lebrel", "openuncensored":
+		return true
+	}
+	return false
+}
+
+// Bare OpenUncensored editions are always own-host. Relay routes have a
+// distinct authorized model ID, price and receipt, never an alternate host.
+func ouHost(model, native string) string {
+	name, ok := strings.CutPrefix(model, "openuncensored/")
+	if !ok || !editionName(native) {
+		return ""
+	}
+	if name == native {
+		return "openuncensored"
+	}
+	host, suffix, ok := strings.Cut(name, "--")
+	if ok && suffix == native {
+		switch host {
+		case "heabsy", "lyber", "venice", "abliteration-ai", "refuseless":
+			return host
+		}
 	}
 	return ""
+}
+
+var editionPart = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,126}$`)
+
+func editionName(name string) bool {
+	return editionPart.MatchString(name) && !strings.Contains(name, "..") &&
+		!strings.Contains(name, "--") && !strings.HasSuffix(name, "-")
+}
+
+func openEditionMatches(provider, model, native string) bool {
+	if !openEditionProvider(provider) || !managedTextID(provider, native) {
+		return false
+	}
+	if provider == "openuncensored" {
+		return ouHost(model, native) != ""
+	}
+	// Lebrel names routed models as author/model and its own as lebrel/model.
+	name := strings.TrimPrefix(native, provider+"/")
+	return model == provider+"/"+strings.Replace(name, "/", "--", 1)
 }
 
 func managedTextProvider(provider string) bool {
@@ -1447,15 +1481,19 @@ func managedTextProvider(provider string) bool {
 	case "particle", "primalabs", "liquid", "inference-net", "hetzner", "lithosai", "onton", "general-reasoning":
 		return true
 	}
-	return managedEditionID(provider) != ""
+	return openEditionProvider(provider)
 }
 
 var managedTextName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,159}$`)
 
 // Only use the native identifier supplied by the authorized catalog row.
 func managedTextID(provider, id string) bool {
-	if edition := managedEditionID(provider); edition != "" {
-		return id == edition
+	if provider == "lebrel" {
+		lab, name, ok := strings.Cut(id, "/")
+		return ok && editionName(lab) && editionName(name)
+	}
+	if openEditionProvider(provider) {
+		return editionName(id)
 	}
 	if strings.Contains(id, "..") {
 		return false

@@ -102,6 +102,10 @@ func TestHetznerManagedEmbeddings(t *testing.T) {
 func TestManagedTextDispatch(t *testing.T) {
 	for _, tc := range []struct{ slug, host, path, native string }{
 		{"heabsy", "api.heabsy.com", "/v1", "qwen38-unc"},
+		{"heabsy", "api.heabsy.com", "/v1", "qwen38-fable"},
+		{"refuseless", "api.refuseless.com", "/v1", "future-chat"},
+		{"openuncensored", "api.openuncensored.com", "/v1", "qwen4-35b-a3b-uncensored"},
+		{"lebrel", "attested.lebrel.ai", "/v1", "z-ai/glm-5.4"},
 		{"refuseless", "api.refuseless.com", "/v1", "glm-5.3-flash-abliterated"},
 		{"openuncensored", "api.openuncensored.com", "/v1", "deepseek-v4.1-flash-1214-uncensored"},
 		{"lebrel", "attested.lebrel.ai", "/v1", "lebrel/deepseek-v4.1-flash-uncensored"},
@@ -142,7 +146,7 @@ data: {"choices":[],"usage":{"prompt_tokens":9,"completion_tokens":6,"total_toke
 data: [DONE]
 
 `
-				if managedEditionID(tc.slug) != "" {
+				if openEditionProvider(tc.slug) {
 					stream = strings.Replace(stream, `{"choices"`, `{"model":"`+tc.native+`","choices"`, 1)
 				}
 				headers := http.Header{"Content-Type": {"text/event-stream"}}
@@ -160,8 +164,8 @@ data: [DONE]
 			})}
 			m := &multiClient{direct: clients}
 			req := qtypes.OpenAIChatRequest{Model: "example/chat"}
-			if managedEditionID(tc.slug) != "" {
-				req.Model = tc.slug + "/" + strings.TrimPrefix(tc.native, tc.slug+"/")
+			if openEditionProvider(tc.slug) {
+				req.Model = tc.slug + "/" + strings.Replace(strings.TrimPrefix(tc.native, tc.slug+"/"), "/", "--", 1)
 			}
 			body := &qtypes.AnthropicMessagesRequest{MaxTokens: 32, Messages: []qtypes.AnthropicMessage{{Role: "user", Content: "Reply OK"}}}
 			good := InvokeOptions{Provider: tc.slug, UsageType: "Credits", Model: req.Model, EndpointID: req.Model + "@" + tc.slug + "/prepaid", UpstreamModel: tc.native}
@@ -171,7 +175,7 @@ data: [DONE]
 				func(o *InvokeOptions, _ *qtypes.OpenAIChatRequest) { o.UpstreamModel = "" },
 				func(o *InvokeOptions, _ *qtypes.OpenAIChatRequest) { o.UpstreamModel = "../other" },
 				func(o *InvokeOptions, _ *qtypes.OpenAIChatRequest) {
-					if managedEditionID(tc.slug) != "" {
+					if openEditionProvider(tc.slug) {
 						o.Model = "another/edition"
 						o.EndpointID = o.Model + "@" + tc.slug + "/prepaid"
 					} else {
@@ -206,19 +210,19 @@ func TestOURequiresOneOwnAttempt(t *testing.T) {
 		h.Set("X-OU-Provider", "openuncensored")
 		h.Set("X-OU-Model", "id")
 		h.Set("X-OU-Attempts", "1")
-		if !ouServingMatch(h, "id") {
+		if !ouServingMatch(h, "id", "openuncensored") {
 			t.Fatal("valid self-hosted receipt rejected")
 		}
 		h.Add(field, "other")
-		if ouServingMatch(h, "id") {
+		if ouServingMatch(h, "id", "openuncensored") {
 			t.Fatal("accepted conflicting receipt")
 		}
 		h.Del(field)
-		if ouServingMatch(h, "id") {
+		if ouServingMatch(h, "id", "openuncensored") {
 			t.Fatal("accepted missing receipt")
 		}
 		h.Set(field, "other")
-		if ouServingMatch(h, "id") {
+		if ouServingMatch(h, "id", "openuncensored") {
 			t.Fatal("accepted fallback receipt")
 		}
 	}
@@ -242,6 +246,9 @@ data: [DONE]
 		t.Fatal(err)
 	}
 	for _, pair := range [][2]string{{native, "other"}, {`"total_tokens":11`, `"total_tokens":9`},
+		{`"total_tokens":11`, `"total_tokens":11,"usage_estimated":true`},
+		{`"choices":[]`, `"usage_estimated":true,"choices":[]`},
+		{`"choices":[]`, `"ou":{"usage_estimated":true},"choices":[]`},
 		{`"choices":[]`, `"model":"other","choices":[]`}, {"data: [DONE]", ""}} {
 		if run(strings.Replace(stream, pair[0], pair[1], 1)) == nil {
 			t.Fatal("accepted mismatched edition or incomplete result")
@@ -257,16 +264,61 @@ func TestOpenEditionPrivacy(t *testing.T) {
 		"openuncensored": "openuncensored/deepseek-v4.1-flash-1214-uncensored",
 		"refuseless":     "refuseless/glm-5.3-flash-abliterated",
 	} {
-		if !openEditionAllowed(&qtypes.ProviderRouting{MinPrivacy: "open"}, slug, id) {
+		native := strings.TrimPrefix(id, slug+"/")
+		if slug == "lebrel" {
+			native = id
+		}
+		if !openEditionAllowed(&qtypes.ProviderRouting{MinPrivacy: "open"}, slug, id, native) {
 			t.Fatal("open route incorrectly rejected")
 		}
 		for _, p := range []qtypes.ProviderRouting{
 			{MinPrivacy: "ZDR"}, {MinPrivacy: "trusted"}, {MinPrivacy: "verified"},
 			{MinPrivacy: "confidential"}, {DataCollection: "deny"}, {ZDR: &zdr},
 		} {
-			if openEditionAllowed(&p, slug, id) {
+			if openEditionAllowed(&p, slug, id, native) {
 				t.Fatalf("accepted private floor on %s", slug)
 			}
 		}
+	}
+}
+
+func TestOpenEditionBindsAuthorizedModelAndHost(t *testing.T) {
+	for _, tc := range []struct{ slug, model, native string }{
+		{"heabsy", "heabsy/qwen38", "qwen38-unc"},
+		{"refuseless", "refuseless/model", "model:latest"},
+		{"openuncensored", "openuncensored/x--test", "test"},
+		{"openuncensored", "openuncensored/lyber--test", "lyber--test"},
+		{"openuncensored", "openuncensored/lyber--test", "other"},
+		{"lebrel", "lebrel/other", "lab/other"},
+		{"lebrel", "lebrel/test", "lebrel/../test"},
+		{"heabsy", "heabsy/qwen/variant", "qwen/variant"},
+	} {
+		if openEditionAllowed(nil, tc.slug, tc.model, tc.native) {
+			t.Fatal("accepted unbound route:", tc)
+		}
+	}
+	const id = "openuncensored/lyber--test"
+	if !openEditionAllowed(nil, "openuncensored", id, "test") {
+		t.Fatal("rejected exact relay")
+	}
+	msgs := []ChatMessage{{Role: "user", Content: "Reply OK"}}
+	wire, err := PrepareChatRequest("openuncensored", "test", &qtypes.OpenAIChatRequest{Model: id}, &qtypes.AnthropicMessagesRequest{MaxTokens: 16}, msgs, ChatPreparationOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var body openAICompatibleRequest
+	if err := json.Unmarshal(wire.Bytes, &body); err != nil {
+		t.Fatal(err)
+	}
+	if body.Model != "test" || body.Routing == nil ||
+		body.Routing.AllowFallbacks || len(body.Routing.Only) != 1 || body.Routing.Only[0] != "lyber" {
+		t.Fatalf("missing exact relay pin: model=%q routing=%+v", body.Model, body.Routing)
+	}
+	h := http.Header{}
+	h.Set("X-OU-Provider", "lyber")
+	h.Set("X-OU-Model", "test")
+	h.Set("X-OU-Attempts", "1")
+	if !ouServingMatch(h, "test", ouHost(id, "test")) || ouServingMatch(h, "test", ouHost("openuncensored/test", "test")) {
+		t.Fatal("downstream host substitution")
 	}
 }
