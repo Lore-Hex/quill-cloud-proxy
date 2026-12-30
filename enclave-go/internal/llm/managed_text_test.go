@@ -150,6 +150,10 @@ data: [DONE]
 					stream = strings.Replace(stream, `{"choices"`, `{"model":"`+tc.native+`","choices"`, 1)
 				}
 				headers := http.Header{"Content-Type": {"text/event-stream"}}
+				if tc.slug == "lebrel" && tc.native == "z-ai/glm-5.4" {
+					headers.Set("X-Lebrel-Upstream", "alibaba/model-studio")
+					stream = strings.Replace(stream, `"z-ai/glm-5.4"`, `"glm-5.4"`, 1)
+				}
 				if tc.slug == "openuncensored" {
 					if wire.Routing == nil || wire.Routing.AllowFallbacks || len(wire.Routing.Only) != 1 || wire.Routing.Only[0] != tc.slug {
 						t.Fatal("missing self-hosted pin")
@@ -278,6 +282,40 @@ func TestOpenEditionPrivacy(t *testing.T) {
 			if openEditionAllowed(&p, slug, id, native) {
 				t.Fatalf("accepted private floor on %s", slug)
 			}
+		}
+	}
+}
+
+func TestLebrelBindsServingHostAndWireRevision(t *testing.T) {
+	for _, tc := range []struct{ native, host, model string }{
+		{"deepseek/deepseek-v4.1-flash", "alibaba/model-studio", "deepseek-v4.1-flash-1214"},
+		{"qwen/qwen4-max", "alibaba/model-studio", "qwen4-max"},
+		{"moonshotai/kimi-k3.1-pro", "alibaba/model-studio", "kimi-k3.1-pro"},
+		{"z-ai/glm-5.3-flash", "zai/api-flash", "glm-5.3-flash"},
+	} {
+		h := http.Header{}
+		h.Set("X-Lebrel-Upstream", tc.host)
+		if !lebrelServingMatch(h, tc.native) || lebrelServingMatch(nil, tc.native) || lebrelServingMatch(h, "other/model") {
+			t.Fatal("wrong host check", tc.native)
+		}
+		h.Add("X-Lebrel-Upstream", "other")
+		if lebrelServingMatch(h, tc.native) {
+			t.Fatal("ambiguous host")
+		}
+		h.Set("X-Lebrel-Upstream", "other")
+		if lebrelServingMatch(h, tc.native) {
+			t.Fatal("host mismatch")
+		}
+		translate := func(id string) error {
+			stream := `data: {"model":"` + id + `","choices":[{"delta":{"content":"OK"},"finish_reason":"stop"}],"usage":{"prompt_tokens":9,"completion_tokens":2,"total_tokens":11}}
+
+data: [DONE]
+
+`
+			return translateChatStreamForModel(strings.NewReader(stream), io.Discard, "lebrel", standardChatStream, tc.native)
+		}
+		if translate(tc.model) != nil || translate(tc.model+"-other") == nil || translate(tc.native) == nil {
+			t.Fatal("unbound relay model", tc.native)
 		}
 	}
 }

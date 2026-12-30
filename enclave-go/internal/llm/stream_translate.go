@@ -129,6 +129,12 @@ func translateChatStreamWithLines(r io.Reader, w io.Writer, provider string, pol
 			return invalid()
 		}
 		expectedModel = native
+		if normalized == "lebrel" {
+			_, expectedModel = lebrelReceipt(native)
+			if expectedModel == "" {
+				return invalid()
+			}
+		}
 	} else if normalized == "river" {
 		if !riverChatID(native) {
 			return invalid()

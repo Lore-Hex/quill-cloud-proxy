@@ -472,6 +472,9 @@ func invokeOpenAICompatibleStreamingWithClientOptions(
 	if provider == "openuncensored" && !ouServingMatch(resp.Header, upstreamID, ouHost(req.Model, upstreamID)) {
 		return fmt.Errorf("llm/openuncensored: unconfirmed serving route")
 	}
+	if provider == "lebrel" && !lebrelServingMatch(resp.Header, upstreamID) {
+		return fmt.Errorf("llm/lebrel: unconfirmed serving route")
+	}
 	if provider == "openai" {
 		openAISafetyEgress.observe(resp, bodyBytes, options.openAISafetyIdentifier, options.callerSafety)
 	}
@@ -1435,6 +1438,41 @@ func openEditionProvider(provider string) bool {
 		return true
 	}
 	return false
+}
+
+// Lebrel relays report the serving host in a header and its exact local model
+// on each event. Only the documented primary path qualifies, not an alternate
+// provider or a different revision reached by upstream failover.
+func lebrelReceipt(native string) (host, model string) {
+	if !managedTextID("lebrel", native) {
+		return "", ""
+	}
+	switch native {
+	case "deepseek/deepseek-v4.1-flash":
+		return "alibaba/model-studio", "deepseek-v4.1-flash-1214"
+	case "z-ai/glm-5.3-flash":
+		return "zai/api-flash", "glm-5.3-flash"
+	}
+	lab, name, _ := strings.Cut(native, "/")
+	switch lab {
+	case "lebrel":
+		return "", native
+	case "moonshotai", "qwen", "z-ai":
+		return "alibaba/model-studio", name
+	}
+	return "", ""
+}
+
+func lebrelServingMatch(headers http.Header, native string) bool {
+	host, expected := lebrelReceipt(native)
+	if expected == "" {
+		return false
+	}
+	if host == "" {
+		return true
+	}
+	values := headers.Values("X-Lebrel-Upstream")
+	return len(values) == 1 && values[0] == host
 }
 
 // Bare OpenUncensored editions are always own-host. Relay routes have a
