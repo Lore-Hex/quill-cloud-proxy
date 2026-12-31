@@ -43,12 +43,15 @@ func invokeMapleWith(ctx context.Context, key string, req *qtypes.OpenAIChatRequ
 	if tier := strings.TrimSpace(req.ServiceTier); tier != "" && tier != "default" {
 		return &upstreamHTTPError{status: http.StatusBadRequest, body: "Maple supports the default service tier only"}
 	}
-	messages, err := openAICompatibleMessagesWithFetchedImages(ctx, body)
-	if err != nil {
+	var prepared PreparedChatRequest
+	if err := fetchedLast(ctx, body, func(ctx context.Context) error {
+		messages, err := openAICompatibleMessagesWithFetchedImages(ctx, body)
+		if err != nil {
+			return err
+		}
+		prepared, err = PrepareChatRequest("maple", option.UpstreamModel, req, body, messages, ChatPreparationOptions{})
 		return err
-	}
-	prepared, err := PrepareChatRequest("maple", option.UpstreamModel, req, body, messages, ChatPreparationOptions{})
-	if err != nil {
+	}); err != nil {
 		return err
 	}
 	defer clear(prepared.Bytes)

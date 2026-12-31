@@ -25,8 +25,15 @@ func claudeHistory(messages []qtypes.AnthropicMessage) ([]qtypes.AnthropicMessag
 		if emptied {
 			continue
 		}
-		if message.Role == "assistant" && qtypes.ClaudeImageCount(content) > 0 {
-			return nil, &contentInputError{message: "an assistant message must not contain an image"}
+		if qtypes.ClaudeImageCount(content) > 0 {
+			if message.Role == "assistant" {
+				return nil, &contentInputError{message: "an assistant message must not contain an image"}
+			}
+			if blocks, _ := anthropicContentBlocks(content); slices.ContainsFunc(blocks, func(block map[string]any) bool {
+				return stringValue(block["type"]) == "tool_use"
+			}) { // read as a message of tools, which would lose the picture
+				return nil, &contentInputError{message: "a user message with an image must not contain a tool call"}
+			}
 		}
 		content, err := withChatPictures(content)
 		if err != nil {
@@ -113,26 +120,22 @@ func checkPictureURL(address string) error {
 	return nil
 }
 
+// rehearsalKey holds what loadImageBytes sets once it was asked for a picture that
+// has to be fetched, and gave one that stands for it.
 type rehearsalKey struct{}
 
-// rehearse converts a history once without fetching anything, if some picture in
-// it would be fetched, so that none is for a request that is refused: an address
-// may be good for one use, and its host learns of it. history is claudeHistory's.
-func rehearse(ctx context.Context, history []qtypes.AnthropicMessage, convert func(context.Context) error) error {
-	if rehearsing(ctx) || !slices.ContainsFunc(history, namesAddress) {
-		return nil
+// fetchedLast runs prepare, which makes all of what a provider is sent, and lets
+// it fetch the pictures of a /v1/messages request only when it is known to refuse
+// nothing about the rest: an address may be good for one use, and its host learns
+// of it. If no picture has to be fetched, prepare runs once.
+func fetchedLast(ctx context.Context, body *qtypes.AnthropicMessagesRequest, prepare func(context.Context) error) error {
+	if body != nil && body.NativeContent {
+		met := false
+		if err := prepare(context.WithValue(ctx, rehearsalKey{}, &met)); err != nil || !met {
+			return err
+		}
 	}
-	return convert(context.WithValue(ctx, rehearsalKey{}, true))
-}
-
-func rehearsing(ctx context.Context) bool { return ctx.Value(rehearsalKey{}) != nil }
-
-func namesAddress(message qtypes.AnthropicMessage) bool {
-	blocks, _ := anthropicContentBlocks(message.Content)
-	return slices.ContainsFunc(blocks, func(block map[string]any) bool {
-		address, _ := imageURLAndDetail(block)
-		return qtypes.IsClaudePicture(stringValue(block["type"])) && !strings.HasPrefix(strings.TrimSpace(address), "data:")
-	})
+	return prepare(ctx)
 }
 
 // onePixel is a PNG that stands for a picture which is not fetched yet.
@@ -173,7 +176,8 @@ func toolPicturesLast(messages []qtypes.AnthropicMessage) []qtypes.AnthropicMess
 			kind := stringValue(block["type"])
 			if kind != "tool_result" {
 				// A note that stands for a picture holds the rest back as that would.
-				if picture := qtypes.IsClaudePicture(kind) || block["text"] == qtypes.RemovedImage; picture || kind == "text" {
+				blank := strings.TrimSpace(stringValue(block["text"])) == ""
+				if picture := qtypes.IsClaudePicture(kind) || block["text"] == qtypes.RemovedImage; picture || kind == "text" && !blank {
 					pictures = pictures || picture
 					rest = append(rest, block)
 				}

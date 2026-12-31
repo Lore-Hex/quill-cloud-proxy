@@ -133,7 +133,7 @@ func callMessagesOf(t *testing.T, provider messagesProvider, messages string, st
 		defer close(done)
 		serveOne(context.Background(), server, registryForBearer("test-bearer"), provider, nil, nil, gateway, nil)
 	}()
-	request := fmt.Sprintf(`{"model":"openai/gpt-5.4-mini","max_tokens":32,"stream":%t,"messages":%s}`, stream, messages)
+	request := fmt.Sprintf(`{"model":"openai/gpt-5.4-mini","max_tokens":32,"provider":{"order":["openai"],"allow_fallbacks":false},"stream":%t,"messages":%s}`, stream, messages)
 	key := ""
 	if keyed {
 		key = "Idempotency-Key: once\r\n"

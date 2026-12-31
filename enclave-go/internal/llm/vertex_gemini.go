@@ -127,6 +127,22 @@ func geminiPayload(
 	modelID string,
 	streamArgs bool,
 	signatureDelimiter string,
+) (payload map[string]any, err error) {
+	err = fetchedLast(ctx, body, func(ctx context.Context) error {
+		payload, err = prepareGemini(ctx, req, body, modelID, streamArgs, signatureDelimiter)
+		return err
+	})
+	return payload, err
+}
+
+// prepareGemini makes what the model is sent, with the pictures in it.
+func prepareGemini(
+	ctx context.Context,
+	req *qtypes.OpenAIChatRequest,
+	body *qtypes.AnthropicMessagesRequest,
+	modelID string,
+	streamArgs bool,
+	signatureDelimiter string,
 ) (map[string]any, error) {
 	if body != nil && body.NativeContent {
 		// The Messages shim retains Anthropic client tool blocks. Reuse the
@@ -137,12 +153,6 @@ func geminiPayload(
 		}
 		history, err := claudeHistory(messages)
 		if err != nil {
-			return nil, err
-		}
-		if err := rehearse(ctx, history, func(ctx context.Context) error {
-			_, err := geminiPayload(ctx, req, body, modelID, streamArgs, signatureDelimiter)
-			return err
-		}); err != nil {
 			return nil, err
 		}
 		copy := *req

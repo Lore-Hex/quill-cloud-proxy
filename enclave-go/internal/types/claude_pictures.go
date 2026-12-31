@@ -46,8 +46,8 @@ func claudeImageTokens(blocks []any) int {
 	tokens := 0
 	for _, item := range blocks {
 		m, _ := item.(map[string]any)
-		switch kind := strings.TrimSpace(stringValue(m["type"])); {
-		case kind == "image":
+		switch kind := stringValue(m["type"]); {
+		case strings.TrimSpace(kind) == "image":
 			// Anthropic's block has no detail to ask for, and one that is sent
 			// with it goes to no provider.
 			tokens += imageTokenEstimate("")

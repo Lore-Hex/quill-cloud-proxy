@@ -4,12 +4,19 @@ package llm
 
 import (
 	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/adapter"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/maple"
+	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 )
 
 type pictureHost func(*http.Request) (*http.Response, error)
@@ -62,14 +69,79 @@ func TestClaudePictureIsFetchedFromItsAddress(t *testing.T) {
 	}
 }
 
+// sentOver is what came of a request on one route: the pictures that were fetched
+// for it, and what its provider was sent. No provider answers here.
+type sentOver struct {
+	fetched []string
+	asked   bool
+	body    string
+	err     error
+}
+
+// overRoutes sends a /v1/messages request over each kind of route as production does.
+func overRoutes(t *testing.T, request string) map[string]sentOver {
+	t.Helper()
+	compatible := func(provider, model string) func(*http.Client, *sentOver, *qtypes.OpenAIChatRequest, *qtypes.AnthropicMessagesRequest) error {
+		return func(host *http.Client, _ *sentOver, req *qtypes.OpenAIChatRequest, body *qtypes.AnthropicMessagesRequest) error {
+			return invokeOpenAICompatibleStreamingWithClientOptions(t.Context(), host, provider, "https://provider.test/v1", "key", req, body, io.Discard, model, openAICompatibleInvocationOptions{})
+		}
+	}
+	previous := imageFetchTransportForTest
+	defer func() { imageFetchTransportForTest = previous }()
+	out := map[string]sentOver{}
+	for route, send := range map[string]func(*http.Client, *sentOver, *qtypes.OpenAIChatRequest, *qtypes.AnthropicMessagesRequest) error{
+		"chat":      compatible("fixture-provider", "test"),
+		"responses": compatible("openai", "gpt-5.5"),
+		"maple": func(_ *http.Client, sent *sentOver, req *qtypes.OpenAIChatRequest, body *qtypes.AnthropicMessagesRequest) error {
+			return invokeMapleWith(t.Context(), "key", req, body, io.Discard, InvokeOptions{Provider: "maple", UpstreamModel: maple.Model}, func(_ context.Context, _, _ string, wire []byte) (int, io.ReadCloser, error) {
+				sent.asked, sent.body = true, string(wire)
+				return 0, nil, errors.New("no provider")
+			})
+		},
+		"chutes": func(host *http.Client, _ *sentOver, req *qtypes.OpenAIChatRequest, body *qtypes.AnthropicMessagesRequest) error {
+			client := newChutesE2EE("key")
+			client.httpc = host
+			return client.InvokeStreaming(t.Context(), req, body, io.Discard, InvokeOptions{UpstreamModel: "test"})
+		},
+		"gemini": func(host *http.Client, _ *sentOver, req *qtypes.OpenAIChatRequest, body *qtypes.AnthropicMessagesRequest) error {
+			client := &aiStudioGeminiClient{apiKey: "key", baseURL: "https://provider.test/v1", httpc: host}
+			return client.InvokeStreaming(t.Context(), req, body, io.Discard, InvokeOptions{UpstreamModel: "gemini-3.1-pro"})
+		},
+	} {
+		var native adapter.AnthropicNativeRequest
+		if err := json.Unmarshal([]byte(request), &native); err != nil {
+			t.Fatal(err)
+		}
+		body, err := adapter.MessagesToAnthropic(&native)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var sent sentOver
+		imageFetchTransportForTest = pictureHost(func(r *http.Request) (*http.Response, error) {
+			sent.fetched = append(sent.fetched, r.URL.String())
+			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"image/png"}}, Body: io.NopCloser(bytes.NewReader(pictureOf(t, "red"))), Request: r}, nil
+		})
+		sent.err = send(&http.Client{Transport: pictureHost(func(r *http.Request) (*http.Response, error) {
+			sent.asked = true
+			if r.Body != nil {
+				wire, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Error(err)
+				}
+				sent.body = string(wire)
+			}
+			return nil, errors.New("no provider")
+		})}, &sent, adapter.MessagesToChatShim(&native), body)
+		out[route] = sent
+	}
+	return out
+}
+
 // What can be seen to be wrong with a request is refused before a picture of it
 // is fetched, also when that is what comes after it: another picture's place,
 // since other providers have no form for one that the assistant sent, its address,
 // its data, or a block that has no form there at all.
 func TestNoPictureIsFetchedForARequestThatIsRefused(t *testing.T) {
-	previous := imageFetchTransportForTest
-	t.Cleanup(func() { imageFetchTransportForTest = previous })
-	imageFetchTransportForTest = noPictureHost{t}
 	const picture = `{"type":"image","source":{"type":"url","url":"https://pictures.example/red.png"}}`
 	red := pictureOf(t, "red")
 	for name, tc := range map[string]struct{ role, block, refusal string }{
@@ -88,17 +160,52 @@ func TestNoPictureIsFetchedForARequestThatIsRefused(t *testing.T) {
 		"beside another block":     {"user", `{"type":"document","source":{"type":"text","data":"x"}}`, `unsupported content block type "document"`},
 		"of broken data":           {"user", `{"type":"image","source":{"type":"base64","media_type":"image/png","data":"?"}}`, "invalid image input"},
 		"a chat one of a scheme":   {"user", `{"type":"image_url","image_url":{"url":"ftp://pictures.example/red.png"}}`, "invalid image input"},
+		"beside a call":            {"user", `{"type":"tool_use","id":"t1","name":"read","input":{}},` + picture, "a user message with an image must not contain a tool call"},
+		"in a result, and a call":  {"user", `{"type":"tool_use","id":"t1","name":"read","input":{}},{"type":"tool_result","tool_use_id":"t1","content":[` + picture + `]}`, "a user message with an image must not contain a tool call"},
+		"no picture, and a call":   {"user", `{"type":"tool_use","id":"t1","name":"read","input":{}}`, ""},
 		"in a result, of a scheme": {"user", `{"type":"tool_result","tool_use_id":"t1","content":[{"type":"input_image","image_url":"ftp://pictures.example/red.png"}]}`, "invalid image input"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			req, body := claudeRequest(t, `[{"role":"user","content":[`+picture+`]},{"role":"`+tc.role+`","content":[{"type":"text","text":"here"},`+tc.block+`]},{"role":"user","content":"go on"}]`)
-			_, chat := openAICompatibleMessagesWithFetchedImages(t.Context(), body)
-			_, gemini := vertexGeminiPayload(t.Context(), req, body, "gemini-test")
-			for form, err := range map[string]error{"chat": chat, "gemini": gemini} {
+			for route, sent := range overRoutes(t, `{"model":"test","max_tokens":64,"messages":[{"role":"user","content":[`+picture+`]},{"role":"`+tc.role+`","content":[{"type":"text","text":"here"},`+tc.block+`]},{"role":"user","content":"go on"}]}`) {
 				var refused interface{ ClientInputMessage() string }
-				if !errors.As(err, &refused) || refused.ClientInputMessage() != tc.refusal {
-					t.Errorf("%s: err = %v", form, err)
+				if tc.refusal == "" {
+					if errors.As(sent.err, &refused) || len(sent.fetched) != 1 || !sent.asked {
+						t.Errorf("%s: fetched %q, asked %t, err = %v", route, sent.fetched, sent.asked, sent.err)
+					}
+				} else if !errors.As(sent.err, &refused) || refused.ClientInputMessage() != tc.refusal || len(sent.fetched) != 0 || sent.asked {
+					t.Errorf("%s: fetched %q, asked %t, err = %v", route, sent.fetched, sent.asked, sent.err)
 				}
+			}
+		})
+	}
+}
+
+// So is what the provider's own form doesn't take, which is seen when all of what
+// it is sent is made. Without that the picture is fetched, and the provider asked.
+func TestNoPictureIsFetchedForARequestThatItsProviderDoesNotTake(t *testing.T) {
+	request := func(id, more string) string {
+		return `{"model":"openai/gpt-5.5","max_tokens":64,` + more + `"tools":[{"name":"read","input_schema":{"type":"object"}}],"messages":[
+			{"role":"user","content":[{"type":"image","source":{"type":"url","url":"https://pictures.example/red.png"}}]},
+			{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"read","input":{}}]},
+			{"role":"user","content":[{"type":"tool_result",` + id + `"content":"42"}]}]}`
+	}
+	for name, tc := range map[string]struct{ id, more, refused string }{
+		"nothing":                     {`"tool_use_id":"t1",`, "", ""},
+		"a word to stop at":           {`"tool_use_id":"t1",`, `"stop_sequences":["end"],`, "stop"},
+		"a budget of thinking":        {`"tool_use_id":"t1",`, `"thinking":{"type":"enabled","budget_tokens":1024},`, "thinking"},
+		"a result that names no call": {"", "", "result"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			sent := overRoutes(t, request(tc.id, tc.more))["responses"]
+			if tc.refused == "" {
+				if len(sent.fetched) != 1 || !sent.asked {
+					t.Errorf("fetched %q, asked %t, err = %v", sent.fetched, sent.asked, sent.err)
+				}
+				return
+			}
+			var refused *upstreamHTTPError
+			if len(sent.fetched) != 0 || sent.asked || !errors.As(sent.err, &refused) || refused.status != http.StatusBadRequest || !strings.HasSuffix(refused.body, " "+tc.refused) {
+				t.Errorf("fetched %q, asked %t, err = %v", sent.fetched, sent.asked, sent.err)
 			}
 		})
 	}
@@ -107,33 +214,67 @@ func TestNoPictureIsFetchedForARequestThatIsRefused(t *testing.T) {
 // Each address is fetched once, whatever else the request holds, and also when
 // one is of an address in numbers or has a port.
 func TestEachPictureOfARequestIsFetchedOnce(t *testing.T) {
-	previous := imageFetchTransportForTest
-	t.Cleanup(func() { imageFetchTransportForTest = previous })
-	var asked []string
-	imageFetchTransportForTest = pictureHost(func(r *http.Request) (*http.Response, error) {
-		asked = append(asked, r.URL.String())
-		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"image/png"}}, Body: io.NopCloser(bytes.NewReader(pictureOf(t, "red"))), Request: r}, nil
-	})
 	addresses := []string{"https://pictures.example:8443/1.png", "http://93.184.216.34/2.png", "https://[2606:4700::1]/3.png"}
 	content := []string{claudeImage("image/png", pictureOf(t, "blue"))}
 	for _, address := range addresses {
 		content = append(content, `{"type":"image","source":{"type":"url","url":"`+address+`"}}`)
 	}
-	req, body := claudeRequest(t, `[{"role":"user","content":[`+strings.Join(content, ",")+`]}]`)
-	messages, err := openAICompatibleMessagesWithFetchedImages(t.Context(), body)
-	if err != nil {
-		t.Fatal(err)
-	}
-	gemini, err := vertexGeminiPayload(t.Context(), req, body, "gemini-test")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !slices.Equal(asked, append(slices.Clone(addresses), addresses...)) {
-		t.Errorf("asked %q", asked)
-	}
-	for form, sent := range map[string]string{"chat": namedPictures(t, messages[0].Content), "gemini": namedPictures(t, gemini)} {
-		if strings.Count(sent, `red"`) != 3 || strings.Count(sent, `blue"`) != 1 {
-			t.Errorf("%s: sent %s", form, sent)
+	for route, sent := range overRoutes(t, `{"model":"test","max_tokens":64,"messages":[{"role":"user","content":[`+strings.Join(content, ",")+`]}]}`) {
+		if !slices.Equal(sent.fetched, addresses) || !sent.asked {
+			t.Errorf("%s: fetched %q, asked %t, err = %v", route, sent.fetched, sent.asked, sent.err)
 		}
+		if route == "chutes" { // which seals it for a machine that it asks for first
+			continue
+		}
+		var wire any
+		if err := json.Unmarshal([]byte(sent.body), &wire); err != nil {
+			t.Fatalf("%s: %v", route, err)
+		}
+		named := namedPictures(t, wire)
+		for colour, want := range map[string]int{"red": 3, "blue": 1} {
+			if got := strings.Count(named, `base64,`+colour+`"`) + strings.Count(named, `"data":"`+colour+`"`); got != want {
+				t.Errorf("%s: %d %s pictures in %s", route, got, colour, named)
+			}
+		}
+	}
+}
+
+// What a provider is sent is made once where no picture has to be fetched, and for
+// a chat request, and a second time only for the pictures.
+func TestPicturesAreFetchedLast(t *testing.T) {
+	const address = "https://pictures.example/red.png"
+	data := "data:image/png;base64," + base64.StdEncoding.EncodeToString(pictureOf(t, "blue"))
+	wrong := errors.New("wrong")
+	for name, tc := range map[string]struct {
+		native      bool
+		picture     string
+		err         error
+		made, asked int
+	}{
+		"data":                      {true, data, nil, 1, 0},
+		"an address":                {true, address, nil, 2, 1},
+		"an address, and a fault":   {true, address, wrong, 1, 0},
+		"a chat one's address":      {false, address, nil, 1, 1},
+		"a chat one's, and a fault": {false, address, wrong, 1, 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			previous := imageFetchTransportForTest
+			t.Cleanup(func() { imageFetchTransportForTest = previous })
+			made, asked := 0, 0
+			imageFetchTransportForTest = pictureHost(func(r *http.Request) (*http.Response, error) {
+				asked++
+				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"image/png"}}, Body: io.NopCloser(bytes.NewReader(pictureOf(t, "red"))), Request: r}, nil
+			})
+			err := fetchedLast(t.Context(), &qtypes.AnthropicMessagesRequest{NativeContent: tc.native}, func(ctx context.Context) error {
+				made++
+				if _, _, err := loadImageBytes(ctx, tc.picture); err != nil {
+					t.Error(err)
+				}
+				return tc.err
+			})
+			if err != tc.err || made != tc.made || asked != tc.asked {
+				t.Errorf("made %d times, fetched %d, err = %v", made, asked, err)
+			}
+		})
 	}
 }

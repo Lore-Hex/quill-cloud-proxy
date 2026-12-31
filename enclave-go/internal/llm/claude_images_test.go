@@ -173,6 +173,13 @@ func TestClaudePicturesReachEveryKindOfProvider(t *testing.T) {
 			[]string{calls, output(id1, image1), output(id2, "2"), user(inputText("Image 1:"), inputPicture("red"))},
 			[]string{geminiCalls, geminiUser(response("read", image1), response("shot", "2")), geminiUser(geminiText("Image 1:"), geminiPicture("red"))},
 		},
+		// The adapter takes such a text out of what Claude is sent, and not here.
+		"in a tool result beside a blank text": {
+			[]string{call, user(result(id1, red), result(id2, text("2")), text(" "))},
+			[]string{chatCall, chatTool(id1, image1), chatTool(id2, "2"), user(text("Image 1:"), chatPicture("red"))},
+			[]string{calls, output(id1, image1), output(id2, "2"), user(inputText("Image 1:"), inputPicture("red"))},
+			[]string{geminiCalls, geminiUser(response("read", image1), response("shot", "2")), geminiUser(geminiText("Image 1:"), geminiPicture("red"))},
+		},
 		"in no tool result": {
 			[]string{call, user(result(id1, text("1")), result(id2, text("2")), text("go on"))},
 			[]string{chatCall, chatTool(id1, "1"), chatTool(id2, "2"), `{"role":"user","content":"go on"}`},
@@ -285,6 +292,7 @@ func TestNotesForPicturesSplitNoResults(t *testing.T) {
 	for name, tc := range map[string]struct{ first, result, behind string }{
 		"beside a result": {`{"type":"tool_result","tool_use_id":"t1","content":"1"},` + picture, "1", note},
 		"in a result":     {`{"type":"tool_result","tool_use_id":"t1","content":[` + picture + `]},{"type":"text","text":"look"}`, note, "look"},
+		"beside a blank":  {`{"type":"tool_result","tool_use_id":"t1","content":[` + picture + `]},{"type":"text","text":"\n"}`, note, ""},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var messages []qtypes.AnthropicMessage
@@ -294,7 +302,11 @@ func TestNotesForPicturesSplitNoResults(t *testing.T) {
 			for i := range messages {
 				messages[i].Content, _ = qtypes.WithoutToolResultImages(messages[i].Content)
 			}
-			sameJSON(t, toolPicturesLast(messages), `[{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"`+tc.result+`"}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t2","content":"2"}]},{"role":"user","content":[{"type":"text","text":"`+tc.behind+`"}]}]`)
+			behind := ""
+			if tc.behind != "" {
+				behind = `,{"role":"user","content":[{"type":"text","text":"` + tc.behind + `"}]}`
+			}
+			sameJSON(t, toolPicturesLast(messages), `[{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"`+tc.result+`"}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t2","content":"2"}]}`+behind+`]`)
 		})
 	}
 }

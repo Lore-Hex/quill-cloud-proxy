@@ -139,8 +139,11 @@ func (c *chutesE2EEClient) InvokeStreaming(
 		return errors.New("llm/chutes: missing request")
 	}
 
-	messages, err := openAICompatibleMessagesWithFetchedImages(ctx, body)
-	if err != nil {
+	var messages []chatMessage
+	if err := fetchedLast(ctx, body, func(ctx context.Context) (err error) {
+		messages, err = openAICompatibleMessagesWithFetchedImages(ctx, body)
+		return err
+	}); err != nil {
 		return err
 	}
 	upstreamID := directModelID("chutes", req.Model, option.UpstreamModel)

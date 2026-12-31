@@ -382,33 +382,12 @@ func invokeOpenAICompatibleStreamingWithClientOptions(
 			return err
 		}
 	}
-	msgs, err := openAICompatibleMessagesWithFetchedImages(ctx, body)
-	if err != nil {
-		return err
-	}
 	upstreamID := directModelID(provider, req.Model, upstreamModel)
-	if strings.TrimSpace(upstreamID) == "" {
-		return fmt.Errorf("llm/%s: missing authorized upstream model", provider)
-	}
-	// Resolve random cache isolation outside pure preparation.
-	var privateWire *openAICompatibleRequest
-	if normalizeDirectProvider(provider) == "privatemode" {
-		privateWire = &openAICompatibleRequest{Model: upstreamID}
-		if err := preparePrivatemodeWire(req, body, privateWire, options.providerCacheScope); err != nil {
-			return err
-		}
-	}
-	if requiresCacheSalt(provider, upstreamID) {
-		privateWire = &openAICompatibleRequest{}
-		if err := isolateProviderCache(privateWire, normalizeDirectProvider(provider), options.providerCacheScope); err != nil {
-			return err
-		}
-	}
-	prepared, err := PrepareChatRequest(provider, upstreamModel, req, body, msgs, ChatPreparationOptions{
-		ProviderCacheScope: options.providerCacheScope, privateWire: privateWire, wireModel: options.wireModel,
-		OpenAISafetyIdentifier: options.openAISafetyIdentifier,
-	})
-	if err != nil {
+	var prepared PreparedChatRequest
+	if err := fetchedLast(ctx, body, func(ctx context.Context) (err error) {
+		prepared, err = prepareOpenAICompatible(ctx, provider, upstreamID, upstreamModel, req, body, options)
+		return err
+	}); err != nil {
 		return err
 	}
 	bodyBytes, path := prepared.Bytes, prepared.Path
@@ -493,6 +472,41 @@ func invokeOpenAICompatibleStreamingWithClientOptions(
 		policy = strictChatStream
 	}
 	return translateChatStreamForModel(resp.Body, out, normalizeDirectProvider(provider), policy, upstreamModel)
+}
+
+// prepareOpenAICompatible makes what the provider is sent, with the pictures in it.
+func prepareOpenAICompatible(
+	ctx context.Context,
+	provider, upstreamID, upstreamModel string,
+	req *qtypes.OpenAIChatRequest,
+	body *qtypes.AnthropicMessagesRequest,
+	options openAICompatibleInvocationOptions,
+) (PreparedChatRequest, error) {
+	msgs, err := openAICompatibleMessagesWithFetchedImages(ctx, body)
+	if err != nil {
+		return PreparedChatRequest{}, err
+	}
+	if strings.TrimSpace(upstreamID) == "" {
+		return PreparedChatRequest{}, fmt.Errorf("llm/%s: missing authorized upstream model", provider)
+	}
+	// Resolve random cache isolation outside pure preparation.
+	var privateWire *openAICompatibleRequest
+	if normalizeDirectProvider(provider) == "privatemode" {
+		privateWire = &openAICompatibleRequest{Model: upstreamID}
+		if err := preparePrivatemodeWire(req, body, privateWire, options.providerCacheScope); err != nil {
+			return PreparedChatRequest{}, err
+		}
+	}
+	if requiresCacheSalt(provider, upstreamID) {
+		privateWire = &openAICompatibleRequest{}
+		if err := isolateProviderCache(privateWire, normalizeDirectProvider(provider), options.providerCacheScope); err != nil {
+			return PreparedChatRequest{}, err
+		}
+	}
+	return PrepareChatRequest(provider, upstreamModel, req, body, msgs, ChatPreparationOptions{
+		ProviderCacheScope: options.providerCacheScope, privateWire: privateWire, wireModel: options.wireModel,
+		OpenAISafetyIdentifier: options.openAISafetyIdentifier,
+	})
 }
 
 func buildOpenAICompatibleRequest(
@@ -1004,12 +1018,6 @@ func openAICompatibleMessagesWithFetchedImages(
 	if body.NativeContent {
 		var err error
 		if history, err = claudeHistory(history); err != nil {
-			return nil, err
-		}
-		if err = rehearse(ctx, history, func(ctx context.Context) error {
-			_, err := openAICompatibleMessagesWithFetchedImages(ctx, body)
-			return err
-		}); err != nil {
 			return nil, err
 		}
 	}
