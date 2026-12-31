@@ -970,13 +970,16 @@ func TestWhatPoolTakesForTextIsNoPicture(t *testing.T) {
 	for block, taken := range map[string]bool{
 		`{"type":"image",` + source + `}`:                                                             false,
 		`{"type":"Image",` + source + `}`:                                                             false,
-		`{"type":"image ",` + source + `}`:                                                            true,
-		`{"type":" image",` + source + `}`:                                                            true,
-		`{"type":"image\n",` + source + `}`:                                                           true,
+		`{"type":"image ",` + source + `}`:                                                            false,
+		`{"type":" image",` + source + `}`:                                                            false,
+		`{"type":"image\n",` + source + `}`:                                                           false,
+		`{"type":"input_image "}`:                                                                     false,
+		`{"type":"\timage_url"}`:                                                                      false,
+		`{"type":" text ","text":"not a picture"}`:                                                    true,
 		`{"type":"image_url ","image_url":{"url":"data:image/png;base64,AAAA"}}`:                      false,
 		`{"type":"input_image ","image_url":"data:image/png;base64,AAAA"}`:                            false,
 		`{"type":"tool_result","tool_use_id":"a","content":[{"type":"image",` + source + `}]}`:        false,
-		`{"type":"tool_result","tool_use_id":"a","content":[{"type":"image ",` + source + `}]}`:       true,
+		`{"type":"tool_result","tool_use_id":"a","content":[{"type":"image ",` + source + `}]}`:       false,
 		`{"type":"tool_result","tool_use_id":"a","content":[{"type":"text","text":"not a picture"}]}`: true,
 	} {
 		t.Run(block, func(t *testing.T) {

@@ -94,10 +94,15 @@ func overRoutes(t *testing.T, request string) map[string]sentOver {
 		"chat":      compatible("fixture-provider", "test"),
 		"responses": compatible("openai", "gpt-5.5"),
 		"maple": func(_ *http.Client, sent *sentOver, req *qtypes.OpenAIChatRequest, body *qtypes.AnthropicMessagesRequest) error {
-			return invokeMapleWith(t.Context(), "key", req, body, io.Discard, InvokeOptions{Provider: "maple", UpstreamModel: maple.Model}, func(_ context.Context, _, _ string, wire []byte) (int, io.ReadCloser, error) {
-				sent.asked, sent.body = true, string(wire)
+			var plaintext []byte
+			err := invokeMapleWith(t.Context(), "key", req, body, io.Discard, InvokeOptions{Provider: "maple", UpstreamModel: maple.Model}, func(_ context.Context, _, _ string, wire []byte) (int, io.ReadCloser, error) {
+				sent.asked, sent.body, plaintext = true, string(wire), wire
 				return 0, nil, errors.New("no provider")
 			})
+			if len(bytes.Trim(plaintext, "\x00")) != 0 {
+				t.Error("what was sent is still in memory")
+			}
+			return err
 		},
 		"chutes": func(host *http.Client, _ *sentOver, req *qtypes.OpenAIChatRequest, body *qtypes.AnthropicMessagesRequest) error {
 			client := newChutesE2EE("key")

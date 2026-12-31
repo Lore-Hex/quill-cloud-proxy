@@ -152,6 +152,16 @@ func rehearsedImage(u *url.URL) (string, []byte, error) {
 	return imageBytesFromDataURL("data:image/png;base64," + onePixel)
 }
 
+// hasPicture reports whether a message has a picture, or a note where one was,
+// which holds the rest of its turn back as the picture would.
+func hasPicture(content any) bool {
+	blocks, _ := anthropicContentBlocks(content)
+	return slices.ContainsFunc(blocks, func(block map[string]any) bool {
+		kind := stringValue(block["type"])
+		return qtypes.IsClaudePicture(kind) || block["text"] == qtypes.RemovedImage || kind == "tool_result" && hasPicture(block["content"])
+	})
+}
+
 // toolPicturesLast moves the pictures of tool results into a user message
 // behind them, because a tool message holds text alone. It comes after the last
 // result of their turn, also when each result is a message of its own: nothing
@@ -169,16 +179,17 @@ func toolPicturesLast(messages []qtypes.AnthropicMessage) []qtypes.AnthropicMess
 	}
 	number := 0
 	for _, message := range messages {
+		if len(behind) == 0 && !hasPicture(message.Content) {
+			out = append(out, message)
+			continue
+		}
 		blocks, _ := anthropicContentBlocks(message.Content)
 		var results, rest []any
-		pictures := len(behind) > 0
 		for _, block := range blocks {
 			kind := stringValue(block["type"])
 			if kind != "tool_result" {
-				// A note that stands for a picture holds the rest back as that would.
 				blank := strings.TrimSpace(stringValue(block["text"])) == ""
-				if picture := qtypes.IsClaudePicture(kind) || block["text"] == qtypes.RemovedImage; picture || kind == "text" && !blank {
-					pictures = pictures || picture
+				if qtypes.IsClaudePicture(kind) || kind == "text" && !blank {
 					rest = append(rest, block)
 				}
 				continue
@@ -188,11 +199,9 @@ func toolPicturesLast(messages []qtypes.AnthropicMessage) []qtypes.AnthropicMess
 			text.WriteString(anthropicToolResultText(block["content"]))
 			for _, part := range inside {
 				if !qtypes.IsClaudePicture(stringValue(part["type"])) {
-					pictures = pictures || part["text"] == qtypes.RemovedImage
 					continue
 				}
 				number++
-				pictures = true
 				if text.Len() > 0 {
 					text.WriteString("\n")
 				}
@@ -205,8 +214,6 @@ func toolPicturesLast(messages []qtypes.AnthropicMessage) []qtypes.AnthropicMess
 		}
 		if len(results) == 0 {
 			flush()
-		}
-		if len(results) == 0 || !pictures {
 			out = append(out, message)
 			continue
 		}

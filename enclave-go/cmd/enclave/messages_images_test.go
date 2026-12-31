@@ -192,6 +192,7 @@ func TestMessagesWithPictures(t *testing.T) {
 		"a question, text alone":              {question, textAlone, []string{asked}, 400, "", ""},
 		"a question and a result, text alone": {call + "," + result(picture) + "," + question, textAlone, []string{askedBoth}, 400, "", ""},
 		"a tool result, no credit":            {call + "," + result(picture), refusal(402, noRoute), []string{askedHistory}, 402, "", ""},
+		"a tool result, a key of another's":   {call + "," + result(picture), refusal(409, "conflict"), []string{askedHistory}, 409, "", ""},
 		"a tool result, another refusal":      {call + "," + result(picture), refusal(400, "bad_request"), []string{askedHistory}, 400, "", ""},
 		"no picture, no route at all":         {plain, refusal(400, noRoute), []string{askedPlain}, 400, "", ""},
 		// Part of what such a result says would be lost without a word.
@@ -283,6 +284,71 @@ func TestMessagesWithPictures(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// A sealed batch's item that is run again after it had gone on without its
+// pictures finds the hold that it had, which only a request without them has. It
+// is charged once. The router may look for the key before it looks for routes, or
+// after. Another job's item gets nothing of it.
+func TestSealedMessagesWithoutPicturesRunAgainOnTheirHold(t *testing.T) {
+	route := againRoute{"/v1/messages", `{"model":"test-model","stream":false,"max_tokens":32,"provider":{"min_privacy":"open"},"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"toolu_7","name":"peek_at","input":{}}]},` +
+		`{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_7","content":[` + messagesPicture(t) + `]}]}]}`, 4}
+	keyFirst := func(asked map[string]any, held bool) (int, string) {
+		if held && asked["input_modalities"] != nil {
+			return http.StatusConflict, "conflict"
+		}
+		return textAlone(asked)
+	}
+	routesFirst := func(asked map[string]any, _ bool) (int, string) { return textAlone(asked) }
+	job, other := [32]byte{1}, [32]byte{2}
+	for name, tc := range map[string]struct {
+		refuses func(map[string]any, bool) (int, string)
+		stopped bool
+		next    [32]byte
+		status  int
+		cost    int
+		calls   string
+	}{
+		"stopped, the key first":     {keyFirst, true, job, 200, route.nextCost(), "authorize! authorize authorize! authorize settle"},
+		"stopped, the routes first":  {routesFirst, true, job, 200, route.nextCost(), "authorize! authorize authorize! authorize settle"},
+		"settled, the key first":     {keyFirst, false, job, 200, route.firstCost(), "authorize! authorize settle authorize! authorize settle"},
+		"another job, the key first": {keyFirst, true, other, 409, 0, "authorize! authorize authorize! authorize"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			isolateProviderCircuits(t)
+			ledger := &itemLedger{refuses: tc.refuses}
+			gateway := ledger.gateway(t)
+			asked := make(chan struct{}, 8)
+			run, stop := context.WithCancel(t.Context())
+			defer stop()
+			if tc.stopped {
+				go func() {
+					<-asked
+					stop()
+				}()
+			}
+			status, body, err := route.execute(againItem(run, job), gateway, &attemptLLM{asked: asked, waits: tc.stopped, input: 12, output: route.output})
+			if ended := err == nil && status == http.StatusOK; ended == tc.stopped {
+				t.Fatalf("the first attempt = (%d, %s, %v)", status, body, err)
+			}
+			again := againItem(t.Context(), tc.next)
+			status, body, err = route.execute(again, gateway, &attemptLLM{asked: asked, input: 20, output: 2 * route.output})
+			if err != nil || status != tc.status {
+				t.Fatalf("the next attempt = (%d, %s, %v), want %d", status, body, err, tc.status)
+			}
+			if status == http.StatusOK {
+				route.wantCost(t, again, status, body, tc.cost)
+			}
+			ledger.mu.Lock()
+			defer ledger.mu.Unlock()
+			if calls := strings.Join(ledger.calls, " "); calls != tc.calls || ledger.cost != tc.cost {
+				t.Fatalf("the router was asked %q and charged %d, want %q and %d", calls, ledger.cost, tc.calls, tc.cost)
+			}
+			if ledger.asked["input_modalities"] != nil {
+				t.Errorf("the hold is for %v", ledger.asked)
+			}
+		})
 	}
 }
 

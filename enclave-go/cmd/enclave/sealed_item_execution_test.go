@@ -512,6 +512,9 @@ type itemLedger struct {
 	silent  int    // how many terminals still get an answer that says nothing
 	vague   bool   // whether that is a reply without an outcome, and not a refusal for now
 	unheard func() // called with each such answer when it is set
+	// refuses, when it is set, is asked before the ledger what an authorization is
+	// refused with, 200 for not at all, and whether the key has one by then.
+	refuses func(asked map[string]any, held bool) (int, string)
 }
 
 func (l *itemLedger) gateway(t *testing.T) *trustedrouter.Client {
@@ -540,6 +543,12 @@ func (l *itemLedger) gateway(t *testing.T) *trustedrouter.Client {
 			// These two tell the attempts of one request apart.
 			delete(asked, "invocation_nonce")
 			delete(asked, "gateway_request_id")
+			if l.refuses != nil {
+				if status, kind := l.refuses(asked, l.asked != nil); status != http.StatusOK {
+					l.calls = append(l.calls, call+"!")
+					return jsonResponse(r, status, `{"error":{"message":"refused by the router","type":"`+kind+`"}}`), nil
+				}
+			}
 			if l.asked == nil {
 				l.asked = asked
 			} else if !reflect.DeepEqual(asked, l.asked) {

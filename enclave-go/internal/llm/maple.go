@@ -44,17 +44,18 @@ func invokeMapleWith(ctx context.Context, key string, req *qtypes.OpenAIChatRequ
 		return &upstreamHTTPError{status: http.StatusBadRequest, body: "Maple supports the default service tier only"}
 	}
 	var prepared PreparedChatRequest
+	defer func() { clear(prepared.Bytes) }()
 	if err := fetchedLast(ctx, body, func(ctx context.Context) error {
 		messages, err := openAICompatibleMessagesWithFetchedImages(ctx, body)
 		if err != nil {
 			return err
 		}
+		clear(prepared.Bytes) // of the rehearsal
 		prepared, err = PrepareChatRequest("maple", option.UpstreamModel, req, body, messages, ChatPreparationOptions{})
 		return err
 	}); err != nil {
 		return err
 	}
-	defer clear(prepared.Bytes)
 	// The helper process reaches Maple over its own connection, not one on
 	// ctx, so the invocation is marked here: from now on a failure counts as
 	// the provider's, the helper's attestation included, and so do

@@ -485,7 +485,7 @@ func TestAuctionGrantT5ClientSideRequirementsEachAlone(t *testing.T) {
 				t.Fatalf("expected nil auth, got %#v", auth)
 			}
 			assertControlPlaneError(t, err, http.StatusBadRequest, "pool_grant_text_only")
-			if o := run.Outcome(); o.Authorized || !o.Failed || o.ErrorType != "pool_grant_text_only" {
+			if o := run.Outcome(); o.Authorized || !o.Failed || o.ErrorType != "client_error" {
 				t.Fatalf("outcome = %#v", o)
 			}
 			cp.assertZeroCalls(t)

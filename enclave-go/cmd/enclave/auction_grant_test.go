@@ -1170,9 +1170,9 @@ func (c *dispatchContextCapturingLLM) InvokeStreaming(
 	return c.inner.InvokeStreaming(ctx, req, body, out, options...)
 }
 
-// A picture is not run under a grant, which bounds what text costs. A block that
-// the Pool's own check takes for text is no picture here either: it has no form
-// at another provider, and so ends the request.
+// A picture is not run under a grant, which bounds what text costs. That ends the
+// request ("client_error") and not the grant. A block whose type is not exactly a
+// picture's is none, and has no form at another provider, which ends it too.
 func TestAuctionGrantRunsNoPicture(t *testing.T) {
 	picture := messagesPicture(t)
 	for name, tc := range map[string]struct {
@@ -1180,8 +1180,9 @@ func TestAuctionGrantRunsNoPicture(t *testing.T) {
 		authorized bool
 		kind, says string
 	}{
-		"a picture":            {picture, false, "pool_grant_text_only", "a pool grant covers text alone"},
-		"one in a tool result": {`{"type":"tool_result","tool_use_id":"toolu_7","content":[` + picture + `]}`, false, "pool_grant_text_only", "a pool grant covers text alone"},
+		"a picture":            {picture, false, "client_error", "a pool grant covers text alone"},
+		"one in a tool result": {`{"type":"tool_result","tool_use_id":"toolu_7","content":[` + picture + `]}`, false, "client_error", "a pool grant covers text alone"},
+		"one that names none":  {`{"type":"input_image "}`, false, "client_error", "a pool grant covers text alone"},
 		"a block like one":     {strings.Replace(picture, `"type":"image"`, `"type":"image "`, 1), true, "client_error", "unsupported content block type"},
 	} {
 		t.Run(name, func(t *testing.T) {
