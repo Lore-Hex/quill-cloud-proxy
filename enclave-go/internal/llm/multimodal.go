@@ -354,8 +354,12 @@ func normalizeImageBytesUnchecked(mediaType string, data []byte) (string, []byte
 		if err := validateImageConfig(data); err != nil {
 			return "", nil, err
 		}
-		if _, _, err := image.Decode(bytes.NewReader(data)); err != nil {
+		_, format, err := image.Decode(bytes.NewReader(data))
+		if err != nil {
 			return "", nil, fmt.Errorf("llm/image: decode webp: %w", err)
+		}
+		if format != "webp" {
+			return "", nil, fmt.Errorf("llm/image: a %s named webp", format)
 		}
 		// x/image/webp is decode-only. Preserve the validated WebP bytes so
 		// image-generation routes can honor their promised output format.

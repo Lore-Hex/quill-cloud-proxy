@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -1000,20 +1001,13 @@ func openAICompatibleMessagesWithFetchedImages(
 	if body.System != "" {
 		msgs = append(msgs, chatMessage{Role: "system", Content: body.System})
 	}
-	for _, message := range body.Messages {
+	for _, message := range toolPicturesLast(body.Messages) {
 		var emptied bool
 		message.Content, emptied = withoutProviderHistory(message.Content)
 		if emptied {
 			continue
 		}
 		if converted, ok := openAICompatibleToolMessages(message); ok {
-			for i := range converted {
-				content, err := openAICompatibleContentWithFetchedImages(ctx, converted[i].Content)
-				if err != nil {
-					return nil, err
-				}
-				converted[i].Content = content
-			}
 			msgs = append(msgs, converted...)
 			continue
 		}
@@ -1024,6 +1018,67 @@ func openAICompatibleMessagesWithFetchedImages(
 		msgs = append(msgs, chatMessage{Role: message.Role, Content: content})
 	}
 	return msgs, nil
+}
+
+// toolPicturesLast moves the pictures of tool results into a user message
+// behind them, because a tool message holds text alone. It comes after the last
+// result of their turn, also when each result is a message of its own: nothing
+// may stand between the answers to parallel calls. A result says by number
+// which pictures are its own. It doesn't name its call's ID, which can hold
+// another provider's signature. The messages passed in are not changed.
+func toolPicturesLast(messages []qtypes.AnthropicMessage) []qtypes.AnthropicMessage {
+	out := make([]qtypes.AnthropicMessage, 0, len(messages))
+	var behind []any
+	flush := func() {
+		if len(behind) > 0 {
+			out = append(out, qtypes.AnthropicMessage{Role: "user", Content: behind})
+			behind = nil
+		}
+	}
+	number := 0
+	for _, message := range messages {
+		blocks, _ := anthropicContentBlocks(message.Content)
+		var results, rest []any
+		pictures := len(behind) > 0
+		for _, block := range blocks {
+			kind := stringValue(block["type"])
+			if kind != "tool_result" {
+				if picture := qtypes.IsImagePart(kind); picture || kind == "text" {
+					pictures = pictures || picture
+					rest = append(rest, block)
+				}
+				continue
+			}
+			inside, _ := anthropicContentBlocks(block["content"])
+			text := anthropicToolResultText(block["content"])
+			for _, part := range inside {
+				if !qtypes.IsImagePart(stringValue(part["type"])) {
+					continue
+				}
+				number++
+				pictures = true
+				if text != "" {
+					text += "\n"
+				}
+				text += fmt.Sprintf("Image %d is in the next user message.", number)
+				rest = append(rest, map[string]any{"type": "text", "text": fmt.Sprintf("Image %d:", number)}, part)
+			}
+			result := maps.Clone(block)
+			result["content"] = text
+			results = append(results, result)
+		}
+		if len(results) == 0 {
+			flush()
+		}
+		if len(results) == 0 || !pictures {
+			out = append(out, message)
+			continue
+		}
+		out = append(out, qtypes.AnthropicMessage{Role: message.Role, Content: results})
+		behind = append(behind, rest...)
+	}
+	flush()
+	return out
 }
 
 // openAICompatibleToolMessages reverses the Anthropic tool_use/tool_result
@@ -1074,51 +1129,25 @@ func openAICompatibleToolMessages(message qtypes.AnthropicMessage) ([]chatMessag
 	}
 	// A user message carrying tool_result block(s) becomes one role:"tool"
 	// message per result (the OpenAI-compatible shape); any stray text becomes a
-	// trailing user message. So do pictures, those inside a result too: a tool
-	// message holds text alone.
+	// trailing user message. toolPicturesLast took the pictures out before.
 	out := make([]chatMessage, 0, len(blocks))
 	var leftover strings.Builder
-	var parts []any
-	pictures := false
 	for _, block := range blocks {
-		switch kind := stringValue(block["type"]); {
-		case kind == "tool_result":
-			text := anthropicToolResultText(block["content"])
-			if inside := toolResultImages(block["content"]); len(inside) > 0 {
-				pictures = true
-				if strings.TrimSpace(text) == "" {
-					text = "The result is an image. It is in the next user message."
-				}
-				parts = append(parts, map[string]any{"type": "text", "text": "Image in the result of tool call " + stringValue(block["tool_use_id"]) + ":"})
-				parts = append(parts, inside...)
-			}
-			out = append(out, chatMessage{Role: "tool", ToolCallID: stringValue(block["tool_use_id"]), Content: text})
-		case kind == "text":
+		switch stringValue(block["type"]) {
+		case "tool_result":
+			out = append(out, chatMessage{
+				Role:       "tool",
+				ToolCallID: stringValue(block["tool_use_id"]),
+				Content:    anthropicToolResultText(block["content"]),
+			})
+		case "text":
 			leftover.WriteString(stringValue(block["text"]))
-			parts = append(parts, block)
-		case qtypes.IsImagePart(kind):
-			pictures = true
-			parts = append(parts, block)
 		}
 	}
-	if pictures {
-		out = append(out, chatMessage{Role: "user", Content: parts})
-	} else if strings.TrimSpace(leftover.String()) != "" {
+	if strings.TrimSpace(leftover.String()) != "" {
 		out = append(out, chatMessage{Role: "user", Content: leftover.String()})
 	}
 	return out, true
-}
-
-// toolResultImages are the image blocks inside the content of a tool_result.
-func toolResultImages(content any) []any {
-	blocks, _ := anthropicContentBlocks(content)
-	var out []any
-	for _, block := range blocks {
-		if qtypes.IsImagePart(stringValue(block["type"])) {
-			out = append(out, block)
-		}
-	}
-	return out
 }
 
 // anthropicContentBlocks normalizes an Anthropic message Content into a slice of

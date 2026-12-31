@@ -8,15 +8,60 @@ import (
 	"encoding/json"
 	"errors"
 	"image"
-	"image/color/palette"
+	"image/color"
+	"image/draw"
 	"image/gif"
+	"image/png"
 	"reflect"
+	"regexp"
 	"strings"
 	"testing"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/adapter"
 	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 )
+
+// colours of the pictures, which are told apart by them however they are encoded.
+var pictureColours = map[string]color.NRGBA{"red": {R: 255, A: 255}, "green": {G: 255, A: 255}, "blue": {B: 255, A: 255}}
+
+func pictureOf(t *testing.T, colour string) []byte {
+	t.Helper()
+	picture := image.NewNRGBA(image.Rect(0, 0, 2, 3))
+	draw.Draw(picture, picture.Bounds(), image.NewUniform(pictureColours[colour]), image.Point{}, draw.Src)
+	var out bytes.Buffer
+	if err := png.Encode(&out, picture); err != nil {
+		t.Fatal(err)
+	}
+	return out.Bytes()
+}
+
+var pngOnTheWire = regexp.MustCompile(`(data:image/png;base64,|"data":")([A-Za-z0-9+/=]+)`)
+
+// namedPictures is the JSON of value with each PNG's data replaced by its colour.
+func namedPictures(t *testing.T, value any) string {
+	t.Helper()
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pngOnTheWire.ReplaceAllStringFunc(string(encoded), func(found string) string {
+		part := pngOnTheWire.FindStringSubmatch(found)
+		data, err := base64.StdEncoding.DecodeString(part[2])
+		if err != nil {
+			t.Fatal(err)
+		}
+		picture, format, err := image.Decode(bytes.NewReader(data))
+		if err != nil || format != "png" {
+			t.Fatalf("a %s where a PNG is named: %v", format, err)
+		}
+		for name, colour := range pictureColours {
+			if color.NRGBAModel.Convert(picture.At(1, 2)) == colour {
+				return part[1] + name
+			}
+		}
+		return part[1] + "another picture"
+	})
+}
 
 func claudeImage(mediaType string, data []byte) string {
 	return `{"type":"image","source":{"type":"base64","media_type":"` + mediaType + `","data":"` + base64.StdEncoding.EncodeToString(data) + `"}}`
@@ -37,61 +82,107 @@ func claudeRequest(t *testing.T, messages string) (*qtypes.OpenAIChatRequest, *q
 
 func sameJSON(t *testing.T, got any, want string) {
 	t.Helper()
-	encoded, err := json.Marshal(got)
-	if err != nil {
-		t.Fatal(err)
-	}
+	named := namedPictures(t, got)
 	var g, w any
-	if json.Unmarshal(encoded, &g) != nil || json.Unmarshal([]byte(want), &w) != nil {
-		t.Fatalf("not JSON: %s or %s", encoded, want)
+	if json.Unmarshal([]byte(named), &g) != nil || json.Unmarshal([]byte(want), &w) != nil {
+		t.Fatalf("not JSON: %s or %s", named, want)
 	}
 	if !reflect.DeepEqual(g, w) {
-		t.Errorf("got  %s\nwant %s", encoded, want)
+		t.Errorf("got  %s\nwant %s", named, want)
 	}
 }
 
 // A picture of a /v1/messages request reaches a provider that speaks Chat
 // Completions, Responses or Gemini, in that provider's own form, also when it
-// came back from a tool. Tool messages hold text alone, so it follows them.
+// came back from a tool. Tool messages hold text alone, so it follows the last
+// of them, and each says by number which picture is its own.
 func TestClaudePicturesReachEveryKindOfProvider(t *testing.T) {
-	png := testPNG(t)
-	b64 := base64.StdEncoding.EncodeToString(png)
-	url := "data:image/png;base64," + b64
-	picture := claudeImage("image/png", png)
-	call := `{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"read","input":{}},{"type":"tool_use","id":"t2","name":"shot","input":{}}]}`
-	chatCall := `{"role":"assistant","content":"","tool_calls":[{"id":"t1","type":"function","function":{"name":"read","arguments":"{}"}},{"id":"t2","type":"function","function":{"name":"shot","arguments":"{}"}}]}`
-	chatPicture := `{"type":"image_url","image_url":{"url":"` + url + `"}}`
-	inputPicture := `{"type":"input_image","image_url":"` + url + `"}`
-	geminiPicture := `{"inlineData":{"mimeType":"image/png","data":"` + b64 + `"}}`
-	calls := `{"type":"function_call","call_id":"t1","name":"read","arguments":"{}"},{"type":"function_call","call_id":"t2","name":"shot","arguments":"{}"}`
+	red, green, blue := claudeImage("image/png", pictureOf(t, "red")), claudeImage("image/png", pictureOf(t, "green")), claudeImage("image/png", pictureOf(t, "blue"))
+	chatPicture := func(colour string) string {
+		return `{"type":"image_url","image_url":{"url":"data:image/png;base64,` + colour + `"}}`
+	}
+	inputPicture := func(colour string) string {
+		return `{"type":"input_image","image_url":"data:image/png;base64,` + colour + `"}`
+	}
+	geminiPicture := func(colour string) string {
+		return `{"inlineData":{"mimeType":"image/png","data":"` + colour + `"}}`
+	}
+	// Two calls, whose IDs hold the signature that a Gemini host gave with them.
+	id1, id2 := "t1"+qtypes.AIStudioSignatureMarker+"c2lnbmVk", "t2"
+	result := func(id, content string) string {
+		return `{"type":"tool_result","tool_use_id":"` + id + `","content":[` + content + `]}`
+	}
+	text := func(text string) string { return `{"type":"text","text":"` + text + `"}` }
+	inputText := func(text string) string { return `{"type":"input_text","text":"` + text + `"}` }
+	geminiText := func(text string) string { return `{"text":"` + text + `"}` }
+	user := func(blocks ...string) string { return `{"role":"user","content":[` + strings.Join(blocks, ",") + `]}` }
+	geminiUser := func(parts ...string) string { return `{"role":"user","parts":[` + strings.Join(parts, ",") + `]}` }
+	chatTool := func(id, text string) string {
+		return `{"role":"tool","tool_call_id":"` + id + `","content":"` + text + `"}`
+	}
+	output := func(id, text string) string {
+		return `{"type":"function_call_output","call_id":"` + id + `","output":"` + text + `"}`
+	}
+	response := func(name, text string) string {
+		return `{"functionResponse":{"name":"` + name + `","response":{"result":"` + text + `"}}}`
+	}
+	call := `{"role":"assistant","content":[{"type":"tool_use","id":"` + id1 + `","name":"read","input":{}},{"type":"tool_use","id":"` + id2 + `","name":"shot","input":{}}]}`
+	chatCall := `{"role":"assistant","content":"","tool_calls":[{"id":"` + id1 + `","type":"function","function":{"name":"read","arguments":"{}"}},{"id":"` + id2 + `","type":"function","function":{"name":"shot","arguments":"{}"}}]}`
+	calls := `{"type":"function_call","call_id":"` + id1 + `","name":"read","arguments":"{}"},{"type":"function_call","call_id":"` + id2 + `","name":"shot","arguments":"{}"}`
 	geminiCalls := `{"role":"model","parts":[{"functionCall":{"name":"read","args":{}},"thoughtSignature":"skip_thought_signature_validator"},{"functionCall":{"name":"shot","args":{}}}]}`
-	for name, tc := range map[string]struct{ messages, chat, responses, gemini string }{
+	const image1, image2, image3 = "Image 1 is in the next user message.", "Image 2 is in the next user message.", "Image 3 is in the next user message."
+	for name, tc := range map[string]struct{ messages, chat, responses, gemini []string }{
 		"in a question": {
-			`[{"role":"user","content":[{"type":"text","text":"what?"},` + picture + `]}]`,
-			`[{"role":"user","content":[{"type":"text","text":"what?"},` + chatPicture + `]}]`,
-			`[{"role":"user","content":[{"type":"input_text","text":"what?"},` + inputPicture + `]}]`,
-			`[{"role":"user","parts":[{"text":"what?"},` + geminiPicture + `]}]`,
+			[]string{user(text("what?"), red)},
+			[]string{user(text("what?"), chatPicture("red"))},
+			[]string{user(inputText("what?"), inputPicture("red"))},
+			[]string{geminiUser(geminiText("what?"), geminiPicture("red"))},
 		},
-		"in tool results": {
-			`[` + call + `,{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"a file"},` + picture + `]},{"type":"tool_result","tool_use_id":"t2","content":[` + picture + `]},{"type":"text","text":"go on"},` + picture + `]}]`,
-			`[` + chatCall + `,{"role":"tool","tool_call_id":"t1","content":"a file"},{"role":"tool","tool_call_id":"t2","content":"The result is an image. It is in the next user message."},{"role":"user","content":[{"type":"text","text":"Image in the result of tool call t1:"},` + chatPicture + `,{"type":"text","text":"Image in the result of tool call t2:"},` + chatPicture + `,{"type":"text","text":"go on"},` + chatPicture + `]}]`,
-			`[` + calls + `,{"type":"function_call_output","call_id":"t1","output":"a file"},{"type":"function_call_output","call_id":"t2","output":"The result is an image. It is in the next user message."},{"role":"user","content":[{"type":"input_text","text":"Image in the result of tool call t1:"},` + inputPicture + `,{"type":"input_text","text":"Image in the result of tool call t2:"},` + inputPicture + `,{"type":"input_text","text":"go on"},` + inputPicture + `]}]`,
-			`[` + geminiCalls + `,{"role":"user","parts":[{"functionResponse":{"name":"read","response":{"result":"a file"}}},{"functionResponse":{"name":"shot","response":{"result":"The result is an image. It is in the next user message."}}}]},{"role":"user","parts":[{"text":"Image in the result of tool call t1:"},` + geminiPicture + `,{"text":"Image in the result of tool call t2:"},` + geminiPicture + `,{"text":"go on"},` + geminiPicture + `]}]`,
+		"in one message of tool results": {
+			[]string{call, user(result(id1, text("  a file")+","+red+","+green), result(id2, blue), text("go on"), green)},
+			[]string{chatCall, chatTool(id1, `  a file\n`+image1+`\n`+image2), chatTool(id2, image3),
+				user(text("Image 1:"), chatPicture("red"), text("Image 2:"), chatPicture("green"), text("Image 3:"), chatPicture("blue"), text("go on"), chatPicture("green"))},
+			[]string{calls, output(id1, `  a file\n`+image1+`\n`+image2), output(id2, image3),
+				user(inputText("Image 1:"), inputPicture("red"), inputText("Image 2:"), inputPicture("green"), inputText("Image 3:"), inputPicture("blue"), inputText("go on"), inputPicture("green"))},
+			[]string{geminiCalls, geminiUser(response("read", `  a file\n`+image1+`\n`+image2), response("shot", image3)),
+				geminiUser(geminiText("Image 1:"), geminiPicture("red"), geminiText("Image 2:"), geminiPicture("green"), geminiText("Image 3:"), geminiPicture("blue"), geminiText("go on"), geminiPicture("green"))},
+		},
+		// Gemini is given the results in the order of the calls, and no IDs.
+		"in a message for each result, in another order": {
+			[]string{call, user(result(id2, green)), user(result(id1, text("a file")), text("go on")), user(text("well?"))},
+			[]string{chatCall, chatTool(id2, image1), chatTool(id1, "a file"),
+				user(text("Image 1:"), chatPicture("green"), text("go on")), user(text("well?"))},
+			[]string{calls, output(id2, image1), output(id1, "a file"),
+				user(inputText("Image 1:"), inputPicture("green"), inputText("go on")), user(inputText("well?"))},
+			[]string{geminiCalls, geminiUser(response("read", "a file"), response("shot", image1)),
+				geminiUser(geminiText("Image 1:"), geminiPicture("green"), geminiText("go on")), geminiUser(geminiText("well?"))},
+		},
+		// A picture stays where it was when the conversation grows.
+		"in two turns": {
+			[]string{call, user(result(id1, red), result(id2, text("2"))), call, user(result(id1, text("1")), result(id2, blue))},
+			[]string{chatCall, chatTool(id1, image1), chatTool(id2, "2"), user(text("Image 1:"), chatPicture("red")),
+				chatCall, chatTool(id1, "1"), chatTool(id2, image2), user(text("Image 2:"), chatPicture("blue"))},
+			[]string{calls, output(id1, image1), output(id2, "2"), user(inputText("Image 1:"), inputPicture("red")),
+				calls, output(id1, "1"), output(id2, image2), user(inputText("Image 2:"), inputPicture("blue"))},
+			[]string{geminiCalls, geminiUser(response("read", image1), response("shot", "2")), geminiUser(geminiText("Image 1:"), geminiPicture("red")),
+				geminiCalls, geminiUser(response("read", "1"), response("shot", image2)), geminiUser(geminiText("Image 2:"), geminiPicture("blue"))},
 		},
 		"in no tool result": {
-			`[` + call + `,{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"1"},{"type":"tool_result","tool_use_id":"t2","content":[{"type":"text","text":"2"}]},{"type":"text","text":"go on"}]}]`,
-			`[` + chatCall + `,{"role":"tool","tool_call_id":"t1","content":"1"},{"role":"tool","tool_call_id":"t2","content":"2"},{"role":"user","content":"go on"}]`,
-			`[` + calls + `,{"type":"function_call_output","call_id":"t1","output":"1"},{"type":"function_call_output","call_id":"t2","output":"2"},{"role":"user","content":"go on"}]`,
-			`[` + geminiCalls + `,{"role":"user","parts":[{"functionResponse":{"name":"read","response":{"result":"1"}}},{"functionResponse":{"name":"shot","response":{"result":"2"}}}]},{"role":"user","parts":[{"text":"go on"}]}]`,
+			[]string{call, user(result(id1, text("1")), result(id2, text("2")), text("go on"))},
+			[]string{chatCall, chatTool(id1, "1"), chatTool(id2, "2"), `{"role":"user","content":"go on"}`},
+			[]string{calls, output(id1, "1"), output(id2, "2"), `{"role":"user","content":"go on"}`},
+			[]string{geminiCalls, geminiUser(response("read", "1"), response("shot", "2")), geminiUser(geminiText("go on"))},
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			req, body := claudeRequest(t, tc.messages)
+			list := func(items []string) string { return "[" + strings.Join(items, ",") + "]" }
+			req, body := claudeRequest(t, list(tc.messages))
+			before := namedPictures(t, []any{req.Messages, body.Messages})
 			wire, err := BuildOpenAICompatibleRequestShape(t.Context(), req, body, "test", false)
 			if err != nil {
 				t.Fatal(err)
 			}
-			sameJSON(t, wire["messages"], tc.chat)
+			sameJSON(t, wire["messages"], list(tc.chat))
 			encoded, err := json.Marshal(wire)
 			if err != nil {
 				t.Fatal(err)
@@ -104,43 +195,67 @@ func TestClaudePicturesReachEveryKindOfProvider(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			sameJSON(t, responses["input"], tc.responses)
+			sameJSON(t, responses["input"], list(tc.responses))
 			gemini, err := vertexGeminiPayload(t.Context(), req, body, "gemini-test")
 			if err != nil {
 				t.Fatal(err)
 			}
-			sameJSON(t, gemini["contents"], tc.gemini)
+			sameJSON(t, gemini["contents"], list(tc.gemini))
+			if namedPictures(t, []any{req.Messages, body.Messages}) != before {
+				t.Error("the request itself was changed")
+			}
 		})
 	}
 }
 
+// What no provider reads is left out of a turn of tools, with a picture or not.
+func TestToolPicturesLastTakesTextAndPicturesAlone(t *testing.T) {
+	var messages []qtypes.AnthropicMessage
+	picture := claudeImage("image/png", pictureOf(t, "red"))
+	if err := json.Unmarshal([]byte(`[{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"1"},{"type":"widget"},`+picture+`]}]`), &messages); err != nil {
+		t.Fatal(err)
+	}
+	named := claudeImage("image/png", nil)
+	sameJSON(t, toolPicturesLast(messages), `[{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"1"}]},{"role":"user","content":[`+strings.Replace(named, `"data":""`, `"data":"red"`, 1)+`]}]`)
+}
+
 // A Claude route is sent the blocks as they came.
 func TestClaudePicturesReachClaudeUnchanged(t *testing.T) {
-	picture := claudeImage("image/png", testPNG(t))
+	picture := claudeImage("image/png", pictureOf(t, "red"))
 	messages := `[{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":[` + picture + `]},` + picture + `]}]`
 	_, body := claudeRequest(t, messages)
 	got, err := anthropicMessagesWithFetchedImages(t.Context(), body)
 	if err != nil {
 		t.Fatal(err)
 	}
-	sameJSON(t, got, messages)
+	var want any
+	if err := json.Unmarshal([]byte(messages), &want); err != nil {
+		t.Fatal(err)
+	}
+	sameJSON(t, got, namedPictures(t, want))
 }
 
 func TestClaudePictureSources(t *testing.T) {
-	png := testPNG(t)
+	red := pictureOf(t, "red")
+	// A picture that moves: red, then blue.
+	moving := &gif.GIF{Delay: []int{1, 1}}
+	for _, name := range []string{"red", "blue"} {
+		moving.Image = append(moving.Image, image.NewPaletted(image.Rect(0, 0, 2, 3), color.Palette{pictureColours[name]}))
+	}
 	var frames bytes.Buffer
-	if err := gif.Encode(&frames, image.NewPaletted(image.Rect(0, 0, 2, 3), palette.Plan9), nil); err != nil {
+	if err := gif.EncodeAll(&frames, moving); err != nil {
 		t.Fatal(err)
 	}
 	for name, tc := range map[string]struct{ block, refusal string }{
-		"its address":     {`{"type":"image","source":{"type":"url","url":"data:image/png;base64,` + base64.StdEncoding.EncodeToString(png) + `"}}`, ""},
-		"a GIF":           {claudeImage("image/gif", frames.Bytes()), ""},
-		"a stored file":   {`{"type":"image","source":{"type":"file","file_id":"file_1"}}`, "image source must be base64 data or a url"},
-		"no source":       {`{"type":"image"}`, "image source must be base64 data or a url"},
-		"no data":         {`{"type":"image","source":{"type":"base64","media_type":"image/png","data":" "}}`, "image source must be base64 data or a url"},
-		"another format":  {claudeImage("image/tiff", png), "invalid image input"},
-		"not a picture":   {claudeImage("image/png", []byte("text")), "invalid image input"},
-		"no such address": {`{"type":"image","source":{"type":"url","url":"file:///etc/hosts"}}`, "invalid image input"},
+		"its address":      {`{"type":"image","source":{"type":"url","url":"data:image/png;base64,` + base64.StdEncoding.EncodeToString(red) + `"}}`, ""},
+		"a GIF":            {claudeImage("image/gif", frames.Bytes()), ""},
+		"a stored file":    {`{"type":"image","source":{"type":"file","file_id":"file_1"}}`, "image source must be base64 data or a url"},
+		"no source":        {`{"type":"image"}`, "image source must be base64 data or a url"},
+		"no data":          {`{"type":"image","source":{"type":"base64","media_type":"image/png","data":" "}}`, "image source must be base64 data or a url"},
+		"another format":   {claudeImage("image/tiff", red), "invalid image input"},
+		"a GIF named WebP": {claudeImage("image/webp", frames.Bytes()), "invalid image input"},
+		"not a picture":    {claudeImage("image/png", []byte("text")), "invalid image input"},
+		"no such address":  {`{"type":"image","source":{"type":"url","url":"file:///etc/hosts"}}`, "invalid image input"},
 	} {
 		for _, place := range []string{"question", "tool result"} {
 			t.Run(name+"/"+place, func(t *testing.T) {
@@ -160,9 +275,9 @@ func TestClaudePictureSources(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				encoded, _ := json.Marshal(messages[len(messages)-1].Content)
-				if n := strings.Count(string(encoded), `"url":"data:image/png;base64,`); n != 1 {
-					t.Fatalf("%d pictures as PNG in %s", n, encoded)
+				sent := namedPictures(t, messages[len(messages)-1].Content)
+				if strings.Count(sent, `"url":"data:image/png;base64,red"`) != 1 || strings.Count(sent, "base64") != 1 {
+					t.Fatalf("not the red picture, once, in %s", sent)
 				}
 			})
 		}
@@ -172,7 +287,7 @@ func TestClaudePictureSources(t *testing.T) {
 // A chat request can hold such a block too, and Claude is told where to cache.
 func TestClaudePictureKeepsItsCacheMark(t *testing.T) {
 	var block any
-	if err := json.Unmarshal([]byte(`{"cache_control":{"type":"ephemeral"},`+claudeImage("image/png", testPNG(t))[1:]), &block); err != nil {
+	if err := json.Unmarshal([]byte(`{"cache_control":{"type":"ephemeral"},`+claudeImage("image/png", pictureOf(t, "red"))[1:]), &block); err != nil {
 		t.Fatal(err)
 	}
 	part, err := chatPartFromAny(block)

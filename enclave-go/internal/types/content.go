@@ -104,11 +104,14 @@ func ContentTokenEstimate(content any) int {
 			if !ok {
 				continue
 			}
-			switch kind := stringValue(m["type"]); {
+			switch kind := strings.TrimSpace(stringValue(m["type"])); {
+			case kind == "image" || kind == "tool_result":
+				// Anthropic's block has no detail to ask for, and one that is
+				// sent with it goes to no provider.
+				imageTokens += ContentImageCount([]any{m}) * imageTokenEstimate("")
+				textTokens += removedImages(m["content"]) * len(removedImage) / 4
 			case IsImagePart(kind):
 				imageTokens += imageTokenEstimate(imageDetail(m))
-			case kind == "tool_result":
-				imageTokens += ContentImageCount(m["content"]) * imageTokenEstimate("")
 			}
 		}
 	}
@@ -150,6 +153,21 @@ func isTextPart(partType string) bool {
 	}
 }
 
+// removedImage stands where WithoutToolResultImages took a picture out.
+const removedImage = "[An image was here. This model does not accept images.]"
+
+// removedImages counts them in the content of a tool result.
+func removedImages(content any) int {
+	blocks, _ := content.([]any)
+	count := 0
+	for _, item := range blocks {
+		if m, _ := item.(map[string]any); m["text"] == removedImage {
+			count++
+		}
+	}
+	return count
+}
+
 // WithoutToolResultImages is content with a line of text in the place of every
 // picture in a message of tool results, inside a result or beside it, and
 // whether there was one. Other content is returned as it is.
@@ -172,7 +190,7 @@ func withoutImages(blocks []any) ([]any, bool) {
 		out[i] = item
 		m, _ := item.(map[string]any)
 		if IsImagePart(stringValue(m["type"])) {
-			out[i], found = map[string]any{"type": "text", "text": "[An image was here. This model does not accept images.]"}, true
+			out[i], found = map[string]any{"type": "text", "text": removedImage}, true
 			continue
 		}
 		inside, _ := m["content"].([]any)

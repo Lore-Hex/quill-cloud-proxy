@@ -343,6 +343,7 @@ func main() {
 	}
 	transcriptionProviderGateway = fileTranscriber
 	trGateway := trustedrouter.NewFromBootstrap(boot)
+	llm.FetchImagesThrough(trGateway)
 	trGateway.EnableOpenAISafetyIdentifiers()
 	trGateway.ConfigureAuctionGrants(auctionGrantsEnabled)
 	if configurationErr := trGateway.ProductionConfigurationError(); configurationErr != nil {
@@ -3139,9 +3140,12 @@ func serveMessages(
 			return
 		}
 		authorization, err = trGateway.AuthorizeWithRoute(ctx, bearer, req, "messages")
-		if err != nil && statusFromControlPlaneError(err) == http.StatusBadRequest && dropToolResultImages(req, anthropicReq) {
-			// No route of this model takes pictures. An agent that has once read
-			// one sends it with every later turn, so go on without it.
+		var refused *trustedrouter.ControlPlaneError
+		if errors.As(err, &refused) && refused.StatusCode == http.StatusBadRequest && refused.Type == "model_not_supported" && dropToolResultImages(req, anthropicReq) {
+			// The router has no route of this model that takes pictures, and holds
+			// nothing. An agent that has once read one sends it with every later
+			// turn, so go on without it.
+			routeMemoryKey, routeDemand = providerRouteMemoryKey(ctx, bearer, "messages", req), providerRouteDemandFor(req)
 			authorization, err = trGateway.AuthorizeWithRoute(ctx, bearer, req, "messages")
 		}
 		if err != nil {

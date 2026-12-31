@@ -133,10 +133,14 @@ func geminiPayload(
 		// client-tool projection while keeping Gemini's image handling intact.
 		copy := *req
 		copy.Messages = make([]qtypes.OpenAIChatMessage, 0, len(req.Messages))
-		for _, message := range req.Messages {
-			converted, ok := openAICompatibleToolMessages(qtypes.AnthropicMessage{Role: message.Role, Content: message.Content})
+		history := make([]qtypes.AnthropicMessage, len(req.Messages))
+		for i, message := range req.Messages {
+			history[i] = qtypes.AnthropicMessage{Role: message.Role, Content: message.Content}
+		}
+		for _, message := range toolPicturesLast(history) {
+			converted, ok := openAICompatibleToolMessages(message)
 			if !ok {
-				copy.Messages = append(copy.Messages, message)
+				copy.Messages = append(copy.Messages, qtypes.OpenAIChatMessage{Role: message.Role, Content: message.Content})
 				continue
 			}
 			for _, chat := range converted {

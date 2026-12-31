@@ -25,7 +25,11 @@ import (
 	"net/http"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 )
+
+// FetchImagesThrough does nothing here: this build fetches pictures itself.
+func FetchImagesThrough(*trustedrouter.Client) {}
 
 func fetchHTTPImage(ctx context.Context, rawURL string) (string, []byte, error) {
 	httpc := safeImageHTTPClient()
