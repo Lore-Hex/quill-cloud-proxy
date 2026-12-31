@@ -2,6 +2,7 @@ package trustedrouter
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -456,6 +457,40 @@ func TestAuctionGrantT5ClientSideRequirementsEachAlone(t *testing.T) {
 		}
 		cp.assertZeroCalls(t)
 	})
+
+	// A grant is sold for text: the order was counted and priced as such.
+	for name, tc := range map[string]struct {
+		route, block string
+		native, open bool
+	}{
+		"a picture of a chat request":             {"chat.completions", `{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}`, false, false},
+		"a picture of a Responses request":        {"responses", `{"type":"input_image","image_url":"data:image/png;base64,AAAA"}`, false, false},
+		"a picture of a Messages request":         {"messages", `{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAAA"}}`, true, false},
+		"a picture in a tool result":              {"messages", `{"type":"tool_result","tool_use_id":"a","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAAA"}}]}`, true, false},
+		"a picture of a request on an open order": {"messages", `{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAAA"}}`, true, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cp := newZeroCallControlPlane(t)
+			client := cp.client(true)
+			grant := validTestAuctionGrant()
+			grant.Open = tc.open
+			ctx, run := grantedContext(t, grant)
+			var block any
+			if err := json.Unmarshal([]byte(tc.block), &block); err != nil {
+				t.Fatal(err)
+			}
+
+			auth, err := client.AuthorizeWithRoute(ctx, "b", &qtypes.OpenAIChatRequest{Model: grant.Model, NativeContent: tc.native, Messages: []qtypes.OpenAIChatMessage{{Role: "user", Content: []any{block}}}}, tc.route)
+			if auth != nil {
+				t.Fatalf("expected nil auth, got %#v", auth)
+			}
+			assertControlPlaneError(t, err, http.StatusBadRequest, "pool_grant_text_only")
+			if o := run.Outcome(); o.Authorized || !o.Failed || o.ErrorType != "pool_grant_text_only" {
+				t.Fatalf("outcome = %#v", o)
+			}
+			cp.assertZeroCalls(t)
+		})
+	}
 
 	t.Run("no confidential floor", func(t *testing.T) {
 		cp := newZeroCallControlPlane(t)

@@ -83,7 +83,7 @@ func resultWithChatPictures(content any) (any, error) {
 // chatPicture is a picture's block in the form of Chat Completions. One that has
 // that form stays as it is.
 func chatPicture(block map[string]any) (map[string]any, error) {
-	if strings.TrimSpace(stringValue(block["type"])) != "image" {
+	if stringValue(block["type"]) != "image" {
 		address, _ := imageURLAndDetail(block)
 		return block, checkPictureURL(address)
 	}

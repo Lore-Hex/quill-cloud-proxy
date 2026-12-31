@@ -198,6 +198,10 @@ func TestMessagesWithPictures(t *testing.T) {
 		"a result with a bare text, text alone":    {call + "," + result(picture+`,"seen"`), textAlone, []string{askedHistory}, 400, "", ""},
 		"a result with a result in it, text alone": {call + "," + result(picture) + "," + result(`{"type":"tool_result","tool_use_id":"toolu_8","content":[`+picture+`]}`), textAlone, []string{"[text image] 2061"}, 400, "", ""},
 		"a tool result, no route at all":           {call + "," + result(picture), refusal(400, noRoute), []string{askedHistory, askedNote}, 400, "", ""},
+		// No picture may stand in these messages, and without one they would be
+		// read as if they had none: with a call lost, or with nothing in them.
+		"the assistant's result, text alone": {strings.Replace(result(picture), `"user"`, `"assistant"`, 1) + "," + plain, textAlone, []string{"[text image] 1033"}, 400, "", ""},
+		"a result and a call, text alone":    {strings.Replace(result(picture), `]}]}`, `]},{"type":"tool_use","id":"toolu_8","name":"peek_at","input":{}}]}`, 1), textAlone, []string{"[text image] 1028"}, 400, "", ""},
 	} {
 		for _, how := range [][3]bool{{false, true}, {true, true}, {false, false}, {false, true, true}, {true, true, true}} {
 			stream, keyed, silent := how[0], how[1], how[2]

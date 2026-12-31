@@ -33,7 +33,7 @@ func TestClaudePicturesAreCounted(t *testing.T) {
 		"chat ones, in a result": {`[{"type":"tool_result","tool_use_id":"a","content":[{"type":"input_image","detail":"low","image_url":"data:image/png;base64,AAAA"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA","detail":"original"}},` + claudePicture + `]}]`, 3, 85 + 1700 + 1024},
 		"taken out of results":   {`[{"type":"tool_result","tool_use_id":"a","content":[{"type":"text","text":"[An image was here. This model does not accept images.]"},{"type":"text","text":"[An image was here. This model does not accept images.]"}]}]`, 0, 27},
 		"in what is no result":   {`[{"type":"tool_result ","tool_use_id":"a","content":[` + claudePicture + `]}]`, 0, 1},
-		"with a space":           {`[{"type":"image ","source":{"type":"base64","media_type":"image/png","data":"AAAA"}}]`, 1, 1024},
+		"what is no picture":     {`[{"type":"image ","source":{"type":"base64","media_type":"image/png","data":"AAAA"}},{"type":"Image","source":{"type":"base64","media_type":"image/png","data":"AAAA"}}]`, 0, 1},
 		"a tool result's text":   {`[{"type":"tool_result","tool_use_id":"a","content":"42"}]`, 0, 1},
 		"a document":             {`[{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"AAAA"}}]`, 0, 1},
 		"a string":               {`"abcdefgh"`, 0, 2},
@@ -76,27 +76,34 @@ func TestWithoutToolResultImages(t *testing.T) {
 	for name, tc := range map[string]struct {
 		content, want string
 		had           bool
+		role          string // the user's, where it is empty
 	}{
 		"inside a result": {
 			`[{"type":"tool_result","tool_use_id":"a","is_error":false,"content":[{"type":"text","text":"seen"},` + claudePicture + `]}]`,
-			`[{"type":"tool_result","tool_use_id":"a","is_error":false,"content":[{"type":"text","text":"seen"},` + note + `]}]`, true,
+			`[{"type":"tool_result","tool_use_id":"a","is_error":false,"content":[{"type":"text","text":"seen"},` + note + `]}]`, true, "",
 		},
 		"beside a result": {
 			`[{"type":"tool_result","tool_use_id":"a","content":"42"},` + claudePicture + `,{"type":"text","text":"go on"}]`,
-			`[{"type":"tool_result","tool_use_id":"a","content":"42"},` + note + `,{"type":"text","text":"go on"}]`, true,
+			`[{"type":"tool_result","tool_use_id":"a","content":"42"},` + note + `,{"type":"text","text":"go on"}]`, true, "",
 		},
-		"beside a bare text in it": {`[{"type":"tool_result","tool_use_id":"a","content":["seen",` + claudePicture + `]}]`, "", false},
-		"in a result in it":        {`[{"type":"tool_result","tool_use_id":"a","content":[{"type":"tool_result","tool_use_id":"b","content":[` + claudePicture + `]}]}]`, "", false},
-		"a result without one":     {`[{"type":"tool_result","tool_use_id":"a","content":[{"type":"text","text":"42"}]}]`, "", false},
-		"the user's own":           {`[{"type":"text","text":"what is this?"},` + claudePicture + `]`, "", false},
-		"a string":                 {`"what is this?"`, "", false},
+		"beside a bare text in it": {`[{"type":"tool_result","tool_use_id":"a","content":["seen",` + claudePicture + `]}]`, "", false, ""},
+		"in a result in it":        {`[{"type":"tool_result","tool_use_id":"a","content":[{"type":"tool_result","tool_use_id":"b","content":[` + claudePicture + `]}]}]`, "", false, ""},
+		"the assistant's":          {`[{"type":"tool_result","tool_use_id":"a","content":[` + claudePicture + `]}]`, "", false, "assistant"},
+		"before a tool call":       {`[{"type":"tool_result","tool_use_id":"a","content":[` + claudePicture + `]},{"type":"tool_use","id":"b","name":"look","input":{}}]`, "", false, ""},
+		"behind a tool call":       {`[{"type":"tool_use","id":"b","name":"look","input":{}},{"type":"tool_result","tool_use_id":"a","content":[` + claudePicture + `]}]`, "", false, ""},
+		"a result without one":     {`[{"type":"tool_result","tool_use_id":"a","content":[{"type":"text","text":"42"}]}]`, "", false, ""},
+		"the user's own":           {`[{"type":"text","text":"what is this?"},` + claudePicture + `]`, "", false, ""},
+		"a string":                 {`"what is this?"`, "", false, ""},
 	} {
 		t.Run(name, func(t *testing.T) {
 			if tc.want == "" {
 				tc.want = tc.content
 			}
 			content := decodedContent(t, tc.content)
-			got, had := WithoutToolResultImages(content)
+			if tc.role == "" {
+				tc.role = "user"
+			}
+			got, had := WithoutToolResultImages(tc.role, content)
 			if had != tc.had || !reflect.DeepEqual(got, decodedContent(t, tc.want)) {
 				t.Errorf("got %v, %t", got, had)
 			}

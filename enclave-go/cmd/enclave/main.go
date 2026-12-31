@@ -2979,14 +2979,14 @@ func dropToolResultImages(req *types.OpenAIChatRequest, body *types.AnthropicMes
 	dropped := false
 	for i := range chat {
 		var found bool
-		chat[i].Content, found = types.WithoutToolResultImages(chat[i].Content)
+		chat[i].Content, found = types.WithoutToolResultImages(chat[i].Role, chat[i].Content)
 		dropped = dropped || found
 	}
 	if !dropped || len(types.RequestInputModalities(&types.OpenAIChatRequest{Messages: chat, NativeContent: true})) > 0 {
 		return false
 	}
 	for i := range native {
-		native[i].Content, _ = types.WithoutToolResultImages(native[i].Content)
+		native[i].Content, _ = types.WithoutToolResultImages(native[i].Role, native[i].Content)
 	}
 	req.Messages, body.Messages = chat, native
 	return true

@@ -1169,3 +1169,35 @@ func (c *dispatchContextCapturingLLM) InvokeStreaming(
 	}
 	return c.inner.InvokeStreaming(ctx, req, body, out, options...)
 }
+
+// A picture is not run under a grant, which bounds what text costs. A block that
+// the Pool's own check takes for text is no picture here either: it has no form
+// at another provider, and so ends the request.
+func TestAuctionGrantRunsNoPicture(t *testing.T) {
+	picture := messagesPicture(t)
+	for name, tc := range map[string]struct {
+		block      string
+		authorized bool
+		kind, says string
+	}{
+		"a picture":            {picture, false, "pool_grant_text_only", "a pool grant covers text alone"},
+		"one in a tool result": {`{"type":"tool_result","tool_use_id":"toolu_7","content":[` + picture + `]}`, false, "pool_grant_text_only", "a pool grant covers text alone"},
+		"a block like one":     {strings.Replace(picture, `"type":"image"`, `"type":"image "`, 1), true, "client_error", "unsupported content block type"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			isolateProviderCircuits(t)
+			cp := newAuctionControlPlaneSpy(t)
+			provider := messagesProvider{sent: make(chan [2]any, 1)}
+			executor := &batchEnclaveExecutor{registry: auth.New(nil), backend: provider, gateway: cp.gateway(true)}
+			status, _, body, outcome, err := executor.ExecuteGranted(t.Context(), trustedrouter.LookupHash("buyer-secret-bearer"), "/v1/messages",
+				[]byte(`{"model":"grade/a","max_tokens":32,"messages":[{"role":"user","content":[{"type":"text","text":"whose?"},`+tc.block+`]}]}`), "tr-batch:picture:"+name, validAuctionGrant(false))
+			if err != nil {
+				t.Fatalf("ExecuteGranted: %v", err)
+			}
+			if status != http.StatusBadRequest || len(provider.sent) != 0 || outcome.Authorized != tc.authorized || !outcome.Failed || outcome.ErrorType != tc.kind || !strings.Contains(string(body), tc.says) {
+				t.Errorf("status %d, asked %d times, outcome %#v: %s", status, len(provider.sent), outcome, body)
+			}
+			cp.assertZeroCalls(t)
+		})
+	}
+}

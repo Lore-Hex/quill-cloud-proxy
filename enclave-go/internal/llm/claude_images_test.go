@@ -300,7 +300,7 @@ func TestNotesForPicturesSplitNoResults(t *testing.T) {
 				t.Fatal(err)
 			}
 			for i := range messages {
-				messages[i].Content, _ = qtypes.WithoutToolResultImages(messages[i].Content)
+				messages[i].Content, _ = qtypes.WithoutToolResultImages(messages[i].Role, messages[i].Content)
 			}
 			behind := ""
 			if tc.behind != "" {

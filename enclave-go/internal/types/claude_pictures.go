@@ -3,7 +3,6 @@ package types
 import (
 	"maps"
 	"slices"
-	"strings"
 )
 
 // The pictures of a /v1/messages request (NativeContent): Anthropic's image
@@ -14,9 +13,10 @@ import (
 const RemovedImage = "[An image was here. This model does not accept images.]"
 
 // IsClaudePicture knows an image block, and a picture in the two other
-// formats, which a request may hold as well.
+// formats, which a request may hold as well. An image block's type is read to
+// the letter, as by all who look for one in a request that must have none.
 func IsClaudePicture(blockType string) bool {
-	return strings.TrimSpace(blockType) == "image" || isImagePart(blockType)
+	return blockType == "image" || isImagePart(blockType)
 }
 
 // ClaudeImageCount counts the pictures of a message, also those in tool results.
@@ -47,7 +47,7 @@ func claudeImageTokens(blocks []any) int {
 	for _, item := range blocks {
 		m, _ := item.(map[string]any)
 		switch kind := stringValue(m["type"]); {
-		case strings.TrimSpace(kind) == "image":
+		case kind == "image":
 			// Anthropic's block has no detail to ask for, and one that is sent
 			// with it goes to no provider.
 			tokens += imageTokenEstimate("")
@@ -83,17 +83,23 @@ func HoldsBlocksAlone(blocks []any) bool {
 }
 
 // WithoutToolResultImages is content with a line of text in the place of every
-// picture in a message of tool results, inside a result or beside it, and
-// whether there was one. Other content is returned as it is, and so is a result
-// that doesn't hold blocks alone.
-func WithoutToolResultImages(content any) (any, bool) {
+// picture in the user's message of tool results, inside a result or beside it,
+// and whether there was one. Other content is returned as it is: also a result
+// that doesn't hold blocks alone, and a message where no picture may stand, which
+// is one of the assistant's or one with a tool call.
+func WithoutToolResultImages(role string, content any) (any, bool) {
 	blocks, _ := content.([]any)
 	results := false
 	for _, item := range blocks {
 		m, _ := item.(map[string]any)
-		results = results || stringValue(m["type"]) == "tool_result"
+		switch stringValue(m["type"]) {
+		case "tool_result":
+			results = true
+		case "tool_use":
+			return content, false
+		}
 	}
-	if !results {
+	if !results || role != "user" {
 		return content, false
 	}
 	return withoutImages(blocks)

@@ -74,6 +74,7 @@ func TestClaudePictureIsFetchedFromItsAddress(t *testing.T) {
 type sentOver struct {
 	fetched []string
 	asked   bool
+	path    string
 	body    string
 	err     error
 }
@@ -122,7 +123,7 @@ func overRoutes(t *testing.T, request string) map[string]sentOver {
 			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"image/png"}}, Body: io.NopCloser(bytes.NewReader(pictureOf(t, "red"))), Request: r}, nil
 		})
 		sent.err = send(&http.Client{Transport: pictureHost(func(r *http.Request) (*http.Response, error) {
-			sent.asked = true
+			sent.asked, sent.path = true, r.URL.Path
 			if r.Body != nil {
 				wire, err := io.ReadAll(r.Body)
 				if err != nil {
@@ -219,7 +220,12 @@ func TestEachPictureOfARequestIsFetchedOnce(t *testing.T) {
 	for _, address := range addresses {
 		content = append(content, `{"type":"image","source":{"type":"url","url":"`+address+`"}}`)
 	}
-	for route, sent := range overRoutes(t, `{"model":"test","max_tokens":64,"messages":[{"role":"user","content":[`+strings.Join(content, ",")+`]}]}`) {
+	// OpenAI's own models are asked over Responses once there is a tool.
+	paths := map[string]string{"chat": "/v1/chat/completions", "responses": "/v1/responses", "gemini": "/v1/models/gemini-3.1-pro:streamGenerateContent"}
+	for route, sent := range overRoutes(t, `{"model":"test","max_tokens":64,"tools":[{"name":"look","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":[`+strings.Join(content, ",")+`]}]}`) {
+		if want, ok := paths[route]; ok && sent.path != want {
+			t.Errorf("%s: sent to %s, want %s", route, sent.path, want)
+		}
 		if !slices.Equal(sent.fetched, addresses) || !sent.asked {
 			t.Errorf("%s: fetched %q, asked %t, err = %v", route, sent.fetched, sent.asked, sent.err)
 		}
