@@ -62,20 +62,34 @@ func TestClaudePictureIsFetchedFromItsAddress(t *testing.T) {
 	}
 }
 
-// Other providers have no form for a picture that the assistant sent. The
-// request is refused before the user's own picture is fetched.
-func TestAssistantPicturesAreRefusedUnfetched(t *testing.T) {
+// What can be seen to be wrong with a picture is refused before another one of
+// the request is fetched: its place, since other providers have no form for one
+// that the assistant sent, its address, and its data.
+func TestNoPictureIsFetchedForARequestThatIsRefused(t *testing.T) {
 	previous := imageFetchTransportForTest
 	t.Cleanup(func() { imageFetchTransportForTest = previous })
 	imageFetchTransportForTest = noPictureHost{t}
 	const picture = `{"type":"image","source":{"type":"url","url":"https://pictures.example/red.png"}}`
-	req, body := claudeRequest(t, `[{"role":"user","content":[`+picture+`]},{"role":"assistant","content":[{"type":"text","text":"here"},`+picture+`]},{"role":"user","content":"go on"}]`)
-	_, chat := openAICompatibleMessagesWithFetchedImages(t.Context(), body)
-	_, gemini := vertexGeminiPayload(t.Context(), req, body, "gemini-test")
-	for form, err := range map[string]error{"chat": chat, "gemini": gemini} {
-		var refused interface{ ClientInputMessage() string }
-		if !errors.As(err, &refused) || refused.ClientInputMessage() != "an assistant message must not contain an image" {
-			t.Errorf("%s: err = %v", form, err)
-		}
+	for name, tc := range map[string]struct{ role, block, refusal string }{
+		"from the assistant":       {"assistant", picture, "an assistant message must not contain an image"},
+		"a chat one from it":       {"assistant", `{"type":"image_url","image_url":{"url":"https://pictures.example/red.png"}}`, "an assistant message must not contain an image"},
+		"of another scheme":        {"user", `{"type":"image","source":{"type":"url","url":"ftp://pictures.example/red.png"}}`, "invalid image input"},
+		"of no address":            {"user", `{"type":"image","source":{"type":"url","url":"https://[pictures"}}`, "invalid image input"},
+		"of another kind":          {"user", claudeImage("image/tiff", []byte("II*")), "invalid image input"},
+		"of broken data":           {"user", `{"type":"image","source":{"type":"base64","media_type":"image/png","data":"?"}}`, "invalid image input"},
+		"a chat one of a scheme":   {"user", `{"type":"image_url","image_url":{"url":"ftp://pictures.example/red.png"}}`, "invalid image input"},
+		"in a result, of a scheme": {"user", `{"type":"tool_result","tool_use_id":"t1","content":[{"type":"input_image","image_url":"ftp://pictures.example/red.png"}]}`, "invalid image input"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			req, body := claudeRequest(t, `[{"role":"user","content":[`+picture+`]},{"role":"`+tc.role+`","content":[{"type":"text","text":"here"},`+tc.block+`]},{"role":"user","content":"go on"}]`)
+			_, chat := openAICompatibleMessagesWithFetchedImages(t.Context(), body)
+			_, gemini := vertexGeminiPayload(t.Context(), req, body, "gemini-test")
+			for form, err := range map[string]error{"chat": chat, "gemini": gemini} {
+				var refused interface{ ClientInputMessage() string }
+				if !errors.As(err, &refused) || refused.ClientInputMessage() != tc.refusal {
+					t.Errorf("%s: err = %v", form, err)
+				}
+			}
+		})
 	}
 }

@@ -276,18 +276,54 @@ func TestMovingPictureIsSentAsItsFirstFrame(t *testing.T) {
 	}
 }
 
-// The note that stands for a picture beside a result goes where the picture
-// would, and not between the answers to parallel calls.
+// A note that stands for a picture, beside a result or in one, holds back what
+// is no result as the picture would: nothing stands between the answers to
+// parallel calls.
 func TestNotesForPicturesSplitNoResults(t *testing.T) {
-	const note = `{"type":"text","text":"[An image was here. This model does not accept images.]"}`
-	var messages []qtypes.AnthropicMessage
-	if err := json.Unmarshal([]byte(`[{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"1"},`+claudeImage("image/png", pictureOf(t, "red"))+`]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t2","content":"2"}]}]`), &messages); err != nil {
-		t.Fatal(err)
+	const note = `[An image was here. This model does not accept images.]`
+	picture := claudeImage("image/png", pictureOf(t, "red"))
+	for name, tc := range map[string]struct{ first, result, behind string }{
+		"beside a result": {`{"type":"tool_result","tool_use_id":"t1","content":"1"},` + picture, "1", note},
+		"in a result":     {`{"type":"tool_result","tool_use_id":"t1","content":[` + picture + `]},{"type":"text","text":"look"}`, note, "look"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var messages []qtypes.AnthropicMessage
+			if err := json.Unmarshal([]byte(`[{"role":"user","content":[`+tc.first+`]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t2","content":"2"}]}]`), &messages); err != nil {
+				t.Fatal(err)
+			}
+			for i := range messages {
+				messages[i].Content, _ = qtypes.WithoutToolResultImages(messages[i].Content)
+			}
+			sameJSON(t, toolPicturesLast(messages), `[{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"`+tc.result+`"}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t2","content":"2"}]},{"role":"user","content":[{"type":"text","text":"`+tc.behind+`"}]}]`)
+		})
 	}
-	for i := range messages {
-		messages[i].Content, _ = qtypes.WithoutToolResultImages(messages[i].Content)
+}
+
+// A picture in a result that is not made as Anthropic has it is refused, and
+// not left out without a word. A result without pictures is read as before.
+func TestPicturesInMalformedResults(t *testing.T) {
+	picture := claudeImage("image/png", pictureOf(t, "red"))
+	const refusal = "a tool result with an image must hold content blocks alone, and no other tool result"
+	for name, tc := range map[string]struct{ inside, refusal string }{
+		"beside a bare text":     {picture + `,"text"`, refusal},
+		"in a result in it":      {`{"type":"tool_result","tool_use_id":"t9","content":[` + picture + `]}`, refusal},
+		"a bare text alone":      {`"text"`, ""},
+		"a result in it, text":   {`{"type":"tool_result","tool_use_id":"t9","content":"9"}`, ""},
+		"beside another block":   {picture + `,{"type":"search_result","title":"x"}`, ""},
+		"beside a block of text": {picture + `,{"type":"text","text":"x"}`, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			req, body := claudeRequest(t, `[{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":[`+tc.inside+`]}]}]`)
+			_, chat := openAICompatibleMessagesWithFetchedImages(t.Context(), body)
+			_, gemini := vertexGeminiPayload(t.Context(), req, body, "gemini-test")
+			for form, err := range map[string]error{"chat": chat, "gemini": gemini} {
+				var refused interface{ ClientInputMessage() string }
+				if tc.refusal == "" && err != nil || tc.refusal != "" && (!errors.As(err, &refused) || refused.ClientInputMessage() != tc.refusal) {
+					t.Errorf("%s: err = %v, want %q", form, err, tc.refusal)
+				}
+			}
+		})
 	}
-	sameJSON(t, toolPicturesLast(messages), `[{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"1"}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t2","content":"2"}]},{"role":"user","content":[`+note+`]}]`)
 }
 
 func TestClaudePictureSources(t *testing.T) {
@@ -312,6 +348,11 @@ func TestClaudePictureSources(t *testing.T) {
 		"a GIF named JPEG": {claudeImage("image/jpeg", moving), "invalid image input"},
 		"not a picture":    {claudeImage("image/png", []byte("text")), "invalid image input"},
 		"no such address":  {`{"type":"image","source":{"type":"url","url":"file:///etc/hosts"}}`, noSuchAddress},
+		"broken data":      {`{"type":"image","source":{"type":"base64","media_type":"image/png","data":"?"}}`, "invalid image input"},
+		"a chat one":       {`{"type":"image_url","image_url":{"url":"data:image/png;base64,` + base64.StdEncoding.EncodeToString(red) + `"}}`, ""},
+		"a chat one's own": {`{"type":"image_url","image_url":{}}`, "image source must be base64 data or a url"},
+		"a responses one":  {`{"type":"input_image","image_url":"data:image/png;base64,` + base64.StdEncoding.EncodeToString(red) + `"}`, ""},
+		"none in it":       {`{"type":"input_image"}`, "image source must be base64 data or a url"},
 	} {
 		for _, place := range []string{"question", "tool result"} {
 			t.Run(name+"/"+place, func(t *testing.T) {

@@ -287,3 +287,31 @@ func TestMessagesWithoutPicturesKeepNoRoutesForPictures(t *testing.T) {
 		}
 	}
 }
+
+// The routes that serve a request without its pictures may all be known to be
+// down. It is then refused as one that never had a picture is: without a hold.
+func TestMessagesWithoutPicturesAskForNoRouteThatIsDown(t *testing.T) {
+	now := time.Date(2026, 12, 31, 20, 0, 0, 0, time.UTC)
+	resetProviderCircuitsForTest(t, func() time.Time { return now })
+	option := llm.InvokeOptions{Provider: "openai", Model: "openai/gpt-5.4-mini", EndpointID: "openai/gpt-5.4-mini@openai/prepaid"}
+	tenant := providerCircuitTenant(&trustedrouter.Authorization{WorkspaceID: "ws_1"})
+	// One failure, so that the routes of the next request are remembered.
+	failCircuitAttempt(t, providerCircuits, option, tenant)
+	text := `[{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_7","content":"[An image was here. This model does not accept images.]"}]}]`
+	if call := callMessages(t, text, false, true, textAlone); len(call.authorized) != 1 || len(call.settled) != 1 {
+		t.Fatalf("control: a request without pictures was not served: %+v", call)
+	}
+	for range providerCircuits.threshold {
+		failCircuitAttempt(t, providerCircuits, option, tenant)
+	}
+	if !circuitBlocked(providerCircuits, option, tenant) {
+		t.Fatal("control: the route is not known to be down")
+	}
+	call := callMessages(t, `[{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_7","content":[`+messagesPicture(t)+`]}]}]`, false, true, textAlone)
+	if len(call.authorized) != 1 || call.authorized[0]["input_modalities"] == nil {
+		t.Errorf("the router was asked for %v, want one request with pictures alone", call.authorized)
+	}
+	if !strings.HasPrefix(call.reply, "HTTP/1.1 503 ") || call.provider != "" {
+		t.Errorf("got %s", call.reply)
+	}
+}

@@ -34,14 +34,17 @@ func TestChatRequestsPicturesOutOfPlaceStay(t *testing.T) {
 	previous := imageFetchTransportForTest
 	t.Cleanup(func() { imageFetchTransportForTest = previous })
 	imageFetchTransportForTest = noPictureHost{t}
+	answered := func(text string) string {
+		return `[{"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"shot","arguments":"{}"}}]},{"role":"tool","tool_call_id":"c1","content":"` + text + `"}]`
+	}
 	for name, tc := range map[string]struct {
 		messages string
-		refused  bool // by a provider of another format than Claude's
+		sent     string // to a provider of another format than Claude's, or none if it is refused
 	}{
-		"Claude's in a tool message":     {called + `,{"role":"tool","tool_call_id":"c1","content":[` + claudes + `]}`, false},
-		"a chat one in a tool message":   {called + `,{"role":"tool","tool_call_id":"c1","content":[{"type":"text","text":"taken"},` + chats + `]}`, false},
-		"Claude's from the assistant":    {`{"role":"assistant","content":[{"type":"text","text":"here"},` + claudes + `]},{"role":"user","content":"go on"}`, true},
-		"Claude's beside a text of ours": {`{"role":"user","content":[{"type":"text","text":"what?"},` + claudes + `]}`, true},
+		"Claude's in a tool message":     {called + `,{"role":"tool","tool_call_id":"c1","content":[` + claudes + `]}`, answered("")},
+		"a chat one in a tool message":   {called + `,{"role":"tool","tool_call_id":"c1","content":[{"type":"text","text":"taken"},` + chats + `]}`, answered("taken")},
+		"Claude's from the assistant":    {`{"role":"assistant","content":[{"type":"text","text":"here"},` + claudes + `]},{"role":"user","content":"go on"}`, ""},
+		"Claude's beside a text of ours": {`{"role":"user","content":[{"type":"text","text":"what?"},` + claudes + `]}`, ""},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var req qtypes.OpenAIChatRequest
@@ -52,10 +55,16 @@ func TestChatRequestsPicturesOutOfPlaceStay(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, err = BuildOpenAICompatibleRequestShape(t.Context(), &req, body, "test", false)
+			wire, err := BuildOpenAICompatibleRequestShape(t.Context(), &req, body, "test", false)
 			var refused interface{ ClientInputMessage() string }
-			if tc.refused != (errors.As(err, &refused) && refused.ClientInputMessage() == `unsupported content block type "image"`) || (err != nil) != tc.refused {
+			if tc.sent == "" {
+				if !errors.As(err, &refused) || refused.ClientInputMessage() != `unsupported content block type "image"` {
+					t.Errorf("another format: err = %v", err)
+				}
+			} else if err != nil {
 				t.Errorf("another format: err = %v", err)
+			} else {
+				sameJSON(t, wire["messages"], tc.sent)
 			}
 			if strings.HasPrefix(name, "Claude's in a tool") {
 				sent, err := anthropicMessagesWithFetchedImages(t.Context(), body)

@@ -3145,6 +3145,9 @@ func serveMessages(
 			// nothing. An agent that has once read one sends it with every later
 			// turn, so go on without it.
 			routeMemoryKey, routeDemand = providerRouteMemoryKey(ctx, bearer, "messages", req), providerRouteDemandFor(req)
+			if providerCircuitFastFail(ctx, conn, routeMemoryKey, routeDemand, "messages", req.Model, requestLogID) {
+				return
+			}
 			authorization, err = trGateway.AuthorizeWithRoute(ctx, bearer, req, "messages")
 		}
 		if err != nil {
