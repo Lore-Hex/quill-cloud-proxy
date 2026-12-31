@@ -99,27 +99,34 @@ func ContentTokenEstimate(content any) int {
 			}
 		}
 	case []any:
-		for _, item := range value {
-			m, ok := item.(map[string]any)
-			if !ok {
-				continue
-			}
-			switch kind := strings.TrimSpace(stringValue(m["type"])); {
-			case kind == "image" || kind == "tool_result":
-				// Anthropic's block has no detail to ask for, and one that is
-				// sent with it goes to no provider.
-				imageTokens += ContentImageCount([]any{m}) * imageTokenEstimate("")
-				textTokens += removedImages(m["content"]) * len(removedImage) / 4
-			case IsImagePart(kind):
-				imageTokens += imageTokenEstimate(imageDetail(m))
-			}
-		}
+		imageTokens = blockImageTokens(value)
 	}
 	total := textTokens + imageTokens
 	if total < 1 {
 		return 1
 	}
 	return total
+}
+
+// blockImageTokens estimates the pictures among blocks and in the tool results
+// among them, and the notes in those that stand for pictures taken out.
+func blockImageTokens(blocks []any) int {
+	tokens := 0
+	for _, item := range blocks {
+		m, _ := item.(map[string]any)
+		switch kind := strings.TrimSpace(stringValue(m["type"])); {
+		case kind == "image":
+			// Anthropic's block has no detail to ask for, and one that is sent
+			// with it goes to no provider.
+			tokens += imageTokenEstimate("")
+		case kind == "tool_result":
+			inside, _ := m["content"].([]any)
+			tokens += blockImageTokens(inside) + removedImages(inside)*len(RemovedImage)/4
+		case IsImagePart(kind):
+			tokens += imageTokenEstimate(imageDetail(m))
+		}
+	}
+	return tokens
 }
 
 func imageTokenEstimate(detail string) int {
@@ -153,15 +160,14 @@ func isTextPart(partType string) bool {
 	}
 }
 
-// removedImage stands where WithoutToolResultImages took a picture out.
-const removedImage = "[An image was here. This model does not accept images.]"
+// RemovedImage stands where WithoutToolResultImages took a picture out.
+const RemovedImage = "[An image was here. This model does not accept images.]"
 
 // removedImages counts them in the content of a tool result.
-func removedImages(content any) int {
-	blocks, _ := content.([]any)
+func removedImages(blocks []any) int {
 	count := 0
 	for _, item := range blocks {
-		if m, _ := item.(map[string]any); m["text"] == removedImage {
+		if m, _ := item.(map[string]any); m["text"] == RemovedImage {
 			count++
 		}
 	}
@@ -190,7 +196,7 @@ func withoutImages(blocks []any) ([]any, bool) {
 		out[i] = item
 		m, _ := item.(map[string]any)
 		if IsImagePart(stringValue(m["type"])) {
-			out[i], found = map[string]any{"type": "text", "text": removedImage}, true
+			out[i], found = map[string]any{"type": "text", "text": RemovedImage}, true
 			continue
 		}
 		inside, _ := m["content"].([]any)

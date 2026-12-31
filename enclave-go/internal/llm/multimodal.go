@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"image/draw"
 	_ "image/gif"
 	"image/jpeg"
 	"image/png"
@@ -341,9 +342,19 @@ func normalizeImageBytesUnchecked(mediaType string, data []byte) (string, []byte
 		if err := validateImageConfig(data); err != nil {
 			return "", nil, err
 		}
-		img, _, err := image.Decode(bytes.NewReader(data))
+		img, format, err := image.Decode(bytes.NewReader(data))
 		if err != nil {
 			return "", nil, fmt.Errorf("llm/image: decode png or gif: %w", err)
+		}
+		if format == "gif" {
+			// A frame may cover a part of the picture only.
+			config, _, err := image.DecodeConfig(bytes.NewReader(data))
+			if err != nil {
+				return "", nil, fmt.Errorf("llm/image: decode gif: %w", err)
+			}
+			whole := image.NewNRGBA(image.Rect(0, 0, config.Width, config.Height))
+			draw.Draw(whole, img.Bounds(), img, img.Bounds().Min, draw.Src)
+			img = whole
 		}
 		var out bytes.Buffer
 		if err := png.Encode(&out, img); err != nil {

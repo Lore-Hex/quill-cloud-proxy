@@ -343,7 +343,6 @@ func main() {
 	}
 	transcriptionProviderGateway = fileTranscriber
 	trGateway := trustedrouter.NewFromBootstrap(boot)
-	llm.FetchImagesThrough(trGateway)
 	trGateway.EnableOpenAISafetyIdentifiers()
 	trGateway.ConfigureAuctionGrants(auctionGrantsEnabled)
 	if configurationErr := trGateway.ProductionConfigurationError(); configurationErr != nil {

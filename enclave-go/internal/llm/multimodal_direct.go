@@ -25,11 +25,7 @@ import (
 	"net/http"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
-	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 )
-
-// FetchImagesThrough does nothing here: this build fetches pictures itself.
-func FetchImagesThrough(*trustedrouter.Client) {}
 
 func fetchHTTPImage(ctx context.Context, rawURL string) (string, []byte, error) {
 	httpc := safeImageHTTPClient()
@@ -61,7 +57,7 @@ func newImageFetchRequest(ctx context.Context, rawURL string) (*http.Request, er
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Accept", "image/png,image/jpeg,image/webp")
+	req.Header.Set("Accept", "image/png,image/jpeg,image/webp,image/gif")
 	req.Header.Set("User-Agent", "TrustedRouter-ImageFetcher/1.0 (+https://trustedrouter.com)")
 	return req, nil
 }
@@ -83,6 +79,8 @@ func safeImageHTTPClient() *http.Client {
 			if req.URL.Scheme != "https" && req.URL.Scheme != "http" {
 				return errors.New("llm/image: unsupported redirect scheme")
 			}
+			// The address may be signed, so the host it leads to is not told of it.
+			req.Header.Del("Referer")
 			return nil
 		},
 	}

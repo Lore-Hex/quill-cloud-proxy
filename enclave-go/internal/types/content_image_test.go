@@ -24,16 +24,17 @@ func TestClaudePicturesAreCounted(t *testing.T) {
 		content        string
 		images, tokens int
 	}{
-		"beside text":          {`[{"type":"text","text":"abcdefgh"},` + claudePicture + `]`, 1, 2 + 1024},
-		"alone":                {`[` + claudePicture + `]`, 1, 1024},
-		"in a tool result":     {`[{"type":"tool_result","tool_use_id":"a","content":[` + claudePicture + `,` + claudePicture + `]}]`, 2, 2048},
-		"in and beside one":    {`[{"type":"tool_result","tool_use_id":"a","content":[` + claudePicture + `]},` + claudePicture + `]`, 2, 2048},
-		"with a detail":        {`[{"type":"image","detail":"low","source":{"type":"base64","media_type":"image/png","data":"AAAA"}}]`, 1, 1024},
-		"a chat one, low":      {`[{"type":"input_image","detail":"low","image_url":"data:image/png;base64,AAAA"}]`, 1, 85},
-		"taken out of results": {`[{"type":"tool_result","tool_use_id":"a","content":[{"type":"text","text":"[An image was here. This model does not accept images.]"},{"type":"text","text":"[An image was here. This model does not accept images.]"}]}]`, 0, 27},
-		"a tool result's text": {`[{"type":"tool_result","tool_use_id":"a","content":"42"}]`, 0, 1},
-		"a document":           {`[{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"AAAA"}}]`, 0, 1},
-		"a string":             {`"abcdefgh"`, 0, 2},
+		"beside text":            {`[{"type":"text","text":"abcdefgh"},` + claudePicture + `]`, 1, 2 + 1024},
+		"alone":                  {`[` + claudePicture + `]`, 1, 1024},
+		"in a tool result":       {`[{"type":"tool_result","tool_use_id":"a","content":[` + claudePicture + `,` + claudePicture + `]}]`, 2, 2048},
+		"in and beside one":      {`[{"type":"tool_result","tool_use_id":"a","content":[` + claudePicture + `]},` + claudePicture + `]`, 2, 2048},
+		"with a detail":          {`[{"type":"image","detail":"low","source":{"type":"base64","media_type":"image/png","data":"AAAA"}}]`, 1, 1024},
+		"a chat one, low":        {`[{"type":"input_image","detail":"low","image_url":"data:image/png;base64,AAAA"}]`, 1, 85},
+		"chat ones, in a result": {`[{"type":"tool_result","tool_use_id":"a","content":[{"type":"input_image","detail":"low","image_url":"data:image/png;base64,AAAA"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA","detail":"original"}},` + claudePicture + `]}]`, 3, 85 + 1700 + 1024},
+		"taken out of results":   {`[{"type":"tool_result","tool_use_id":"a","content":[{"type":"text","text":"[An image was here. This model does not accept images.]"},{"type":"text","text":"[An image was here. This model does not accept images.]"}]}]`, 0, 27},
+		"a tool result's text":   {`[{"type":"tool_result","tool_use_id":"a","content":"42"}]`, 0, 1},
+		"a document":             {`[{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"AAAA"}}]`, 0, 1},
+		"a string":               {`"abcdefgh"`, 0, 2},
 	} {
 		t.Run(name, func(t *testing.T) {
 			content := decodedContent(t, tc.content)

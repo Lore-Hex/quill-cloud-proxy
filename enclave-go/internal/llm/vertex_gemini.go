@@ -131,6 +131,9 @@ func geminiPayload(
 	if body != nil && body.NativeContent {
 		// The Messages shim retains Anthropic client tool blocks. Reuse the
 		// client-tool projection while keeping Gemini's image handling intact.
+		if err := refuseAssistantPictures(body); err != nil {
+			return nil, err
+		}
 		copy := *req
 		copy.Messages = make([]qtypes.OpenAIChatMessage, 0, len(req.Messages))
 		history := make([]qtypes.AnthropicMessage, len(req.Messages))

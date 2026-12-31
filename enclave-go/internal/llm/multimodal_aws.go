@@ -21,27 +21,36 @@
 // existing TLS-passthrough vsock tunnel, then the enclave normalizes
 // and base64-embeds them into the upstream provider request.
 //
-// The gateway hands over its own client at boot (FetchImagesThrough). One made
-// from the environment alone has no token here: an enclave's comes with its
-// bootstrap data.
+// We use a sync.Once-cached trustedrouter.NewFromEnv() rather than
+// passing trustedrouter.Client through the call graph because
+// (a) llm package doesn't import trustedrouter on the fetch path
+// today and (b) image fetches are infrequent — the cache amortizes
+// the http.Client setup without coupling.
 
 package llm
 
 import (
 	"context"
 	"fmt"
+	"sync"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 )
 
-var imageFetchClient *trustedrouter.Client
+var (
+	imageFetchClientOnce sync.Once
+	imageFetchClient     *trustedrouter.Client
+)
 
-// FetchImagesThrough sets the client that fetches pictures by their address. It
-// is called once, before the first request is served.
-func FetchImagesThrough(client *trustedrouter.Client) { imageFetchClient = client }
+func imageFetchTrustedRouter() *trustedrouter.Client {
+	imageFetchClientOnce.Do(func() {
+		imageFetchClient = trustedrouter.NewFromEnv()
+	})
+	return imageFetchClient
+}
 
 func fetchHTTPImage(ctx context.Context, rawURL string) (string, []byte, error) {
-	tr := imageFetchClient
+	tr := imageFetchTrustedRouter()
 	if tr == nil || !tr.Enabled() {
 		// Match the message used by multimodal_direct.go on resolve
 		// failure so callers see consistent errors. The enclave is

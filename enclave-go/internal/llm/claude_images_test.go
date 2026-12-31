@@ -10,7 +10,6 @@ import (
 	"image"
 	"image/color"
 	"image/draw"
-	"image/gif"
 	"image/png"
 	"reflect"
 	"regexp"
@@ -235,25 +234,93 @@ func TestClaudePicturesReachClaudeUnchanged(t *testing.T) {
 	sameJSON(t, got, namedPictures(t, want))
 }
 
+// movingGIF is 4 by 4 and has two frames: a red one of 2 by 2 in its middle, and
+// a blue one. It is data and not made here, because to import the encoder would
+// give the code under test the decoder that it has to bring itself.
+const movingGIF = "R0lGODlhBAAEAAAAACH/C05FVFNDQVBFMi4wAwEAAAAh+QQAAQAAACwBAAEAAgACAID/AAAAAAACAoRRACH5BAABAAAALAAAAAAEAAQAgAAA/wAAAAIEhI8JBQA7"
+
+// The picture that goes on is the first frame, in its place on the whole.
+func TestMovingPictureIsSentAsItsFirstFrame(t *testing.T) {
+	data, err := base64.StdEncoding.DecodeString(movingGIF)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mediaType, data, err := normalizeImageBytes("image/gif", data)
+	if err != nil || mediaType != "image/png" {
+		t.Fatalf("got %q, %v", mediaType, err)
+	}
+	picture, err := png.Decode(bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if picture.Bounds() != image.Rect(0, 0, 4, 4) {
+		t.Fatalf("it is %v", picture.Bounds())
+	}
+	for y := range 4 {
+		for x := range 4 {
+			want := color.NRGBA{}
+			if x >= 1 && x < 3 && y >= 1 && y < 3 {
+				want = pictureColours["red"]
+			}
+			if got := color.NRGBAModel.Convert(picture.At(x, y)); got != want {
+				t.Errorf("(%d, %d) is %v, want %v", x, y, got, want)
+			}
+		}
+	}
+}
+
+// Other providers have no form for a picture that the assistant sent, so the
+// request is refused before anything is fetched. One in Chat Completions' form
+// goes on as before.
+func TestAssistantPicturesAreRefusedUnfetched(t *testing.T) {
+	const unreachable = `{"type":"image","source":{"type":"url","url":"unreachable:"}}`
+	req, body := claudeRequest(t, `[{"role":"assistant","content":[{"type":"text","text":"here"},`+unreachable+`]},{"role":"user","content":"go on"}]`)
+	_, chat := openAICompatibleMessagesWithFetchedImages(t.Context(), body)
+	_, gemini := vertexGeminiPayload(t.Context(), req, body, "gemini-test")
+	for form, err := range map[string]error{"chat": chat, "gemini": gemini} {
+		var refused interface{ ClientInputMessage() string }
+		if !errors.As(err, &refused) || refused.ClientInputMessage() != "an assistant message must not contain an image" {
+			t.Errorf("%s: err = %v", form, err)
+		}
+	}
+	messages, err := openAICompatibleMessagesWithFetchedImages(t.Context(), &qtypes.AnthropicMessagesRequest{Messages: []qtypes.AnthropicMessage{{Role: "assistant",
+		Content: []any{map[string]any{"type": "image_url", "image_url": map[string]any{"url": "data:image/png;base64," + base64.StdEncoding.EncodeToString(pictureOf(t, "red"))}}}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sent := namedPictures(t, messages); strings.Count(sent, `"url":"data:image/png;base64,red"`) != 1 {
+		t.Errorf("sent %s", sent)
+	}
+}
+
+// The note that stands for a picture beside a result goes where the picture
+// would, and not between the answers to parallel calls.
+func TestNotesForPicturesSplitNoResults(t *testing.T) {
+	const note = `{"type":"text","text":"[An image was here. This model does not accept images.]"}`
+	var messages []qtypes.AnthropicMessage
+	if err := json.Unmarshal([]byte(`[{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"1"},`+claudeImage("image/png", pictureOf(t, "red"))+`]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t2","content":"2"}]}]`), &messages); err != nil {
+		t.Fatal(err)
+	}
+	for i := range messages {
+		messages[i].Content, _ = qtypes.WithoutToolResultImages(messages[i].Content)
+	}
+	sameJSON(t, toolPicturesLast(messages), `[{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"1"}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t2","content":"2"}]},{"role":"user","content":[`+note+`]}]`)
+}
+
 func TestClaudePictureSources(t *testing.T) {
 	red := pictureOf(t, "red")
-	// A picture that moves: red, then blue.
-	moving := &gif.GIF{Delay: []int{1, 1}}
-	for _, name := range []string{"red", "blue"} {
-		moving.Image = append(moving.Image, image.NewPaletted(image.Rect(0, 0, 2, 3), color.Palette{pictureColours[name]}))
-	}
-	var frames bytes.Buffer
-	if err := gif.EncodeAll(&frames, moving); err != nil {
+	moving, err := base64.StdEncoding.DecodeString(movingGIF)
+	if err != nil {
 		t.Fatal(err)
 	}
 	for name, tc := range map[string]struct{ block, refusal string }{
 		"its address":      {`{"type":"image","source":{"type":"url","url":"data:image/png;base64,` + base64.StdEncoding.EncodeToString(red) + `"}}`, ""},
-		"a GIF":            {claudeImage("image/gif", frames.Bytes()), ""},
+		"a GIF":            {claudeImage("image/gif", moving), ""},
 		"a stored file":    {`{"type":"image","source":{"type":"file","file_id":"file_1"}}`, "image source must be base64 data or a url"},
 		"no source":        {`{"type":"image"}`, "image source must be base64 data or a url"},
 		"no data":          {`{"type":"image","source":{"type":"base64","media_type":"image/png","data":" "}}`, "image source must be base64 data or a url"},
 		"another format":   {claudeImage("image/tiff", red), "invalid image input"},
-		"a GIF named WebP": {claudeImage("image/webp", frames.Bytes()), "invalid image input"},
+		"a GIF named WebP": {claudeImage("image/webp", moving), "invalid image input"},
 		"not a picture":    {claudeImage("image/png", []byte("text")), "invalid image input"},
 		"no such address":  {`{"type":"image","source":{"type":"url","url":"file:///etc/hosts"}}`, "invalid image input"},
 	} {

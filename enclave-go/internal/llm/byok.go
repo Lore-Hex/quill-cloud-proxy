@@ -1001,6 +1001,9 @@ func openAICompatibleMessagesWithFetchedImages(
 	if body.System != "" {
 		msgs = append(msgs, chatMessage{Role: "system", Content: body.System})
 	}
+	if err := refuseAssistantPictures(body); err != nil {
+		return nil, err
+	}
 	for _, message := range toolPicturesLast(body.Messages) {
 		var emptied bool
 		message.Content, emptied = withoutProviderHistory(message.Content)
@@ -1018,6 +1021,20 @@ func openAICompatibleMessagesWithFetchedImages(
 		msgs = append(msgs, chatMessage{Role: message.Role, Content: content})
 	}
 	return msgs, nil
+}
+
+// refuseAssistantPictures refuses a /v1/messages request whose assistant sent a
+// picture, before any is fetched: other providers have no form for one.
+func refuseAssistantPictures(body *qtypes.AnthropicMessagesRequest) error {
+	if !body.NativeContent {
+		return nil
+	}
+	for _, message := range body.Messages {
+		if message.Role == "assistant" && qtypes.ContentImageCount(message.Content) > 0 {
+			return &contentInputError{message: "an assistant message must not contain an image"}
+		}
+	}
+	return nil
 }
 
 // toolPicturesLast moves the pictures of tool results into a user message
@@ -1043,7 +1060,8 @@ func toolPicturesLast(messages []qtypes.AnthropicMessage) []qtypes.AnthropicMess
 		for _, block := range blocks {
 			kind := stringValue(block["type"])
 			if kind != "tool_result" {
-				if picture := qtypes.IsImagePart(kind); picture || kind == "text" {
+				// The note that stands for a picture goes where the picture would.
+				if picture := qtypes.IsImagePart(kind) || block["text"] == qtypes.RemovedImage; picture || kind == "text" {
 					pictures = pictures || picture
 					rest = append(rest, block)
 				}
