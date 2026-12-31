@@ -1,3 +1,5 @@
+//go:build llm_multi
+
 package llm
 
 import (
