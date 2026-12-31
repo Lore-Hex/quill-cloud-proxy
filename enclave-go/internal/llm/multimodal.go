@@ -209,32 +209,9 @@ func chatPartFromAny(item any) (qtypes.ChatContentPart, error) {
 			},
 			CacheControl: cacheControl,
 		}, nil
-	case "image":
-		imageURL := anthropicImageURL(m["source"])
-		if imageURL == "" {
-			return qtypes.ChatContentPart{}, &contentInputError{message: "image source must be base64 data or a url"}
-		}
-		return qtypes.ChatContentPart{Type: "image_url", ImageURL: &qtypes.ChatImageURL{URL: imageURL}, CacheControl: cacheControl}, nil
 	default:
 		return qtypes.ChatContentPart{}, &contentInputError{kind: partType}
 	}
-}
-
-// anthropicImageURL is the URL that the other request formats name a picture
-// by, from the source of an Anthropic image block: the picture's own data or
-// its address. It is empty for any other source, such as a file of Anthropic's
-// Files API, which no other provider can read.
-func anthropicImageURL(source any) string {
-	m, _ := source.(map[string]any)
-	switch stringValue(m["type"]) {
-	case "base64":
-		if data := stringValue(m["data"]); strings.TrimSpace(data) != "" {
-			return "data:" + stringValue(m["media_type"]) + ";base64," + data
-		}
-	case "url":
-		return strings.TrimSpace(stringValue(m["url"]))
-	}
-	return ""
 }
 
 func loadAnthropicImageSource(ctx context.Context, raw string) (map[string]any, error) {
@@ -327,9 +304,12 @@ func normalizeImageBytesUnchecked(mediaType string, data []byte) (string, []byte
 		if err := validateImageConfig(data); err != nil {
 			return "", nil, err
 		}
-		img, _, err := image.Decode(bytes.NewReader(data))
+		img, format, err := image.Decode(bytes.NewReader(data))
 		if err != nil {
 			return "", nil, fmt.Errorf("llm/image: decode jpeg: %w", err)
+		}
+		if format == "gif" {
+			return "", nil, errors.New("llm/image: a gif named jpeg")
 		}
 		var out bytes.Buffer
 		if err := jpeg.Encode(&out, img, &jpeg.Options{Quality: 92}); err != nil {
@@ -369,8 +349,8 @@ func normalizeImageBytesUnchecked(mediaType string, data []byte) (string, []byte
 		if err != nil {
 			return "", nil, fmt.Errorf("llm/image: decode webp: %w", err)
 		}
-		if format != "webp" {
-			return "", nil, fmt.Errorf("llm/image: a %s named webp", format)
+		if format == "gif" {
+			return "", nil, errors.New("llm/image: a gif named webp")
 		}
 		// x/image/webp is decode-only. Preserve the validated WebP bytes so
 		// image-generation routes can honor their promised output format.

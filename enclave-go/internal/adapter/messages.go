@@ -354,6 +354,8 @@ func MessagesToChatShim(req *AnthropicNativeRequest) *types.OpenAIChatRequest {
 		User:        req.User,
 		SessionID:   req.SessionID,
 		Tags:        types.CloneRequestTags(req.Tags),
+
+		NativeContent: true,
 	}
 }
 

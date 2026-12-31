@@ -351,6 +351,10 @@ type InferenceReceiptRequest struct {
 
 // OpenAIChatRequest is the inbound shape we accept.
 type OpenAIChatRequest struct {
+	// NativeContent is AnthropicMessagesRequest.NativeContent: the messages of a
+	// /v1/messages request hold Anthropic's blocks, pictures among them.
+	NativeContent bool `json:"-"`
+
 	CallerSafetyDigest string         `json:"-"`
 	Deidentify         DeidentifyFlag `json:"deidentify,omitempty"`
 	Model              string         `json:"model"`

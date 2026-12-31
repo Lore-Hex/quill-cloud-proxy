@@ -38,20 +38,34 @@ func TestClaudePicturesAreCounted(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			content := decodedContent(t, tc.content)
-			if got := ContentImageCount(content); got != tc.images {
+			if got := ClaudeImageCount(content); got != tc.images {
 				t.Errorf("images = %d, want %d", got, tc.images)
 			}
-			if got := ContentTokenEstimate(content); got != tc.tokens {
+			if got := ClaudeTokenEstimate(content); got != tc.tokens {
 				t.Errorf("tokens = %d, want %d", got, tc.tokens)
 			}
 			var want []string
 			if tc.images > 0 {
 				want = []string{"text", "image"}
 			}
-			if got := RequestInputModalities(&OpenAIChatRequest{Messages: []OpenAIChatMessage{{Role: "user", Content: content}}}); !reflect.DeepEqual(got, want) {
+			if got := RequestInputModalities(&OpenAIChatRequest{NativeContent: true, Messages: []OpenAIChatMessage{{Role: "user", Content: content}}}); !reflect.DeepEqual(got, want) {
 				t.Errorf("modalities = %v, want %v", got, want)
 			}
 		})
+	}
+}
+
+// A Chat Completions request is read as before: Anthropic's block is no picture
+// there, and a tool message that holds nothing else is empty.
+func TestAChatRequestHasNoClaudePictures(t *testing.T) {
+	for name, raw := range map[string]string{"alone": `[` + claudePicture + `]`, "in a tool result": `[{"type":"tool_result","tool_use_id":"a","content":[` + claudePicture + `]}]`} {
+		content := decodedContent(t, raw)
+		if !ContentEmpty(content) || ContentImageCount(content) != 0 || ContentTokenEstimate(content) != 1 {
+			t.Errorf("%s: it is counted", name)
+		}
+		if got := RequestInputModalities(&OpenAIChatRequest{Messages: []OpenAIChatMessage{{Role: "user", Content: content}}}); got != nil {
+			t.Errorf("%s: modalities = %v", name, got)
+		}
 	}
 }
 

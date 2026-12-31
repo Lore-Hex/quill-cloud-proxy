@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"maps"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -1001,10 +1000,14 @@ func openAICompatibleMessagesWithFetchedImages(
 	if body.System != "" {
 		msgs = append(msgs, chatMessage{Role: "system", Content: body.System})
 	}
-	if err := refuseAssistantPictures(body); err != nil {
-		return nil, err
+	history := body.Messages
+	if body.NativeContent {
+		var err error
+		if history, err = claudeHistory(history); err != nil {
+			return nil, err
+		}
 	}
-	for _, message := range toolPicturesLast(body.Messages) {
+	for _, message := range history {
 		var emptied bool
 		message.Content, emptied = withoutProviderHistory(message.Content)
 		if emptied {
@@ -1021,82 +1024,6 @@ func openAICompatibleMessagesWithFetchedImages(
 		msgs = append(msgs, chatMessage{Role: message.Role, Content: content})
 	}
 	return msgs, nil
-}
-
-// refuseAssistantPictures refuses a /v1/messages request whose assistant sent a
-// picture, before any is fetched: other providers have no form for one.
-func refuseAssistantPictures(body *qtypes.AnthropicMessagesRequest) error {
-	if !body.NativeContent {
-		return nil
-	}
-	for _, message := range body.Messages {
-		if message.Role == "assistant" && qtypes.ContentImageCount(message.Content) > 0 {
-			return &contentInputError{message: "an assistant message must not contain an image"}
-		}
-	}
-	return nil
-}
-
-// toolPicturesLast moves the pictures of tool results into a user message
-// behind them, because a tool message holds text alone. It comes after the last
-// result of their turn, also when each result is a message of its own: nothing
-// may stand between the answers to parallel calls. A result says by number
-// which pictures are its own. It doesn't name its call's ID, which can hold
-// another provider's signature. The messages passed in are not changed.
-func toolPicturesLast(messages []qtypes.AnthropicMessage) []qtypes.AnthropicMessage {
-	out := make([]qtypes.AnthropicMessage, 0, len(messages))
-	var behind []any
-	flush := func() {
-		if len(behind) > 0 {
-			out = append(out, qtypes.AnthropicMessage{Role: "user", Content: behind})
-			behind = nil
-		}
-	}
-	number := 0
-	for _, message := range messages {
-		blocks, _ := anthropicContentBlocks(message.Content)
-		var results, rest []any
-		pictures := len(behind) > 0
-		for _, block := range blocks {
-			kind := stringValue(block["type"])
-			if kind != "tool_result" {
-				// The note that stands for a picture goes where the picture would.
-				if picture := qtypes.IsImagePart(kind) || block["text"] == qtypes.RemovedImage; picture || kind == "text" {
-					pictures = pictures || picture
-					rest = append(rest, block)
-				}
-				continue
-			}
-			inside, _ := anthropicContentBlocks(block["content"])
-			text := anthropicToolResultText(block["content"])
-			for _, part := range inside {
-				if !qtypes.IsImagePart(stringValue(part["type"])) {
-					continue
-				}
-				number++
-				pictures = true
-				if text != "" {
-					text += "\n"
-				}
-				text += fmt.Sprintf("Image %d is in the next user message.", number)
-				rest = append(rest, map[string]any{"type": "text", "text": fmt.Sprintf("Image %d:", number)}, part)
-			}
-			result := maps.Clone(block)
-			result["content"] = text
-			results = append(results, result)
-		}
-		if len(results) == 0 {
-			flush()
-		}
-		if len(results) == 0 || !pictures {
-			out = append(out, message)
-			continue
-		}
-		out = append(out, qtypes.AnthropicMessage{Role: message.Role, Content: results})
-		behind = append(behind, rest...)
-	}
-	flush()
-	return out
 }
 
 // openAICompatibleToolMessages reverses the Anthropic tool_use/tool_result
@@ -1147,7 +1074,7 @@ func openAICompatibleToolMessages(message qtypes.AnthropicMessage) ([]chatMessag
 	}
 	// A user message carrying tool_result block(s) becomes one role:"tool"
 	// message per result (the OpenAI-compatible shape); any stray text becomes a
-	// trailing user message. toolPicturesLast took the pictures out before.
+	// trailing user message. claudeHistory took the pictures out before.
 	out := make([]chatMessage, 0, len(blocks))
 	var leftover strings.Builder
 	for _, block := range blocks {

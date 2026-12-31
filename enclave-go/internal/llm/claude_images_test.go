@@ -166,6 +166,13 @@ func TestClaudePicturesReachEveryKindOfProvider(t *testing.T) {
 			[]string{geminiCalls, geminiUser(response("read", image1), response("shot", "2")), geminiUser(geminiText("Image 1:"), geminiPicture("red")),
 				geminiCalls, geminiUser(response("read", "1"), response("shot", image2)), geminiUser(geminiText("Image 2:"), geminiPicture("blue"))},
 		},
+		// What only Claude reads is no turn of its own, so it splits no results.
+		"in results with a thought between them": {
+			[]string{call, user(result(id1, red)), `{"role":"assistant","content":[{"type":"thinking","thinking":"hm","signature":"s"}]}`, user(result(id2, text("2")))},
+			[]string{chatCall, chatTool(id1, image1), chatTool(id2, "2"), user(text("Image 1:"), chatPicture("red"))},
+			[]string{calls, output(id1, image1), output(id2, "2"), user(inputText("Image 1:"), inputPicture("red"))},
+			[]string{geminiCalls, geminiUser(response("read", image1), response("shot", "2")), geminiUser(geminiText("Image 1:"), geminiPicture("red"))},
+		},
 		"in no tool result": {
 			[]string{call, user(result(id1, text("1")), result(id2, text("2")), text("go on"))},
 			[]string{chatCall, chatTool(id1, "1"), chatTool(id2, "2"), `{"role":"user","content":"go on"}`},
@@ -269,30 +276,6 @@ func TestMovingPictureIsSentAsItsFirstFrame(t *testing.T) {
 	}
 }
 
-// Other providers have no form for a picture that the assistant sent, so the
-// request is refused before anything is fetched. One in Chat Completions' form
-// goes on as before.
-func TestAssistantPicturesAreRefusedUnfetched(t *testing.T) {
-	const unreachable = `{"type":"image","source":{"type":"url","url":"unreachable:"}}`
-	req, body := claudeRequest(t, `[{"role":"assistant","content":[{"type":"text","text":"here"},`+unreachable+`]},{"role":"user","content":"go on"}]`)
-	_, chat := openAICompatibleMessagesWithFetchedImages(t.Context(), body)
-	_, gemini := vertexGeminiPayload(t.Context(), req, body, "gemini-test")
-	for form, err := range map[string]error{"chat": chat, "gemini": gemini} {
-		var refused interface{ ClientInputMessage() string }
-		if !errors.As(err, &refused) || refused.ClientInputMessage() != "an assistant message must not contain an image" {
-			t.Errorf("%s: err = %v", form, err)
-		}
-	}
-	messages, err := openAICompatibleMessagesWithFetchedImages(t.Context(), &qtypes.AnthropicMessagesRequest{Messages: []qtypes.AnthropicMessage{{Role: "assistant",
-		Content: []any{map[string]any{"type": "image_url", "image_url": map[string]any{"url": "data:image/png;base64," + base64.StdEncoding.EncodeToString(pictureOf(t, "red"))}}}}}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if sent := namedPictures(t, messages); strings.Count(sent, `"url":"data:image/png;base64,red"`) != 1 {
-		t.Errorf("sent %s", sent)
-	}
-}
-
 // The note that stands for a picture beside a result goes where the picture
 // would, and not between the answers to parallel calls.
 func TestNotesForPicturesSplitNoResults(t *testing.T) {
@@ -313,16 +296,22 @@ func TestClaudePictureSources(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	noSuchAddress := "invalid image input"
+	if !fetchesClaudePictures {
+		noSuchAddress = "image source must be base64 data here; this gateway fetches no image by its url"
+	}
 	for name, tc := range map[string]struct{ block, refusal string }{
 		"its address":      {`{"type":"image","source":{"type":"url","url":"data:image/png;base64,` + base64.StdEncoding.EncodeToString(red) + `"}}`, ""},
 		"a GIF":            {claudeImage("image/gif", moving), ""},
 		"a stored file":    {`{"type":"image","source":{"type":"file","file_id":"file_1"}}`, "image source must be base64 data or a url"},
 		"no source":        {`{"type":"image"}`, "image source must be base64 data or a url"},
+		"a blank address":  {`{"type":"image","source":{"type":"url","url":" "}}`, "image source must be base64 data or a url"},
 		"no data":          {`{"type":"image","source":{"type":"base64","media_type":"image/png","data":" "}}`, "image source must be base64 data or a url"},
 		"another format":   {claudeImage("image/tiff", red), "invalid image input"},
 		"a GIF named WebP": {claudeImage("image/webp", moving), "invalid image input"},
+		"a GIF named JPEG": {claudeImage("image/jpeg", moving), "invalid image input"},
 		"not a picture":    {claudeImage("image/png", []byte("text")), "invalid image input"},
-		"no such address":  {`{"type":"image","source":{"type":"url","url":"file:///etc/hosts"}}`, "invalid image input"},
+		"no such address":  {`{"type":"image","source":{"type":"url","url":"file:///etc/hosts"}}`, noSuchAddress},
 	} {
 		for _, place := range []string{"question", "tool result"} {
 			t.Run(name+"/"+place, func(t *testing.T) {
@@ -349,17 +338,4 @@ func TestClaudePictureSources(t *testing.T) {
 			})
 		}
 	}
-}
-
-// A chat request can hold such a block too, and Claude is told where to cache.
-func TestClaudePictureKeepsItsCacheMark(t *testing.T) {
-	var block any
-	if err := json.Unmarshal([]byte(`{"cache_control":{"type":"ephemeral"},`+claudeImage("image/png", pictureOf(t, "red"))[1:]), &block); err != nil {
-		t.Fatal(err)
-	}
-	part, err := chatPartFromAny(block)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sameJSON(t, part.CacheControl, `{"type":"ephemeral"}`)
 }

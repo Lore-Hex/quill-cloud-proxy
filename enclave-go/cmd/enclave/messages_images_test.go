@@ -76,7 +76,7 @@ func withPictures(t *testing.T, messages any) string {
 	})
 }
 
-func callMessages(t *testing.T, messages string, stream bool, refuses func(body map[string]any) (int, string)) messagesCall {
+func callMessages(t *testing.T, messages string, stream, keyed bool, refuses func(body map[string]any) (int, string)) messagesCall {
 	t.Helper()
 	var call messagesCall
 	gateway := trustedrouter.New("http://127.0.0.1", "test-token", &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
@@ -110,7 +110,11 @@ func callMessages(t *testing.T, messages string, stream bool, refuses func(body 
 		serveOne(context.Background(), server, registryForBearer("test-bearer"), provider, nil, nil, gateway, nil)
 	}()
 	request := fmt.Sprintf(`{"model":"openai/gpt-5.4-mini","max_tokens":32,"stream":%t,"messages":%s}`, stream, messages)
-	go fmt.Fprintf(client, "POST /v1/messages HTTP/1.1\r\nAuthorization: Bearer test-bearer\r\nIdempotency-Key: once\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", len(request), request)
+	key := ""
+	if keyed {
+		key = "Idempotency-Key: once\r\n"
+	}
+	go fmt.Fprintf(client, "POST /v1/messages HTTP/1.1\r\nAuthorization: Bearer test-bearer\r\n"+key+"Content-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", len(request), request)
 	reply, err := io.ReadAll(client)
 	if err != nil {
 		t.Fatal(err)
@@ -168,9 +172,10 @@ func TestMessagesWithPictures(t *testing.T) {
 		"no picture, no route at all":         {plain, refusal(400, noRoute), []string{askedPlain}, 400, "", ""},
 		"a tool result, no route at all":      {call + "," + result(picture), refusal(400, noRoute), []string{askedHistory, askedNote}, 400, "", ""},
 	} {
-		for _, stream := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/stream=%t", name, stream), func(t *testing.T) {
-				call := callMessages(t, "["+tc.messages+"]", stream, tc.refuses)
+		for _, how := range [][2]bool{{false, true}, {true, true}, {false, false}} {
+			stream, keyed := how[0], how[1]
+			t.Run(fmt.Sprintf("%s/stream=%t/keyed=%t", name, stream, keyed), func(t *testing.T) {
+				call := callMessages(t, "["+tc.messages+"]", stream, keyed, tc.refuses)
 				if !strings.HasPrefix(call.reply, fmt.Sprintf("HTTP/1.1 %d ", tc.status)) {
 					t.Fatalf("want status %d, got %s", tc.status, call.reply)
 				}
@@ -185,9 +190,17 @@ func TestMessagesWithPictures(t *testing.T) {
 					}
 				}
 				var asked []string
+				keys := map[any]bool{}
 				for _, body := range call.authorized {
+					// Without a key of the caller's, each authorization has one of
+					// ours: the refused one held nothing, so none need find it.
+					keys[body["idempotency_key"]] = true
+					if (body["idempotency_key"] == "once") != keyed || body["idempotency_key"] == "" || body["idempotency_key"] == nil {
+						t.Errorf("asked with the key %v", body["idempotency_key"])
+					}
+					delete(body, "idempotency_key")
 					asked = append(asked, fmt.Sprint(body["input_modalities"], " ", body["estimated_input_tokens"]))
-					if body["idempotency_key"] != "once" || body["max_output_tokens"] != 32.0 || body["stream"] != stream {
+					if body["max_output_tokens"] != 32.0 || body["stream"] != stream {
 						t.Errorf("asked for %v", body)
 					}
 					// All else about the second is what the first one was.
@@ -196,6 +209,9 @@ func TestMessagesWithPictures(t *testing.T) {
 					if !reflect.DeepEqual(body, call.authorized[0]) {
 						t.Errorf("asked first for %v, then for %v", call.authorized[0], body)
 					}
+				}
+				if !keyed && len(keys) != len(call.authorized) {
+					t.Errorf("%d authorizations with %d keys", len(call.authorized), len(keys))
 				}
 				if !slices.Equal(asked, tc.asked) {
 					t.Errorf("the router was asked for %q, want %q", asked, tc.asked)
@@ -245,7 +261,7 @@ func TestMessagesWithoutPicturesKeepNoRoutesForPictures(t *testing.T) {
 	remembered := func(messages string, refuses func(map[string]any) (int, string)) map[string]int {
 		resetProviderCircuitsForTest(t, func() time.Time { return now })
 		failCircuitAttempt(t, providerCircuits, llm.InvokeOptions{Provider: "openai", Model: "openai/gpt-5.4-mini"}, providerCircuitTenant(&trustedrouter.Authorization{WorkspaceID: "ws_1"}))
-		callMessages(t, messages, false, refuses)
+		callMessages(t, messages, false, true, refuses)
 		providerCircuits.mu.Lock()
 		defer providerCircuits.mu.Unlock()
 		demands := map[string]int{}

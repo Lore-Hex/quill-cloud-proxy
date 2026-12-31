@@ -1,9 +1,6 @@
 package types
 
-import (
-	"maps"
-	"strings"
-)
+import "strings"
 
 func ContentEmpty(content any) bool {
 	return strings.TrimSpace(ContentText(content)) == "" && ContentImageCount(content) == 0
@@ -53,13 +50,8 @@ func ContentImageCount(content any) int {
 			if !ok {
 				continue
 			}
-			switch kind := stringValue(m["type"]); {
-			case IsImagePart(kind):
+			if isImagePart(stringValue(m["type"])) {
 				count++
-			case kind == "tool_result":
-				// An Anthropic tool result may hold pictures itself: a file that
-				// was read, a screenshot that was taken.
-				count += ContentImageCount(m["content"])
 			}
 		}
 		return count
@@ -74,7 +66,7 @@ func RequestInputModalities(req *OpenAIChatRequest) []string {
 	}
 	hasImage := false
 	for _, message := range req.Messages {
-		if ContentImageCount(message.Content) > 0 {
+		if ContentImageCount(message.Content) > 0 || (req.NativeContent && ClaudeImageCount(message.Content) > 0) {
 			hasImage = true
 			break
 		}
@@ -99,34 +91,19 @@ func ContentTokenEstimate(content any) int {
 			}
 		}
 	case []any:
-		imageTokens = blockImageTokens(value)
+		for _, item := range value {
+			m, ok := item.(map[string]any)
+			if !ok || !isImagePart(stringValue(m["type"])) {
+				continue
+			}
+			imageTokens += imageTokenEstimate(imageDetail(m))
+		}
 	}
 	total := textTokens + imageTokens
 	if total < 1 {
 		return 1
 	}
 	return total
-}
-
-// blockImageTokens estimates the pictures among blocks and in the tool results
-// among them, and the notes in those that stand for pictures taken out.
-func blockImageTokens(blocks []any) int {
-	tokens := 0
-	for _, item := range blocks {
-		m, _ := item.(map[string]any)
-		switch kind := strings.TrimSpace(stringValue(m["type"])); {
-		case kind == "image":
-			// Anthropic's block has no detail to ask for, and one that is sent
-			// with it goes to no provider.
-			tokens += imageTokenEstimate("")
-		case kind == "tool_result":
-			inside, _ := m["content"].([]any)
-			tokens += blockImageTokens(inside) + removedImages(inside)*len(RemovedImage)/4
-		case IsImagePart(kind):
-			tokens += imageTokenEstimate(imageDetail(m))
-		}
-	}
-	return tokens
 }
 
 func imageTokenEstimate(detail string) int {
@@ -160,63 +137,9 @@ func isTextPart(partType string) bool {
 	}
 }
 
-// RemovedImage stands where WithoutToolResultImages took a picture out.
-const RemovedImage = "[An image was here. This model does not accept images.]"
-
-// removedImages counts them in the content of a tool result.
-func removedImages(blocks []any) int {
-	count := 0
-	for _, item := range blocks {
-		if m, _ := item.(map[string]any); m["text"] == RemovedImage {
-			count++
-		}
-	}
-	return count
-}
-
-// WithoutToolResultImages is content with a line of text in the place of every
-// picture in a message of tool results, inside a result or beside it, and
-// whether there was one. Other content is returned as it is.
-func WithoutToolResultImages(content any) (any, bool) {
-	blocks, _ := content.([]any)
-	results := false
-	for _, item := range blocks {
-		m, _ := item.(map[string]any)
-		results = results || stringValue(m["type"]) == "tool_result"
-	}
-	if !results {
-		return content, false
-	}
-	return withoutImages(blocks)
-}
-
-func withoutImages(blocks []any) ([]any, bool) {
-	out, found := make([]any, len(blocks)), false
-	for i, item := range blocks {
-		out[i] = item
-		m, _ := item.(map[string]any)
-		if IsImagePart(stringValue(m["type"])) {
-			out[i], found = map[string]any{"type": "text", "text": RemovedImage}, true
-			continue
-		}
-		inside, _ := m["content"].([]any)
-		if stringValue(m["type"]) != "tool_result" || inside == nil {
-			continue
-		}
-		if content, had := withoutImages(inside); had {
-			result := maps.Clone(m)
-			result["content"] = content
-			out[i], found = result, true
-		}
-	}
-	return out, found
-}
-
-// IsImagePart knows a picture in each of the three request formats: Chat
-// Completions' image_url, Responses' input_image and Anthropic's image.
-func IsImagePart(partType string) bool {
+func isImagePart(partType string) bool {
 	switch strings.TrimSpace(partType) {
-	case "image_url", "input_image", "image":
+	case "image_url", "input_image":
 		return true
 	default:
 		return false

@@ -4,6 +4,7 @@ package llm
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"net/http"
 	"slices"
@@ -58,5 +59,23 @@ func TestClaudePictureIsFetchedFromItsAddress(t *testing.T) {
 				t.Errorf("asked %q", asked)
 			}
 		})
+	}
+}
+
+// Other providers have no form for a picture that the assistant sent. The
+// request is refused before the user's own picture is fetched.
+func TestAssistantPicturesAreRefusedUnfetched(t *testing.T) {
+	previous := imageFetchTransportForTest
+	t.Cleanup(func() { imageFetchTransportForTest = previous })
+	imageFetchTransportForTest = noPictureHost{t}
+	const picture = `{"type":"image","source":{"type":"url","url":"https://pictures.example/red.png"}}`
+	req, body := claudeRequest(t, `[{"role":"user","content":[`+picture+`]},{"role":"assistant","content":[{"type":"text","text":"here"},`+picture+`]},{"role":"user","content":"go on"}]`)
+	_, chat := openAICompatibleMessagesWithFetchedImages(t.Context(), body)
+	_, gemini := vertexGeminiPayload(t.Context(), req, body, "gemini-test")
+	for form, err := range map[string]error{"chat": chat, "gemini": gemini} {
+		var refused interface{ ClientInputMessage() string }
+		if !errors.As(err, &refused) || refused.ClientInputMessage() != "an assistant message must not contain an image" {
+			t.Errorf("%s: err = %v", form, err)
+		}
 	}
 }

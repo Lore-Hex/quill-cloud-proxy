@@ -62,6 +62,9 @@ func newImageFetchRequest(ctx context.Context, rawURL string) (*http.Request, er
 	return req, nil
 }
 
+// fetchesClaudePictures: this enclave fetches a picture itself.
+const fetchesClaudePictures = true
+
 func safeImageHTTPClient() *http.Client {
 	var base http.RoundTripper = &http.Transport{
 		DialContext: safeImageDialContext,

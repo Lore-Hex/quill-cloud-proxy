@@ -2982,7 +2982,7 @@ func dropToolResultImages(req *types.OpenAIChatRequest, body *types.AnthropicMes
 		chat[i].Content, found = types.WithoutToolResultImages(chat[i].Content)
 		dropped = dropped || found
 	}
-	if !dropped || len(types.RequestInputModalities(&types.OpenAIChatRequest{Messages: chat})) > 0 {
+	if !dropped || len(types.RequestInputModalities(&types.OpenAIChatRequest{Messages: chat, NativeContent: true})) > 0 {
 		return false
 	}
 	for i := range native {
