@@ -10,8 +10,6 @@ import (
 	"image"
 	"image/color/palette"
 	"image/gif"
-	"io"
-	"net/http"
 	"reflect"
 	"strings"
 	"testing"
@@ -130,17 +128,12 @@ func TestClaudePicturesReachClaudeUnchanged(t *testing.T) {
 
 func TestClaudePictureSources(t *testing.T) {
 	png := testPNG(t)
-	previous := imageFetchTransportForTest
-	imageFetchTransportForTest = byokRoundTripFunc(func(r *http.Request) (*http.Response, error) {
-		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"image/png"}}, Body: io.NopCloser(bytes.NewReader(png)), Request: r}, nil
-	})
-	t.Cleanup(func() { imageFetchTransportForTest = previous })
 	var frames bytes.Buffer
 	if err := gif.Encode(&frames, image.NewPaletted(image.Rect(0, 0, 2, 3), palette.Plan9), nil); err != nil {
 		t.Fatal(err)
 	}
 	for name, tc := range map[string]struct{ block, refusal string }{
-		"its address":     {`{"type":"image","source":{"type":"url","url":"https://example.com/a.png"}}`, ""},
+		"its address":     {`{"type":"image","source":{"type":"url","url":"data:image/png;base64,` + base64.StdEncoding.EncodeToString(png) + `"}}`, ""},
 		"a GIF":           {claudeImage("image/gif", frames.Bytes()), ""},
 		"a stored file":   {`{"type":"image","source":{"type":"file","file_id":"file_1"}}`, "image source must be base64 data or a url"},
 		"no source":       {`{"type":"image"}`, "image source must be base64 data or a url"},
