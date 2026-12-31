@@ -1007,6 +1007,13 @@ func openAICompatibleMessagesWithFetchedImages(
 			continue
 		}
 		if converted, ok := openAICompatibleToolMessages(message); ok {
+			for i := range converted {
+				content, err := openAICompatibleContentWithFetchedImages(ctx, converted[i].Content)
+				if err != nil {
+					return nil, err
+				}
+				converted[i].Content = content
+			}
 			msgs = append(msgs, converted...)
 			continue
 		}
@@ -1067,25 +1074,51 @@ func openAICompatibleToolMessages(message qtypes.AnthropicMessage) ([]chatMessag
 	}
 	// A user message carrying tool_result block(s) becomes one role:"tool"
 	// message per result (the OpenAI-compatible shape); any stray text becomes a
-	// trailing user message.
+	// trailing user message. So do pictures, those inside a result too: a tool
+	// message holds text alone.
 	out := make([]chatMessage, 0, len(blocks))
 	var leftover strings.Builder
+	var parts []any
+	pictures := false
 	for _, block := range blocks {
-		switch stringValue(block["type"]) {
-		case "tool_result":
-			out = append(out, chatMessage{
-				Role:       "tool",
-				ToolCallID: stringValue(block["tool_use_id"]),
-				Content:    anthropicToolResultText(block["content"]),
-			})
-		case "text":
+		switch kind := stringValue(block["type"]); {
+		case kind == "tool_result":
+			text := anthropicToolResultText(block["content"])
+			if inside := toolResultImages(block["content"]); len(inside) > 0 {
+				pictures = true
+				if strings.TrimSpace(text) == "" {
+					text = "The result is an image. It is in the next user message."
+				}
+				parts = append(parts, map[string]any{"type": "text", "text": "Image in the result of tool call " + stringValue(block["tool_use_id"]) + ":"})
+				parts = append(parts, inside...)
+			}
+			out = append(out, chatMessage{Role: "tool", ToolCallID: stringValue(block["tool_use_id"]), Content: text})
+		case kind == "text":
 			leftover.WriteString(stringValue(block["text"]))
+			parts = append(parts, block)
+		case qtypes.IsImagePart(kind):
+			pictures = true
+			parts = append(parts, block)
 		}
 	}
-	if strings.TrimSpace(leftover.String()) != "" {
+	if pictures {
+		out = append(out, chatMessage{Role: "user", Content: parts})
+	} else if strings.TrimSpace(leftover.String()) != "" {
 		out = append(out, chatMessage{Role: "user", Content: leftover.String()})
 	}
 	return out, true
+}
+
+// toolResultImages are the image blocks inside the content of a tool_result.
+func toolResultImages(content any) []any {
+	blocks, _ := anthropicContentBlocks(content)
+	var out []any
+	for _, block := range blocks {
+		if qtypes.IsImagePart(stringValue(block["type"])) {
+			out = append(out, block)
+		}
+	}
+	return out
 }
 
 // anthropicContentBlocks normalizes an Anthropic message Content into a slice of

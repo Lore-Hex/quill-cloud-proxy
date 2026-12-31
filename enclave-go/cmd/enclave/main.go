@@ -26,6 +26,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -2970,6 +2971,27 @@ func serveStreaming(
 	}
 }
 
+// dropToolResultImages takes the pictures out of the tool results of a request
+// that has pictures nowhere else, and reports whether it did. A picture that the
+// user sent is the question itself, so a request with one is left as it is.
+func dropToolResultImages(req *types.OpenAIChatRequest, body *types.AnthropicMessagesRequest) bool {
+	chat, native := slices.Clone(req.Messages), slices.Clone(body.Messages)
+	dropped := false
+	for i := range chat {
+		var found bool
+		chat[i].Content, found = types.WithoutToolResultImages(chat[i].Content)
+		dropped = dropped || found
+	}
+	if !dropped || len(types.RequestInputModalities(&types.OpenAIChatRequest{Messages: chat})) > 0 {
+		return false
+	}
+	for i := range native {
+		native[i].Content, _ = types.WithoutToolResultImages(native[i].Content)
+	}
+	req.Messages, body.Messages = chat, native
+	return true
+}
+
 func serveMessages(
 	ctx context.Context,
 	conn io.Writer,
@@ -3117,6 +3139,11 @@ func serveMessages(
 			return
 		}
 		authorization, err = trGateway.AuthorizeWithRoute(ctx, bearer, req, "messages")
+		if err != nil && statusFromControlPlaneError(err) == http.StatusBadRequest && dropToolResultImages(req, anthropicReq) {
+			// No route of this model takes pictures. An agent that has once read
+			// one sends it with every later turn, so go on without it.
+			authorization, err = trGateway.AuthorizeWithRoute(ctx, bearer, req, "messages")
+		}
 		if err != nil {
 			writeAnthropicGatewayAuthorizationError(conn, err)
 			return

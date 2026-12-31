@@ -1,6 +1,9 @@
 package types
 
-import "strings"
+import (
+	"maps"
+	"strings"
+)
 
 func ContentEmpty(content any) bool {
 	return strings.TrimSpace(ContentText(content)) == "" && ContentImageCount(content) == 0
@@ -50,8 +53,13 @@ func ContentImageCount(content any) int {
 			if !ok {
 				continue
 			}
-			if isImagePart(stringValue(m["type"])) {
+			switch kind := stringValue(m["type"]); {
+			case IsImagePart(kind):
 				count++
+			case kind == "tool_result":
+				// An Anthropic tool result may hold pictures itself: a file that
+				// was read, a screenshot that was taken.
+				count += ContentImageCount(m["content"])
 			}
 		}
 		return count
@@ -93,10 +101,15 @@ func ContentTokenEstimate(content any) int {
 	case []any:
 		for _, item := range value {
 			m, ok := item.(map[string]any)
-			if !ok || !isImagePart(stringValue(m["type"])) {
+			if !ok {
 				continue
 			}
-			imageTokens += imageTokenEstimate(imageDetail(m))
+			switch kind := stringValue(m["type"]); {
+			case IsImagePart(kind):
+				imageTokens += imageTokenEstimate(imageDetail(m))
+			case kind == "tool_result":
+				imageTokens += ContentImageCount(m["content"]) * imageTokenEstimate("")
+			}
 		}
 	}
 	total := textTokens + imageTokens
@@ -137,9 +150,49 @@ func isTextPart(partType string) bool {
 	}
 }
 
-func isImagePart(partType string) bool {
+// WithoutToolResultImages is content with a line of text in the place of every
+// picture in a message of tool results, inside a result or beside it, and
+// whether there was one. Other content is returned as it is.
+func WithoutToolResultImages(content any) (any, bool) {
+	blocks, _ := content.([]any)
+	results := false
+	for _, item := range blocks {
+		m, _ := item.(map[string]any)
+		results = results || stringValue(m["type"]) == "tool_result"
+	}
+	if !results {
+		return content, false
+	}
+	return withoutImages(blocks)
+}
+
+func withoutImages(blocks []any) ([]any, bool) {
+	out, found := make([]any, len(blocks)), false
+	for i, item := range blocks {
+		out[i] = item
+		m, _ := item.(map[string]any)
+		if IsImagePart(stringValue(m["type"])) {
+			out[i], found = map[string]any{"type": "text", "text": "[An image was here. This model does not accept images.]"}, true
+			continue
+		}
+		inside, _ := m["content"].([]any)
+		if stringValue(m["type"]) != "tool_result" || inside == nil {
+			continue
+		}
+		if content, had := withoutImages(inside); had {
+			result := maps.Clone(m)
+			result["content"] = content
+			out[i], found = result, true
+		}
+	}
+	return out, found
+}
+
+// IsImagePart knows a picture in each of the three request formats: Chat
+// Completions' image_url, Responses' input_image and Anthropic's image.
+func IsImagePart(partType string) bool {
 	switch strings.TrimSpace(partType) {
-	case "image_url", "input_image":
+	case "image_url", "input_image", "image":
 		return true
 	default:
 		return false

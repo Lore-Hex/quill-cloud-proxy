@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	_ "image/gif"
 	"image/jpeg"
 	"image/png"
 	"mime"
@@ -207,9 +208,32 @@ func chatPartFromAny(item any) (qtypes.ChatContentPart, error) {
 			},
 			CacheControl: cacheControl,
 		}, nil
+	case "image":
+		imageURL := anthropicImageURL(m["source"])
+		if imageURL == "" {
+			return qtypes.ChatContentPart{}, &contentInputError{message: "image source must be base64 data or a url"}
+		}
+		return qtypes.ChatContentPart{Type: "image_url", ImageURL: &qtypes.ChatImageURL{URL: imageURL}, CacheControl: cacheControl}, nil
 	default:
 		return qtypes.ChatContentPart{}, &contentInputError{kind: partType}
 	}
+}
+
+// anthropicImageURL is the URL that the other request formats name a picture
+// by, from the source of an Anthropic image block: the picture's own data or
+// its address. It is empty for any other source, such as a file of Anthropic's
+// Files API, which no other provider can read.
+func anthropicImageURL(source any) string {
+	m, _ := source.(map[string]any)
+	switch stringValue(m["type"]) {
+	case "base64":
+		if data := stringValue(m["data"]); strings.TrimSpace(data) != "" {
+			return "data:" + stringValue(m["media_type"]) + ";base64," + data
+		}
+	case "url":
+		return strings.TrimSpace(stringValue(m["url"]))
+	}
+	return ""
 }
 
 func loadAnthropicImageSource(ctx context.Context, raw string) (map[string]any, error) {
@@ -311,19 +335,21 @@ func normalizeImageBytesUnchecked(mediaType string, data []byte) (string, []byte
 			return "", nil, fmt.Errorf("llm/image: encode jpeg: %w", err)
 		}
 		return mediaType, out.Bytes(), nil
-	case "image/png":
+	case "image/png", "image/gif":
+		// A GIF goes on as a PNG of its first frame, which is all that models
+		// read of one, because not every provider takes the format.
 		if err := validateImageConfig(data); err != nil {
 			return "", nil, err
 		}
 		img, _, err := image.Decode(bytes.NewReader(data))
 		if err != nil {
-			return "", nil, fmt.Errorf("llm/image: decode png: %w", err)
+			return "", nil, fmt.Errorf("llm/image: decode png or gif: %w", err)
 		}
 		var out bytes.Buffer
 		if err := png.Encode(&out, img); err != nil {
 			return "", nil, fmt.Errorf("llm/image: encode png: %w", err)
 		}
-		return mediaType, out.Bytes(), nil
+		return "image/png", out.Bytes(), nil
 	case "image/webp":
 		if err := validateImageConfig(data); err != nil {
 			return "", nil, err
