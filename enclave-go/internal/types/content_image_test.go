@@ -83,9 +83,11 @@ func TestWithoutToolResultImages(t *testing.T) {
 			`[{"type":"tool_result","tool_use_id":"a","content":"42"},` + claudePicture + `,{"type":"text","text":"go on"}]`,
 			`[{"type":"tool_result","tool_use_id":"a","content":"42"},` + note + `,{"type":"text","text":"go on"}]`, true,
 		},
-		"a result without one": {`[{"type":"tool_result","tool_use_id":"a","content":[{"type":"text","text":"42"}]}]`, "", false},
-		"the user's own":       {`[{"type":"text","text":"what is this?"},` + claudePicture + `]`, "", false},
-		"a string":             {`"what is this?"`, "", false},
+		"beside a bare text in it": {`[{"type":"tool_result","tool_use_id":"a","content":["seen",` + claudePicture + `]}]`, "", false},
+		"in a result in it":        {`[{"type":"tool_result","tool_use_id":"a","content":[{"type":"tool_result","tool_use_id":"b","content":[` + claudePicture + `]}]}]`, "", false},
+		"a result without one":     {`[{"type":"tool_result","tool_use_id":"a","content":[{"type":"text","text":"42"}]}]`, "", false},
+		"the user's own":           {`[{"type":"text","text":"what is this?"},` + claudePicture + `]`, "", false},
+		"a string":                 {`"what is this?"`, "", false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			if tc.want == "" {

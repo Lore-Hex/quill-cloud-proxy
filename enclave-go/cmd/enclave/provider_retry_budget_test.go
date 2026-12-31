@@ -186,3 +186,34 @@ func TestProviderRetryBudgetRefundsOnceAcrossAPIs(t *testing.T) {
 		}
 	}
 }
+
+// A picture that breaks off does so at each try, and one of its request that was
+// fetched would be fetched again. Its error reads like a dropped connection.
+func TestABrokenPictureIsTriedOnce(t *testing.T) {
+	const broken = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwC"
+	_, _, pictureErr := llm.LoadNormalizedImage(t.Context(), broken)
+	if pictureErr == nil || !strings.Contains(pictureErr.Error(), "unexpected EOF") {
+		t.Fatalf("control: err = %v", pictureErr)
+	}
+	oldSleep := sleepBeforeTransientRetry
+	sleepBeforeTransientRetry = func(context.Context, time.Duration) error { return nil }
+	t.Cleanup(func() { sleepBeforeTransientRetry = oldSleep })
+	for name, tc := range map[string]struct {
+		err      error
+		attempts int
+	}{
+		"a broken picture":     {pictureErr, 1},
+		"a dropped connection": {errors.New("llm/upstream: unexpected EOF"), 1 + maxTransientUpstreamRetries},
+	} {
+		t.Run(name, func(t *testing.T) {
+			attempts := 0
+			_, err := runRetryBudgetTest(t, time.Minute, 0, func(context.Context, io.Writer, llm.InvokeOptions) error {
+				attempts++
+				return tc.err
+			})
+			if attempts != tc.attempts || !errors.Is(err, tc.err) {
+				t.Errorf("%d attempts, want %d: err = %v", attempts, tc.attempts, err)
+			}
+		})
+	}
+}

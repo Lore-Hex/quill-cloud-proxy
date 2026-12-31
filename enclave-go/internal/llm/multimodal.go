@@ -260,6 +260,9 @@ func loadImageBytes(ctx context.Context, raw string) (string, []byte, error) {
 		// gateway fetches nothing else on its behalf, on any cloud.
 		return "", nil, markImageInputError(fmt.Errorf("llm/image: a granted request cannot name a remote image"))
 	}
+	if rehearsing(ctx) {
+		return rehearsedImage(u)
+	}
 	mediaType, data, err := fetchHTTPImage(ctx, u.String())
 	return mediaType, data, markImageInputError(err)
 }

@@ -1006,6 +1006,12 @@ func openAICompatibleMessagesWithFetchedImages(
 		if history, err = claudeHistory(history); err != nil {
 			return nil, err
 		}
+		if err = rehearse(ctx, history, func(ctx context.Context) error {
+			_, err := openAICompatibleMessagesWithFetchedImages(ctx, body)
+			return err
+		}); err != nil {
+			return nil, err
+		}
 	}
 	for _, message := range history {
 		var emptied bool

@@ -1062,8 +1062,13 @@ func transientUpstreamBackoff(tryN int) time.Duration {
 
 // isTransientUpstreamError reports whether a pre-output failure is worth retrying
 // on the SAME provider (rate limit, 5xx, dropped connection). 4xx (malformed),
-// client cancellation, and ttfb timeouts are not retried here.
+// client cancellation, and ttfb timeouts are not retried here. Neither is what the
+// client sent wrong, whatever its text: a broken picture ends in an "unexpected EOF"
+// each time that it is read.
 func isTransientUpstreamError(err error) bool {
+	if isClientInputError(err) {
+		return false
+	}
 	if errors.Is(err, errEmptyUpstreamResponse) {
 		return true
 	}

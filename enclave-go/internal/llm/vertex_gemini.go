@@ -139,6 +139,12 @@ func geminiPayload(
 		if err != nil {
 			return nil, err
 		}
+		if err := rehearse(ctx, history, func(ctx context.Context) error {
+			_, err := geminiPayload(ctx, req, body, modelID, streamArgs, signatureDelimiter)
+			return err
+		}); err != nil {
+			return nil, err
+		}
 		copy := *req
 		copy.Messages = make([]qtypes.OpenAIChatMessage, 0, len(history))
 		for _, message := range history {

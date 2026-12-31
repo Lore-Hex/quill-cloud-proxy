@@ -1,10 +1,15 @@
 package llm
 
 import (
+	"cmp"
+	"context"
 	"errors"
 	"fmt"
 	"maps"
+	"net/netip"
 	"net/url"
+	"slices"
+	"strconv"
 	"strings"
 
 	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
@@ -12,8 +17,7 @@ import (
 
 // claudeHistory is the history of a /v1/messages request for a provider of
 // another format: without what only Claude reads, and with every picture where
-// that format has a place for it. It fetches nothing, so what it refuses is
-// refused before any picture is fetched. The messages passed in are not changed.
+// that format has a place for it. The messages passed in are not changed.
 func claudeHistory(messages []qtypes.AnthropicMessage) ([]qtypes.AnthropicMessage, error) {
 	out := make([]qtypes.AnthropicMessage, 0, len(messages))
 	for _, message := range messages {
@@ -63,11 +67,8 @@ func withChatPictures(content any) (any, error) {
 // resultWithChatPictures is withChatPictures of a tool result that has some. A
 // picture is taken from no other place there than among its blocks.
 func resultWithChatPictures(content any) (any, error) {
-	blocks, _ := content.([]any)
-	for _, item := range blocks {
-		if block, ok := item.(map[string]any); !ok || stringValue(block["type"]) == "tool_result" {
-			return nil, &contentInputError{message: "a tool result with an image must hold content blocks alone, and no other tool result"}
-		}
+	if blocks, _ := content.([]any); !qtypes.HoldsBlocksAlone(blocks) {
+		return nil, &contentInputError{message: "a tool result with an image must hold content blocks alone, and no other tool result"}
 	}
 	return withChatPictures(content)
 }
@@ -99,33 +100,53 @@ func claudePictureURL(source any) string {
 	return ""
 }
 
-// checkPictureURL refuses what loadImageBytes would, as far as that can be told
-// without the picture, so that none is fetched for a request that is refused.
-// It also refuses every address where the enclave has no network of its own,
-// which would have to tell the router of it.
+// checkPictureURL refuses a picture that is not there, and every address where the
+// enclave has no network of its own, which would have to tell the router of it.
+// All else about a picture is seen when it is read.
 func checkPictureURL(address string) error {
-	address = strings.TrimSpace(address)
-	if address == "" {
+	switch address = strings.TrimSpace(address); {
+	case address == "":
 		return &contentInputError{message: "image source must be base64 data or a url"}
-	}
-	if strings.HasPrefix(address, "data:") {
-		mediaType, _, err := imageBytesFromDataURL(address)
-		if err != nil {
-			return markImageInputError(err)
-		}
-		switch contentTypeMedia(mediaType) {
-		case "image/jpeg", "image/jpg", "image/png", "image/gif", "image/webp":
-			return nil
-		}
-		return markImageInputError(errors.New("llm/image: unsupported image media type"))
-	}
-	if !fetchesClaudePictures {
+	case !fetchesClaudePictures && !strings.HasPrefix(address, "data:"):
 		return &contentInputError{message: "image source must be base64 data here; this gateway fetches no image by its url"}
 	}
-	if u, err := url.Parse(address); err != nil || u.Scheme != "https" && u.Scheme != "http" {
-		return markImageInputError(errors.New("llm/image: unsupported image URL"))
-	}
 	return nil
+}
+
+type rehearsalKey struct{}
+
+// rehearse converts a history once without fetching anything, if some picture in
+// it would be fetched, so that none is for a request that is refused: an address
+// may be good for one use, and its host learns of it. history is claudeHistory's.
+func rehearse(ctx context.Context, history []qtypes.AnthropicMessage, convert func(context.Context) error) error {
+	if rehearsing(ctx) || !slices.ContainsFunc(history, namesAddress) {
+		return nil
+	}
+	return convert(context.WithValue(ctx, rehearsalKey{}, true))
+}
+
+func rehearsing(ctx context.Context) bool { return ctx.Value(rehearsalKey{}) != nil }
+
+func namesAddress(message qtypes.AnthropicMessage) bool {
+	blocks, _ := anthropicContentBlocks(message.Content)
+	return slices.ContainsFunc(blocks, func(block map[string]any) bool {
+		address, _ := imageURLAndDetail(block)
+		return qtypes.IsClaudePicture(stringValue(block["type"])) && !strings.HasPrefix(strings.TrimSpace(address), "data:")
+	})
+}
+
+// onePixel is a PNG that stands for a picture which is not fetched yet.
+const onePixel = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+
+// rehearsedImage is what stands for the picture at u, unless it is plain that no
+// picture can be fetched from there.
+func rehearsedImage(u *url.URL) (string, []byte, error) {
+	ip, err := netip.ParseAddr(u.Hostname())
+	_, badPort := strconv.ParseUint(cmp.Or(u.Port(), "443"), 10, 16)
+	if u.Hostname() == "" || badPort != nil || err == nil && !allowedPublicIP(ip) {
+		return "", nil, markImageInputError(errors.New("llm/image: no public host in the image URL"))
+	}
+	return imageBytesFromDataURL("data:image/png;base64," + onePixel)
 }
 
 // toolPicturesLast moves the pictures of tool results into a user message

@@ -2,6 +2,7 @@ package types
 
 import (
 	"maps"
+	"slices"
 	"strings"
 )
 
@@ -71,9 +72,20 @@ func removedImages(blocks []any) int {
 	return count
 }
 
+// HoldsBlocksAlone reports whether the content of a tool result is made as
+// Anthropic has it: blocks, and no other tool result among them. Where it isn't,
+// part of it would be lost without a word.
+func HoldsBlocksAlone(blocks []any) bool {
+	return !slices.ContainsFunc(blocks, func(item any) bool {
+		block, ok := item.(map[string]any)
+		return !ok || stringValue(block["type"]) == "tool_result"
+	})
+}
+
 // WithoutToolResultImages is content with a line of text in the place of every
 // picture in a message of tool results, inside a result or beside it, and
-// whether there was one. Other content is returned as it is.
+// whether there was one. Other content is returned as it is, and so is a result
+// that doesn't hold blocks alone.
 func WithoutToolResultImages(content any) (any, bool) {
 	blocks, _ := content.([]any)
 	results := false
@@ -97,7 +109,7 @@ func withoutImages(blocks []any) ([]any, bool) {
 			continue
 		}
 		inside, _ := m["content"].([]any)
-		if stringValue(m["type"]) != "tool_result" || inside == nil {
+		if stringValue(m["type"]) != "tool_result" || inside == nil || !HoldsBlocksAlone(inside) {
 			continue
 		}
 		if content, had := withoutImages(inside); had {

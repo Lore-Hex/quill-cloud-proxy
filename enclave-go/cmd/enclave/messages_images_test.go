@@ -46,8 +46,12 @@ type messagesCall struct {
 	chat       string // and as the routes that read the chat form of the request are given them
 }
 
-// messagesProvider keeps what it is given in both forms and says hello.
-type messagesProvider struct{ sent chan [2]any }
+// messagesProvider keeps what it is given in both forms and says hello, and what
+// that used unless it is silent.
+type messagesProvider struct {
+	sent   chan [2]any
+	silent bool
+}
 
 func (p messagesProvider) InvokeStreaming(ctx context.Context, req *types.OpenAIChatRequest, body *types.AnthropicMessagesRequest, out io.Writer, _ ...llm.InvokeOptions) error {
 	wire, err := llm.BuildOpenAICompatibleRequestShape(ctx, req, body, "gpt-5.4-mini", false)
@@ -55,6 +59,22 @@ func (p messagesProvider) InvokeStreaming(ctx context.Context, req *types.OpenAI
 		return err
 	}
 	p.sent <- [2]any{wire["messages"], req.Messages}
+	if p.silent {
+		_, err := io.WriteString(out, `event: message_start
+data: {"type":"message_start","message":{"id":"msg_01","type":"message","role":"assistant","content":[],"model":"test","stop_reason":null}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello"}}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+`)
+		return err
+	}
 	return writeAnthropicTextTestStream(out, req.Model, "Hello")
 }
 
@@ -77,6 +97,11 @@ func withPictures(t *testing.T, messages any) string {
 }
 
 func callMessages(t *testing.T, messages string, stream, keyed bool, refuses func(body map[string]any) (int, string)) messagesCall {
+	t.Helper()
+	return callMessagesOf(t, messagesProvider{sent: make(chan [2]any, 1)}, messages, stream, keyed, refuses)
+}
+
+func callMessagesOf(t *testing.T, provider messagesProvider, messages string, stream, keyed bool, refuses func(body map[string]any) (int, string)) messagesCall {
 	t.Helper()
 	var call messagesCall
 	gateway := trustedrouter.New("http://127.0.0.1", "test-token", &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
@@ -102,7 +127,6 @@ func callMessages(t *testing.T, messages string, stream, keyed bool, refuses fun
 		}
 		return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(payload))}, nil
 	})})
-	provider := messagesProvider{sent: make(chan [2]any, 1)}
 	server, client := net.Pipe()
 	done := make(chan struct{})
 	go func() {
@@ -170,12 +194,15 @@ func TestMessagesWithPictures(t *testing.T) {
 		"a tool result, no credit":            {call + "," + result(picture), refusal(402, noRoute), []string{askedHistory}, 402, "", ""},
 		"a tool result, another refusal":      {call + "," + result(picture), refusal(400, "bad_request"), []string{askedHistory}, 400, "", ""},
 		"no picture, no route at all":         {plain, refusal(400, noRoute), []string{askedPlain}, 400, "", ""},
-		"a tool result, no route at all":      {call + "," + result(picture), refusal(400, noRoute), []string{askedHistory, askedNote}, 400, "", ""},
+		// Part of what such a result says would be lost without a word.
+		"a result with a bare text, text alone":    {call + "," + result(picture+`,"seen"`), textAlone, []string{askedHistory}, 400, "", ""},
+		"a result with a result in it, text alone": {call + "," + result(picture) + "," + result(`{"type":"tool_result","tool_use_id":"toolu_8","content":[`+picture+`]}`), textAlone, []string{"[text image] 2061"}, 400, "", ""},
+		"a tool result, no route at all":           {call + "," + result(picture), refusal(400, noRoute), []string{askedHistory, askedNote}, 400, "", ""},
 	} {
-		for _, how := range [][2]bool{{false, true}, {true, true}, {false, false}} {
-			stream, keyed := how[0], how[1]
-			t.Run(fmt.Sprintf("%s/stream=%t/keyed=%t", name, stream, keyed), func(t *testing.T) {
-				call := callMessages(t, "["+tc.messages+"]", stream, keyed, tc.refuses)
+		for _, how := range [][3]bool{{false, true}, {true, true}, {false, false}, {false, true, true}, {true, true, true}} {
+			stream, keyed, silent := how[0], how[1], how[2]
+			t.Run(fmt.Sprintf("%s/stream=%t/keyed=%t/silent=%t", name, stream, keyed, silent), func(t *testing.T) {
+				call := callMessagesOf(t, messagesProvider{make(chan [2]any, 1), silent}, "["+tc.messages+"]", stream, keyed, tc.refuses)
 				if !strings.HasPrefix(call.reply, fmt.Sprintf("HTTP/1.1 %d ", tc.status)) {
 					t.Fatalf("want status %d, got %s", tc.status, call.reply)
 				}
@@ -225,7 +252,15 @@ func TestMessagesWithPictures(t *testing.T) {
 				if len(call.settled) != 1 {
 					t.Fatalf("settled %d times", len(call.settled))
 				}
-				for field, want := range map[string]any{"authorization_id": "auth_1", "route_type": "messages", "selected_endpoint": "openai/gpt-5.4-mini@openai/prepaid", "actual_input_tokens": 3.0, "actual_output_tokens": 4.0, "streamed": stream} {
+				input, output := 3.0, 4.0
+				if silent { // it is settled as what was sent in the end is estimated
+					_, tokens, _ := strings.Cut(strings.ReplaceAll(tc.asked[len(tc.asked)-1], "[text image]", "[]"), " ")
+					if _, err := fmt.Sscan(tokens, &input); err != nil {
+						t.Fatal(err)
+					}
+					output = 1
+				}
+				for field, want := range map[string]any{"authorization_id": "auth_1", "route_type": "messages", "selected_endpoint": "openai/gpt-5.4-mini@openai/prepaid", "actual_input_tokens": input, "actual_output_tokens": output, "usage_estimated": silent, "streamed": stream} {
 					if call.settled[0][field] != want {
 						t.Errorf("settled with %s %v, want %v", field, call.settled[0][field], want)
 					}

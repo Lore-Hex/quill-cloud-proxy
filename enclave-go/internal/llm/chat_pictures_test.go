@@ -40,11 +40,12 @@ func TestChatRequestsPicturesOutOfPlaceStay(t *testing.T) {
 	for name, tc := range map[string]struct {
 		messages string
 		sent     string // to a provider of another format than Claude's, or none if it is refused
+		claude   bool   // whether Claude is sent it without its address, which it is told of a chat one
 	}{
-		"Claude's in a tool message":     {called + `,{"role":"tool","tool_call_id":"c1","content":[` + claudes + `]}`, answered("")},
-		"a chat one in a tool message":   {called + `,{"role":"tool","tool_call_id":"c1","content":[{"type":"text","text":"taken"},` + chats + `]}`, answered("taken")},
-		"Claude's from the assistant":    {`{"role":"assistant","content":[{"type":"text","text":"here"},` + claudes + `]},{"role":"user","content":"go on"}`, ""},
-		"Claude's beside a text of ours": {`{"role":"user","content":[{"type":"text","text":"what?"},` + claudes + `]}`, ""},
+		"Claude's in a tool message":     {called + `,{"role":"tool","tool_call_id":"c1","content":[` + claudes + `]}`, answered(""), true},
+		"a chat one in a tool message":   {called + `,{"role":"tool","tool_call_id":"c1","content":[{"type":"text","text":"taken"},` + chats + `]}`, answered("taken"), false},
+		"Claude's from the assistant":    {`{"role":"assistant","content":[{"type":"text","text":"here"},` + claudes + `]},{"role":"user","content":"go on"}`, "", false},
+		"Claude's beside a text of ours": {`{"role":"user","content":[{"type":"text","text":"what?"},` + claudes + `]}`, "", false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var req qtypes.OpenAIChatRequest
@@ -66,7 +67,7 @@ func TestChatRequestsPicturesOutOfPlaceStay(t *testing.T) {
 			} else {
 				sameJSON(t, wire["messages"], tc.sent)
 			}
-			if strings.HasPrefix(name, "Claude's in a tool") {
+			if tc.claude {
 				sent, err := anthropicMessagesWithFetchedImages(t.Context(), body)
 				if err != nil {
 					t.Fatal(err)
