@@ -24,6 +24,7 @@ func riverBaseInput(req *qtypes.OpenAIChatRequest, body *qtypes.AnthropicMessage
 		len(req.ResponseFormat) != 0 || len(req.WebSearchOptions) != 0 || req.Prediction != nil ||
 		req.PromptCacheKey != "" || len(req.PromptCacheOptions) != 0 || (req.N != nil && *req.N != 1) ||
 		req.TopA != nil || req.MinP != nil || req.RepetitionPenalty != nil || req.Seed != nil ||
+		(req.FrequencyPenalty != nil && *req.FrequencyPenalty != 0) ||
 		len(req.LogitBias) != 0 || req.Logprobs != nil || req.TopLogprobs != nil {
 		return false
 	}
@@ -57,21 +58,20 @@ func riverBasePayload(wire openAICompatibleRequest) (any, error) {
 		return nil, invalidRiverBaseInput()
 	}
 	return struct {
-		Model            string                        `json:"model"`
-		Prompt           string                        `json:"prompt"`
-		Stream           bool                          `json:"stream"`
-		StreamOptions    openAICompatibleStreamOptions `json:"stream_options"`
-		MaxTokens        int                           `json:"max_tokens,omitempty"`
-		Temperature      *float64                      `json:"temperature,omitempty"`
-		TopP             *float64                      `json:"top_p,omitempty"`
-		TopK             *int                          `json:"top_k,omitempty"`
-		Stop             any                           `json:"stop,omitempty"`
-		FrequencyPenalty *float64                      `json:"frequency_penalty,omitempty"`
-		PresencePenalty  *float64                      `json:"presence_penalty,omitempty"`
+		Model           string                        `json:"model"`
+		Prompt          string                        `json:"prompt"`
+		Stream          bool                          `json:"stream"`
+		StreamOptions   openAICompatibleStreamOptions `json:"stream_options"`
+		MaxTokens       int                           `json:"max_tokens,omitempty"`
+		Temperature     *float64                      `json:"temperature,omitempty"`
+		TopP            *float64                      `json:"top_p,omitempty"`
+		TopK            *int                          `json:"top_k,omitempty"`
+		Stop            any                           `json:"stop,omitempty"`
+		PresencePenalty *float64                      `json:"presence_penalty,omitempty"`
 	}{
 		Model: riverBaseNative, Prompt: prompt, Stream: true, StreamOptions: openAICompatibleStreamOptions{IncludeUsage: true},
 		MaxTokens: wire.MaxTokens, Temperature: wire.Temperature, TopP: wire.TopP, TopK: wire.TopK, Stop: wire.Stop,
-		FrequencyPenalty: wire.FrequencyPenalty, PresencePenalty: wire.PresencePenalty,
+		PresencePenalty: wire.PresencePenalty,
 	}, nil
 }
 
