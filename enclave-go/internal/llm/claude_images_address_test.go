@@ -4,6 +4,7 @@ package llm
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/mlkem"
 	"encoding/base64"
@@ -21,10 +22,6 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 )
-
-type pictureHost func(*http.Request) (*http.Response, error)
-
-func (f pictureHost) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 // A picture that is named by its address is fetched once and sent on itself. The
 // address may be signed. No provider is given it, nor a host it leads on to.
@@ -112,6 +109,10 @@ func chutesMachine(t *testing.T, sent *sentOver) pictureHost {
 			}
 			sent.path, sent.body = r.URL.Path, string(wire)
 			return nil, errors.New("no provider")
+		case "/v1/models":
+			if answer, err = json.Marshal(chutesModelList{Data: []chutesModelEntry{{ID: "gemini-3.1-flash-image", ChuteID: chutesTestID, ConfidentialCompute: true}}}); err != nil {
+				t.Error(err)
+			}
 		case "/e2e/instances/" + chutesTestID:
 			if answer, err = json.Marshal(chutesDiscoveryResponse{NonceExpiresIn: 60, Instances: []chutesInstance{{
 				InstanceID: "machine", E2EPubkey: base64.StdEncoding.EncodeToString(machine.EncapsulationKey().Bytes()), Nonces: []string{"1"},
@@ -126,9 +127,26 @@ func chutesMachine(t *testing.T, sent *sentOver) pictureHost {
 // overRoutes sends a /v1/messages request over each kind of route as production does.
 func overRoutes(t *testing.T, request string) map[string]sentOver {
 	t.Helper()
-	compatible := func(provider, model string) func(*http.Client, *sentOver, *qtypes.OpenAIChatRequest, *qtypes.AnthropicMessagesRequest) error {
+	return overRoutesOf(t, "", func() (*qtypes.OpenAIChatRequest, *qtypes.AnthropicMessagesRequest) {
+		var native adapter.AnthropicNativeRequest
+		if err := json.Unmarshal([]byte(request), &native); err != nil {
+			t.Fatal(err)
+		}
+		body, err := adapter.MessagesToAnthropic(&native)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return adapter.MessagesToChatShim(&native), body
+	})
+}
+
+// overRoutesOf sends what request makes, to model in place of a route's own. Maple
+// has the models of its release alone.
+func overRoutesOf(t *testing.T, model string, request func() (*qtypes.OpenAIChatRequest, *qtypes.AnthropicMessagesRequest)) map[string]sentOver {
+	t.Helper()
+	compatible := func(provider, own string) func(*http.Client, *sentOver, *qtypes.OpenAIChatRequest, *qtypes.AnthropicMessagesRequest) error {
 		return func(host *http.Client, _ *sentOver, req *qtypes.OpenAIChatRequest, body *qtypes.AnthropicMessagesRequest) error {
-			return invokeOpenAICompatibleStreamingWithClientOptions(t.Context(), host, provider, "https://provider.test/v1", "key", req, body, io.Discard, model, openAICompatibleInvocationOptions{})
+			return invokeOpenAICompatibleStreamingWithClientOptions(t.Context(), host, provider, "https://provider.test/v1", "key", req, body, io.Discard, cmp.Or(model, own), openAICompatibleInvocationOptions{})
 		}
 	}
 	previous := imageFetchTransportForTest
@@ -155,21 +173,14 @@ func overRoutes(t *testing.T, request string) map[string]sentOver {
 			client.verifyEvidence = func(context.Context, *chutesEvidenceEnvelope) (*chutesVerificationResult, error) {
 				return &chutesVerificationResult{ExpiresAt: client.now().Add(time.Hour)}, nil
 			}
-			return client.InvokeStreaming(t.Context(), req, body, io.Discard, InvokeOptions{UpstreamModel: chutesTestID})
+			return client.InvokeStreaming(t.Context(), req, body, io.Discard, InvokeOptions{UpstreamModel: cmp.Or(model, chutesTestID)})
 		},
 		"gemini": func(host *http.Client, _ *sentOver, req *qtypes.OpenAIChatRequest, body *qtypes.AnthropicMessagesRequest) error {
 			client := &aiStudioGeminiClient{apiKey: "key", baseURL: "https://provider.test/v1", httpc: host}
-			return client.InvokeStreaming(t.Context(), req, body, io.Discard, InvokeOptions{UpstreamModel: "gemini-3.1-pro"})
+			return client.InvokeStreaming(t.Context(), req, body, io.Discard, InvokeOptions{UpstreamModel: cmp.Or(model, "gemini-3.1-pro")})
 		},
 	} {
-		var native adapter.AnthropicNativeRequest
-		if err := json.Unmarshal([]byte(request), &native); err != nil {
-			t.Fatal(err)
-		}
-		body, err := adapter.MessagesToAnthropic(&native)
-		if err != nil {
-			t.Fatal(err)
-		}
+		req, body := request()
 		var sent sentOver
 		imageFetchTransportForTest = pictureHost(func(r *http.Request) (*http.Response, error) {
 			sent.fetched = append(sent.fetched, r.URL.String())
@@ -185,7 +196,7 @@ func overRoutes(t *testing.T, request string) map[string]sentOver {
 				sent.body = string(wire)
 			}
 			return nil, errors.New("no provider")
-		})}, &sent, adapter.MessagesToChatShim(&native), body)
+		})}, &sent, req, body)
 		out[route] = sent
 	}
 	return out
@@ -293,7 +304,7 @@ func TestEachPictureOfARequestIsFetchedOnce(t *testing.T) {
 	}
 }
 
-// A moving picture goes on over every route, and from a chat request to Claude.
+// A moving picture goes on over every route.
 func TestMovingPictureReachesEveryKindOfProvider(t *testing.T) {
 	moving, err := base64.StdEncoding.DecodeString(movingGIF)
 	if err != nil {
@@ -304,48 +315,23 @@ func TestMovingPictureReachesEveryKindOfProvider(t *testing.T) {
 			t.Errorf("%s: asked %t at %q, err = %v, %d red pictures", route, sent.asked, sent.path, sent.err, got)
 		}
 	}
-	content, err := anthropicContentWithFetchedImages(t.Context(), []any{map[string]any{"type": "image_url", "image_url": map[string]any{"url": "data:image/gif;base64," + movingGIF}}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	wire, err := json.Marshal(content)
-	if got := redPictures(t, string(wire)); err != nil || got != 1 {
-		t.Errorf("claude: %d red pictures, %v", got, err)
-	}
 }
 
-// A model that draws may draw from what it is shown, so it is shown no first frame
-// as if that were the whole: not from the images route, nor in a chat.
+// A moving picture goes on from a Claude-style request alone, over every route, and
+// there not to a model that draws.
 func TestMovingPictureIsNotDrawnFrom(t *testing.T) {
-	red := base64.StdEncoding.EncodeToString(pictureOf(t, "red"))
-	for name, tc := range map[string]struct {
-		model    string
-		generate bool
-		takes    bool
-	}{
-		"the images route":             {"gemini-3.1-pro", true, false},
-		"a chat with a model of these": {"google/gemini-3.1-flash-image", false, false},
-		"a chat with another":          {"gemini-3.1-pro", false, true},
-	} {
+	for name, tc := range movingFrom {
 		for picture, taken := range map[string]bool{
-			"data:image/png;base64," + red:       true,
-			"data:image/gif;base64," + movingGIF: tc.takes,
-			"data:image/png;base64," + movingGIF: tc.takes,
+			"data:image/png;base64," + base64.StdEncoding.EncodeToString(pictureOf(t, "red")): true,
+			"data:image/gif;base64," + movingGIF:                                              tc.takes,
 		} {
-			req := &qtypes.OpenAIChatRequest{Model: tc.model, ImageGeneration: tc.generate, Messages: []qtypes.OpenAIChatMessage{{Role: "user", Content: []qtypes.ChatContentPart{
-				{Type: "text", Text: "draw"}, {Type: "image_url", ImageURL: &qtypes.ChatImageURL{URL: picture}},
-			}}}}
-			payload, err := vertexGeminiPayload(t.Context(), req, nil, tc.model)
-			if !taken {
-				var refused interface{ ClientInputMessage() string }
-				if !errors.As(err, &refused) || refused.ClientInputMessage() != "invalid image input" {
-					t.Errorf("%s, %.16s: err = %v, want a refusal", name, picture, err)
+			for route, sent := range overRoutesOf(t, tc.model, func() (*qtypes.OpenAIChatRequest, *qtypes.AnthropicMessagesRequest) {
+				return requestWithPicture(t, tc.native, tc.images, picture)
+			}) {
+				taken := taken || route == "maple" && tc.native // no model of its own draws
+				if taken && redPictures(t, sent.body) != 1 || !taken && (sent.asked || !refusesPicture(sent.err)) {
+					t.Errorf("%s, %s, %.16s: asked %t, err = %v, sent %q", name, route, picture, sent.asked, sent.err, sent.body)
 				}
-				continue
-			}
-			wire, encodeErr := json.Marshal(payload)
-			if err != nil || encodeErr != nil || redPictures(t, string(wire)) != 1 {
-				t.Errorf("%s, %.16s: %v, %v, sent %s", name, picture, err, encodeErr, wire)
 			}
 		}
 	}
@@ -370,8 +356,8 @@ func TestMovingPictureIsAskedForWhereItIsTaken(t *testing.T) {
 		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {kind}}, Body: io.NopCloser(bytes.NewReader(data)), Request: r}, nil
 	})
 	const address = "https://pictures.example/red"
-	for _, load := range []imageLoader{loadConversationImage, LoadNormalizedImage} {
-		kind, data, err := load(t.Context(), address)
+	for _, taken := range []bool{true, false} {
+		kind, data, err := LoadNormalizedImage(context.WithValue(t.Context(), gifKey{}, taken), address)
 		if sent := `{"url":"data:` + kind + `;base64,` + base64.StdEncoding.EncodeToString(data) + `"}`; err != nil || redPictures(t, sent) != 1 {
 			t.Errorf("err = %v, got %s", err, kind)
 		}
@@ -379,16 +365,6 @@ func TestMovingPictureIsAskedForWhereItIsTaken(t *testing.T) {
 	if !slices.Equal(gave, []string{"image/gif", "image/png"}) {
 		t.Errorf("the host gave %q", gave)
 	}
-}
-
-func redPictures(t *testing.T, body string) int {
-	t.Helper()
-	var wire any
-	if err := json.Unmarshal([]byte(body), &wire); err != nil {
-		t.Errorf("%q: %v", body, err)
-	}
-	named := namedPictures(t, wire)
-	return strings.Count(named, `base64,red"`) + strings.Count(named, `"data":"red"`)
 }
 
 // A picture in a tool result has no detail to ask for, in whatever form it is: no
@@ -446,9 +422,9 @@ func TestPicturesAreFetchedLast(t *testing.T) {
 				asked++
 				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"image/png"}}, Body: io.NopCloser(bytes.NewReader(pictureOf(t, "red"))), Request: r}, nil
 			})
-			err := fetchedLast(t.Context(), &qtypes.AnthropicMessagesRequest{NativeContent: tc.native}, func(ctx context.Context) error {
+			err := fetchedLast(t.Context(), &qtypes.AnthropicMessagesRequest{NativeContent: tc.native}, "test", func(ctx context.Context) error {
 				made++
-				if _, _, err := loadImageBytes(ctx, tc.picture, true); err != nil {
+				if _, _, err := loadImageBytes(ctx, tc.picture); err != nil {
 					t.Error(err)
 				}
 				return tc.err

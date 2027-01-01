@@ -215,7 +215,7 @@ func chatPartFromAny(item any) (qtypes.ChatContentPart, error) {
 }
 
 func loadAnthropicImageSource(ctx context.Context, raw string) (map[string]any, error) {
-	normalizedType, normalizedData, err := loadConversationImage(ctx, raw)
+	normalizedType, normalizedData, err := LoadNormalizedImage(ctx, raw)
 	if err != nil {
 		return nil, err
 	}
@@ -238,7 +238,7 @@ func loadAnthropicImageSource(ctx context.Context, raw string) (map[string]any, 
 // each fetchHTTPImage variant: the GCP variant rejects locally;
 // the AWS variant delegates to the TR control plane which performs the
 // same checks server-side.
-func loadImageBytes(ctx context.Context, raw string, gifs bool) (string, []byte, error) {
+func loadImageBytes(ctx context.Context, raw string) (string, []byte, error) {
 	raw = strings.TrimSpace(raw)
 	if strings.HasPrefix(raw, "data:") {
 		mediaType, data, err := imageBytesFromDataURL(raw)
@@ -260,7 +260,7 @@ func loadImageBytes(ctx context.Context, raw string, gifs bool) (string, []byte,
 		*met = true
 		return rehearsedImage(u)
 	}
-	mediaType, data, err := fetchHTTPImage(ctx, u.String(), gifs)
+	mediaType, data, err := fetchHTTPImage(ctx, u.String())
 	return mediaType, data, markImageInputError(err)
 }
 

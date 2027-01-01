@@ -128,7 +128,7 @@ func geminiPayload(
 	streamArgs bool,
 	signatureDelimiter string,
 ) (payload map[string]any, err error) {
-	err = fetchedLast(ctx, body, func(ctx context.Context) error {
+	err = fetchedLast(ctx, body, modelID, func(ctx context.Context) error {
 		payload, err = prepareGemini(ctx, req, body, modelID, streamArgs, signatureDelimiter)
 		return err
 	})
@@ -180,10 +180,6 @@ func prepareGemini(
 		}
 		req = &copy
 	}
-	shown := loadConversationImage
-	if req.ImageGeneration || vertexGeminiImageModel(modelID) {
-		shown = LoadNormalizedImage // what it is shown, it may draw from
-	}
 	contents := make([]map[string]any, 0, len(req.Messages))
 	systemParts := make([]map[string]any, 0, 1)
 	toolNameByID := map[string]string{}
@@ -199,7 +195,7 @@ func prepareGemini(
 		role := strings.TrimSpace(strings.ToLower(message.Role))
 		switch role {
 		case "system", "developer":
-			parts, err := vertexGeminiParts(ctx, message.Content, shown)
+			parts, err := vertexGeminiParts(ctx, message.Content)
 			if err != nil {
 				return nil, err
 			}
@@ -273,7 +269,7 @@ func prepareGemini(
 			}
 			contents = append(contents, map[string]any{"role": "model", "parts": parts})
 		default:
-			parts, err := vertexGeminiParts(ctx, message.Content, shown)
+			parts, err := vertexGeminiParts(ctx, message.Content)
 			if err != nil {
 				return nil, err
 			}
@@ -465,8 +461,7 @@ func geminiToolArgs(arguments string) map[string]any {
 	return parsed
 }
 
-// vertexGeminiParts loads each picture with load.
-func vertexGeminiParts(ctx context.Context, content any, load imageLoader) ([]map[string]any, error) {
+func vertexGeminiParts(ctx context.Context, content any) ([]map[string]any, error) {
 	if blocks, ok := content.([]map[string]any); ok {
 		items := make([]any, len(blocks))
 		for i, block := range blocks {
@@ -480,7 +475,7 @@ func vertexGeminiParts(ctx context.Context, content any, load imageLoader) ([]ma
 	case string:
 		return []map[string]any{{"text": value}}, nil
 	case []qtypes.ChatContentPart:
-		return vertexGeminiTypedParts(ctx, value, load)
+		return vertexGeminiTypedParts(ctx, value)
 	case []any:
 		parts := make([]qtypes.ChatContentPart, 0, len(value))
 		for _, item := range value {
@@ -490,13 +485,13 @@ func vertexGeminiParts(ctx context.Context, content any, load imageLoader) ([]ma
 			}
 			parts = append(parts, part)
 		}
-		return vertexGeminiTypedParts(ctx, parts, load)
+		return vertexGeminiTypedParts(ctx, parts)
 	default:
 		return []map[string]any{{"text": fmt.Sprint(value)}}, nil
 	}
 }
 
-func vertexGeminiTypedParts(ctx context.Context, parts []qtypes.ChatContentPart, load imageLoader) ([]map[string]any, error) {
+func vertexGeminiTypedParts(ctx context.Context, parts []qtypes.ChatContentPart) ([]map[string]any, error) {
 	out := make([]map[string]any, 0, len(parts))
 	for _, part := range parts {
 		switch part.Type {
@@ -508,7 +503,7 @@ func vertexGeminiTypedParts(ctx context.Context, parts []qtypes.ChatContentPart,
 			if part.ImageURL == nil || strings.TrimSpace(part.ImageURL.URL) == "" {
 				return nil, fmt.Errorf("llm/vertex-gemini: image_url is required")
 			}
-			inline, err := vertexGeminiInlineData(ctx, part.ImageURL.URL, load)
+			inline, err := vertexGeminiInlineData(ctx, part.ImageURL.URL)
 			if err != nil {
 				return nil, err
 			}
@@ -523,8 +518,8 @@ func vertexGeminiTypedParts(ctx context.Context, parts []qtypes.ChatContentPart,
 	return out, nil
 }
 
-func vertexGeminiInlineData(ctx context.Context, rawURL string, load imageLoader) (map[string]any, error) {
-	normalizedType, normalizedData, err := load(ctx, rawURL)
+func vertexGeminiInlineData(ctx context.Context, rawURL string) (map[string]any, error) {
+	normalizedType, normalizedData, err := LoadNormalizedImage(ctx, rawURL)
 	if err != nil {
 		return nil, err
 	}
@@ -532,11 +527,6 @@ func vertexGeminiInlineData(ctx context.Context, rawURL string, load imageLoader
 		"mimeType": normalizedType,
 		"data":     base64.StdEncoding.EncodeToString(normalizedData),
 	}, nil
-}
-
-func vertexGeminiImageModel(modelID string) bool {
-	modelID = strings.ToLower(modelID)
-	return strings.Contains(modelID, "image") || strings.TrimPrefix(modelID, "google/") == "gemini-nano-banana-3"
 }
 
 func vertexGeminiThinkingConfig(modelID string, req *qtypes.OpenAIChatRequest) (config map[string]any) {

@@ -3,93 +3,15 @@
 package llm
 
 import (
-	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"image"
-	"image/color"
-	"image/draw"
-	"image/png"
-	"reflect"
-	"regexp"
 	"strings"
 	"testing"
 
-	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/adapter"
 	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 )
-
-// colours of the pictures, which are told apart by them however they are encoded.
-var pictureColours = map[string]color.NRGBA{"red": {R: 255, A: 255}, "green": {G: 255, A: 255}, "blue": {B: 255, A: 255}}
-
-func pictureOf(t *testing.T, colour string) []byte {
-	t.Helper()
-	picture := image.NewNRGBA(image.Rect(0, 0, 2, 3))
-	draw.Draw(picture, picture.Bounds(), image.NewUniform(pictureColours[colour]), image.Point{}, draw.Src)
-	var out bytes.Buffer
-	if err := png.Encode(&out, picture); err != nil {
-		t.Fatal(err)
-	}
-	return out.Bytes()
-}
-
-var pngOnTheWire = regexp.MustCompile(`(data:image/png;base64,|"data":")([A-Za-z0-9+/=]+)`)
-
-// namedPictures is the JSON of value with each PNG's data replaced by its colour.
-func namedPictures(t *testing.T, value any) string {
-	t.Helper()
-	encoded, err := json.Marshal(value)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return pngOnTheWire.ReplaceAllStringFunc(string(encoded), func(found string) string {
-		part := pngOnTheWire.FindStringSubmatch(found)
-		data, err := base64.StdEncoding.DecodeString(part[2])
-		if err != nil {
-			t.Fatal(err)
-		}
-		picture, format, err := image.Decode(bytes.NewReader(data))
-		if err != nil || format != "png" {
-			t.Fatalf("a %s where a PNG is named: %v", format, err)
-		}
-		for name, colour := range pictureColours {
-			if color.NRGBAModel.Convert(picture.At(1, 2)) == colour {
-				return part[1] + name
-			}
-		}
-		return part[1] + "another picture"
-	})
-}
-
-func claudeImage(mediaType string, data []byte) string {
-	return `{"type":"image","source":{"type":"base64","media_type":"` + mediaType + `","data":"` + base64.StdEncoding.EncodeToString(data) + `"}}`
-}
-
-func claudeRequest(t *testing.T, messages string) (*qtypes.OpenAIChatRequest, *qtypes.AnthropicMessagesRequest) {
-	t.Helper()
-	native := adapter.AnthropicNativeRequest{Model: "test", MaxTokens: 64}
-	if err := json.Unmarshal([]byte(messages), &native.Messages); err != nil {
-		t.Fatal(err)
-	}
-	body, err := adapter.MessagesToAnthropic(&native)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return adapter.MessagesToChatShim(&native), body
-}
-
-func sameJSON(t *testing.T, got any, want string) {
-	t.Helper()
-	named := namedPictures(t, got)
-	var g, w any
-	if json.Unmarshal([]byte(named), &g) != nil || json.Unmarshal([]byte(want), &w) != nil {
-		t.Fatalf("not JSON: %s or %s", named, want)
-	}
-	if !reflect.DeepEqual(g, w) {
-		t.Errorf("got  %s\nwant %s", named, want)
-	}
-}
 
 // A picture of a /v1/messages request reaches a provider that speaks Chat
 // Completions, Responses or Gemini, in that provider's own form, also when it
@@ -248,57 +170,6 @@ func TestClaudePicturesReachClaudeUnchanged(t *testing.T) {
 	sameJSON(t, got, namedPictures(t, want))
 }
 
-// movingGIF is 4 by 4 and has two frames: a red one of 2 by 2 in its middle, and
-// a blue one. It is data and not made here, because to import the encoder would
-// give the code under test the decoder that it has to bring itself.
-const movingGIF = "R0lGODlhBAAEAAAAACH/C05FVFNDQVBFMi4wAwEAAAAh+QQAAQAAACwBAAEAAgACAID/AAAAAAACAoRRACH5BAABAAAALAAAAAAEAAQAgAAA/wAAAAIEhI8JBQA7"
-
-// One is sent in a conversation alone. A picture that was generated, or that one is
-// made from, is refused as before, also under another format's name.
-func TestMovingPictureIsNoPictureToGenerateFrom(t *testing.T) {
-	for _, declared := range []string{"image/gif", "IMAGE/GIF; x=1", "image/png", "image/jpeg", "image/webp", ""} {
-		_, _, err := LoadNormalizedImage(t.Context(), "data:"+declared+";base64,"+movingGIF)
-		var refused interface{ ClientInputMessage() string }
-		if !errors.As(err, &refused) || refused.ClientInputMessage() != "invalid image input" {
-			t.Errorf("%q: err = %v", declared, err)
-		}
-	}
-	mediaType, data, err := LoadNormalizedImage(t.Context(), "data:image/png;base64,"+base64.StdEncoding.EncodeToString(pictureOf(t, "red")))
-	if err != nil || mediaType != "image/png" || len(data) == 0 {
-		t.Errorf("a PNG: %q of %d, %v", mediaType, len(data), err)
-	}
-}
-
-// The picture that goes on is the first frame, in its place on the whole.
-func TestMovingPictureIsSentAsItsFirstFrame(t *testing.T) {
-	data, err := base64.StdEncoding.DecodeString(movingGIF)
-	if err != nil {
-		t.Fatal(err)
-	}
-	mediaType, data, err := normalizeImageBytes("image/gif", data)
-	if err != nil || mediaType != "image/png" {
-		t.Fatalf("got %q, %v", mediaType, err)
-	}
-	picture, err := png.Decode(bytes.NewReader(data))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if picture.Bounds() != image.Rect(0, 0, 4, 4) {
-		t.Fatalf("it is %v", picture.Bounds())
-	}
-	for y := range 4 {
-		for x := range 4 {
-			want := color.NRGBA{}
-			if x >= 1 && x < 3 && y >= 1 && y < 3 {
-				want = pictureColours["red"]
-			}
-			if got := color.NRGBAModel.Convert(picture.At(x, y)); got != want {
-				t.Errorf("(%d, %d) is %v, want %v", x, y, got, want)
-			}
-		}
-	}
-}
-
 // A note that stands for a picture, beside a result or in one, holds back what
 // is no result as the picture would: nothing stands between the answers to
 // parallel calls.
@@ -389,7 +260,11 @@ func TestClaudePictureSources(t *testing.T) {
 					content = `{"type":"tool_result","tool_use_id":"t1","content":[` + tc.block + `]}`
 				}
 				_, body := claudeRequest(t, `[{"role":"user","content":[`+content+`]}]`)
-				messages, err := openAICompatibleMessagesWithFetchedImages(t.Context(), body)
+				var messages []chatMessage
+				err := fetchedLast(t.Context(), body, "test", func(ctx context.Context) (err error) {
+					messages, err = openAICompatibleMessagesWithFetchedImages(ctx, body)
+					return err
+				})
 				if tc.refusal != "" {
 					var refused interface{ ClientInputMessage() string }
 					if !errors.As(err, &refused) || refused.ClientInputMessage() != tc.refusal {

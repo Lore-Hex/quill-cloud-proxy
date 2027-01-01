@@ -3,12 +3,13 @@
 package llm
 
 import (
+	"context"
 	"strings"
 	"testing"
 )
 
 func TestNewImageFetchRequestSetsPublicFetcherHeaders(t *testing.T) {
-	req, err := newImageFetchRequest(t.Context(), "https://example.com/image.jpg", true)
+	req, err := newImageFetchRequest(context.WithValue(t.Context(), gifKey{}, true), "https://example.com/image.jpg")
 	if err != nil {
 		t.Fatalf("newImageFetchRequest: %v", err)
 	}
@@ -16,9 +17,9 @@ func TestNewImageFetchRequestSetsPublicFetcherHeaders(t *testing.T) {
 		!strings.Contains(got, "image/png") || !strings.Contains(got, "image/webp") {
 		t.Fatalf("Accept = %q, want jpeg, png, and webp", got)
 	} else if !strings.Contains(got, "image/gif") {
-		t.Fatalf("Accept = %q, want a GIF too for a conversation", got)
+		t.Fatalf("Accept = %q, want a GIF too where one is taken", got)
 	}
-	if req, err = newImageFetchRequest(t.Context(), "https://example.com/image.jpg", false); err != nil {
+	if req, err = newImageFetchRequest(t.Context(), "https://example.com/image.jpg"); err != nil {
 		t.Fatalf("newImageFetchRequest: %v", err)
 	}
 	if got := req.Header.Get("Accept"); got != "image/png,image/jpeg,image/webp" {

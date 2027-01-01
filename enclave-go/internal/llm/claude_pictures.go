@@ -141,14 +141,27 @@ type rehearsalKey struct{}
 // it fetch the pictures of a /v1/messages request only when it is known to refuse
 // nothing about the rest: an address may be good for one use, and its host learns
 // of it. If no picture has to be fetched, prepare runs once.
-func fetchedLast(ctx context.Context, body *qtypes.AnthropicMessagesRequest, prepare func(context.Context) error) error {
-	if body != nil && body.NativeContent {
-		met := false
-		if err := prepare(context.WithValue(ctx, rehearsalKey{}, &met)); err != nil || !met {
-			return err
-		}
+//
+// Such a request alone may hold a GIF, as an agent's history does, unless its
+// model draws: it would draw from a first frame as if that were the whole.
+func fetchedLast(ctx context.Context, body *qtypes.AnthropicMessagesRequest, modelID string, prepare func(context.Context) error) error {
+	if body == nil || !body.NativeContent {
+		return prepare(ctx)
+	}
+	ctx = context.WithValue(ctx, gifKey{}, !vertexGeminiImageModel(modelID))
+	met := false
+	if err := prepare(context.WithValue(ctx, rehearsalKey{}, &met)); err != nil || !met {
+		return err
 	}
 	return prepare(ctx)
+}
+
+// gifKey holds whether a picture may be a GIF.
+type gifKey struct{}
+
+func takesGIFs(ctx context.Context) bool {
+	gifs, _ := ctx.Value(gifKey{}).(bool)
+	return gifs
 }
 
 // onePixel is a PNG that stands for a picture which is not fetched yet.

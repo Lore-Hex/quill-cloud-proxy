@@ -45,7 +45,7 @@ func invokeMapleWith(ctx context.Context, key string, req *qtypes.OpenAIChatRequ
 	}
 	var prepared PreparedChatRequest
 	defer func() { clear(prepared.Bytes) }()
-	if err := fetchedLast(ctx, body, func(ctx context.Context) error {
+	if err := fetchedLast(ctx, body, option.UpstreamModel, func(ctx context.Context) error {
 		messages, err := openAICompatibleMessagesWithFetchedImages(ctx, body)
 		if err != nil {
 			return err

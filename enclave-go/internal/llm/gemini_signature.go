@@ -327,3 +327,8 @@ func studioSignature(extraContent json.RawMessage) string {
 	}
 	return extra.Google.ThoughtSignature
 }
+
+func vertexGeminiImageModel(modelID string) bool {
+	modelID = strings.ToLower(modelID)
+	return strings.Contains(modelID, "image") || strings.TrimPrefix(modelID, "google/") == "gemini-nano-banana-3"
+}

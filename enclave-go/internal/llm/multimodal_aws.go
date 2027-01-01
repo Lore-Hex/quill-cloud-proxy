@@ -52,8 +52,7 @@ func imageFetchTrustedRouter() *trustedrouter.Client {
 // fetchesClaudePictures: only the router could fetch a picture for this enclave.
 const fetchesClaudePictures = false
 
-// fetchHTTPImage leaves what to ask a host for to the router.
-func fetchHTTPImage(ctx context.Context, rawURL string, _ bool) (string, []byte, error) {
+func fetchHTTPImage(ctx context.Context, rawURL string) (string, []byte, error) {
 	tr := imageFetchTrustedRouter()
 	if tr == nil || !tr.Enabled() {
 		// Match the message used by multimodal_direct.go on resolve

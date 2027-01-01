@@ -385,7 +385,7 @@ func invokeOpenAICompatibleStreamingWithClientOptions(
 	}
 	upstreamID := directModelID(provider, req.Model, upstreamModel)
 	var prepared PreparedChatRequest
-	if err := fetchedLast(ctx, body, func(ctx context.Context) (err error) {
+	if err := fetchedLast(ctx, body, upstreamID, func(ctx context.Context) (err error) {
 		prepared, err = prepareOpenAICompatible(ctx, provider, upstreamID, upstreamModel, req, body, options)
 		return err
 	}); err != nil {
@@ -675,8 +675,11 @@ func BuildOpenAICompatibleRequestShape(
 	upstreamModel string,
 	stream bool,
 ) (map[string]any, error) {
-	messages, err := openAICompatibleMessagesWithFetchedImages(ctx, body)
-	if err != nil {
+	var messages []chatMessage
+	if err := fetchedLast(ctx, body, upstreamModel, func(ctx context.Context) (err error) {
+		messages, err = openAICompatibleMessagesWithFetchedImages(ctx, body)
+		return err
+	}); err != nil {
 		return nil, err
 	}
 	projected := buildOpenAICompatibleRequest("compatibility-test", upstreamModel, req, body, messages)
@@ -1247,7 +1250,7 @@ func openAICompatiblePartsWithFetchedImages(
 }
 
 func openAICompatibleImageDataURL(ctx context.Context, raw string) (string, error) {
-	normalizedType, normalizedData, err := loadConversationImage(ctx, raw)
+	normalizedType, normalizedData, err := LoadNormalizedImage(ctx, raw)
 	if err != nil {
 		return "", err
 	}
@@ -1257,27 +1260,14 @@ func openAICompatibleImageDataURL(ctx context.Context, raw string) (string, erro
 // LoadNormalizedImage is the enclave-wide input-image boundary. Native image
 // generation adapters reuse the same URL, byte, format, dimension, and pixel
 // checks as chat/Responses vision so one provider cannot accidentally regain
-// an SSRF or decompression path that another adapter already closed. It takes no
-// GIF: what was generated and paid for must be the whole picture, and not the
-// first frame of one.
+// an SSRF or decompression path that another adapter already closed. It takes a
+// GIF only where fetchedLast permits one.
 func LoadNormalizedImage(ctx context.Context, raw string) (string, []byte, error) {
-	return loadImage(ctx, raw, false)
-}
-
-// loadConversationImage is a picture that somebody shows a model, a GIF too.
-func loadConversationImage(ctx context.Context, raw string) (string, []byte, error) {
-	return loadImage(ctx, raw, true)
-}
-
-type imageLoader = func(ctx context.Context, raw string) (mediaType string, data []byte, err error)
-
-// loadImage asks a picture's host for a GIF, and takes one, only if gifs says so.
-func loadImage(ctx context.Context, raw string, gifs bool) (string, []byte, error) {
-	mediaType, data, err := loadImageBytes(ctx, raw, gifs)
+	mediaType, data, err := loadImageBytes(ctx, raw)
 	if err != nil {
 		return "", nil, err
 	}
-	if !gifs && (contentTypeMedia(mediaType) == "image/gif" || bytes.HasPrefix(data, []byte("GIF8"))) {
+	if !takesGIFs(ctx) && (contentTypeMedia(mediaType) == "image/gif" || bytes.HasPrefix(data, []byte("GIF8"))) {
 		return "", nil, markImageInputError(errors.New("llm/image: unsupported image media type"))
 	}
 	return normalizeImageBytes(mediaType, data)

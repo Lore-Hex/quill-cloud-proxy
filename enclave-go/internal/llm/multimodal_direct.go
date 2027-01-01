@@ -27,9 +27,9 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
 )
 
-func fetchHTTPImage(ctx context.Context, rawURL string, gifs bool) (string, []byte, error) {
+func fetchHTTPImage(ctx context.Context, rawURL string) (string, []byte, error) {
 	httpc := safeImageHTTPClient()
-	req, err := newImageFetchRequest(ctx, rawURL, gifs)
+	req, err := newImageFetchRequest(ctx, rawURL)
 	if err != nil {
 		return "", nil, fmt.Errorf("llm/image: build image request: %w", err)
 	}
@@ -52,13 +52,13 @@ func fetchHTTPImage(ctx context.Context, rawURL string, gifs bool) (string, []by
 	return mediaType, data, nil
 }
 
-func newImageFetchRequest(ctx context.Context, rawURL string, gifs bool) (*http.Request, error) {
+func newImageFetchRequest(ctx context.Context, rawURL string) (*http.Request, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return nil, err
 	}
 	accept := "image/png,image/jpeg,image/webp"
-	if gifs {
+	if takesGIFs(ctx) {
 		accept += ",image/gif"
 	}
 	req.Header.Set("Accept", accept)
