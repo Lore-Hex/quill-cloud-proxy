@@ -18,6 +18,7 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/auth"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/billingv1"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/llm"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/receipt"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 )
@@ -33,9 +34,6 @@ func TestSettleWithATicketSaysWhoAsked(t *testing.T) {
 	} {
 		for _, stream := range []bool{false, true} {
 			for _, monitor := range []bool{false, true} {
-				if monitor && route.name == "messages" {
-					continue // whose metadata holds a user and nothing else
-				}
 				t.Run(fmt.Sprintf("%s/stream=%t/monitor=%t", route.name, stream, monitor), onTestClock(func(t *testing.T) {
 					metadata := `{}`
 					if monitor {
@@ -90,7 +88,7 @@ func TestSettleWithATicketSaysWhoAsked(t *testing.T) {
 					if len(with) != 5 || len(plain) != 5 {
 						t.Fatalf("the settle has %d members beside it, and had %d", len(with), len(plain))
 					}
-					with["settlement_ticket"], plain["settlement_ticket"] = nil, nil // which says when it was given
+					with["settlement_ticket"], plain["settlement_ticket"] = nil, nil // which says when it was given, and settle has looked at
 					if !reflect.DeepEqual(with, plain) {
 						t.Fatalf("what it used is\n%v\nand was\n%v", with, plain)
 					}
@@ -100,22 +98,68 @@ func TestSettleWithATicketSaysWhoAsked(t *testing.T) {
 	}
 }
 
-type activityCall struct {
-	route, path, body string
-	stream            bool
+// A stream's times are those of its answer, whichever way it is settled: to the
+// last word, and not to the provider's goodbye or to what the gateway adds.
+func TestSettleWithATicketTakesTheSameTimes(t *testing.T) {
+	const withUsage = `{"model":"openai/billing-v1","stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"private prompt"}]}`
+	for _, route := range []struct {
+		name, path, body string
+		slowly           bool // the client reads, so that the last event takes its time
+	}{
+		{"chat.completions", "/v1/chat/completions", `{"model":"openai/billing-v1","stream":true,"messages":[{"role":"user","content":"private prompt"}]}`, false},
+		{"chat.completions", "/v1/chat/completions", withUsage, false},
+		{"chat.completions", "/v1/chat/completions", withUsage, true},
+		{"responses", "/v1/responses", `{"model":"openai/billing-v1","stream":true,"input":"private prompt"}`, false},
+		{"responses", "/v1/responses", `{"model":"openai/billing-v1","stream":true,"input":"private prompt"}`, true},
+		{"messages", "/v1/messages", `{"model":"openai/billing-v1","stream":true,"max_tokens":32,"messages":[{"role":"user","content":"private prompt"}]}`, false},
+	} {
+		for _, heartbeats := range []bool{false, true} {
+			for _, silent := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/usage=%t/slowly=%t/heartbeats=%t/silent=%t", route.name, route.body == withUsage, route.slowly, heartbeats, silent), onTestClock(func(t *testing.T) {
+					call := activityCall{route: route.name, path: route.path, body: route.body, stream: true, heartbeats: heartbeats, slowly: route.slowly, provider: inTime{silent: silent}}
+					older, _ := call.settle(t, "")
+					with, _ := call.settle(t, `true`)
+					said, _ := with["activity"].(map[string]any)
+					for _, name := range []string{"elapsed", "first_token"} {
+						seconds, there := older[name+"_seconds"].(float64)
+						milliseconds, too := said[name+"_ms"].(float64)
+						if there != too || math.Round(seconds*1000) != milliseconds {
+							t.Errorf("%s is %v s on the older wire, and %v ms here", name, older[name+"_seconds"], said[name+"_ms"])
+						}
+					}
+					if route.slowly {
+						return
+					}
+					if said["elapsed_ms"] != 1500.0 || !silent && said["first_token_ms"] != 300.0 {
+						t.Errorf("it took %v ms, and the first word came after %v", said["elapsed_ms"], said["first_token_ms"])
+					}
+				}))
+			}
+		}
+	}
 }
 
-// inTime streams its first words after 300 milliseconds and its end 1200 later.
-type inTime struct{}
+type activityCall struct {
+	route, path, body          string
+	stream, heartbeats, slowly bool
+	provider                   inTime
+}
 
-func (inTime) InvokeStreaming(_ context.Context, _ *types.OpenAIChatRequest, _ *types.AnthropicMessagesRequest, out io.Writer, _ ...llm.InvokeOptions) error {
+// inTime streams its first words after 300 milliseconds and its end 1200 later,
+// and lets go of the connection 700 after that. A silent one has only the end.
+type inTime struct{ silent bool }
+
+func (p inTime) InvokeStreaming(_ context.Context, _ *types.OpenAIChatRequest, _ *types.AnthropicMessagesRequest, out io.Writer, _ ...llm.InvokeOptions) error {
 	first, end, _ := strings.Cut(openAICacheWire, "event: message_delta")
 	time.Sleep(300 * time.Millisecond)
-	if _, err := io.WriteString(out, first); err != nil {
-		return err
+	if !p.silent {
+		if _, err := io.WriteString(out, first); err != nil {
+			return err
+		}
 	}
 	time.Sleep(1200 * time.Millisecond)
 	_, err := io.WriteString(out, "event: message_delta"+end)
+	time.Sleep(700 * time.Millisecond)
 	return err
 }
 
@@ -124,11 +168,11 @@ func (inTime) InvokeStreaming(_ context.Context, _ *types.OpenAIChatRequest, _ *
 // activity; without any it gives no ticket either.
 func (c activityCall) settle(t *testing.T, allowed string) (settled map[string]any, requestID string) {
 	t.Helper()
-	t.Setenv("QUILL_USAGE_HEARTBEAT", "off")
+	t.Setenv("QUILL_USAGE_HEARTBEAT", map[bool]string{true: "on", false: "off"}[c.heartbeats])
 	t.Setenv("QUILL_TERMINATE_AT_CAP", "off")
 	t.Setenv("TR_ASYNC_SETTLE_NEGOTIATE", "on")
 	resetProviderCircuitsForTest(t, time.Now)
-	raw, err := json.Marshal(asyncAuthorizeResponse(t, c.route, "openai", c.stream, false))
+	raw, err := json.Marshal(asyncAuthorizeResponse(t, c.route, "openai", c.stream, c.heartbeats))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -144,7 +188,7 @@ func (c activityCall) settle(t *testing.T, allowed string) (settled map[string]a
 		authorized.Data["settlement_activity"] = json.RawMessage(allowed)
 	}
 	var noted sync.Mutex
-	settles := 0
+	heartbeats, settles := 0, 0
 	router := withoutNetwork(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		noted.Lock()
@@ -152,6 +196,9 @@ func (c activityCall) settle(t *testing.T, allowed string) (settled map[string]a
 		switch r.URL.Path {
 		case "/internal/gateway/authorize":
 			_ = json.NewEncoder(w).Encode(authorized)
+		case trustedrouter.HeartbeatPath:
+			heartbeats++
+			_, _ = w.Write(enclaveStageDFixture(t, "heartbeat_response_accepted.json"))
 		case "/internal/gateway/settle":
 			settles++
 			if strings.Contains(string(body), "private prompt") {
@@ -165,10 +212,14 @@ func (c activityCall) settle(t *testing.T, allowed string) (settled map[string]a
 				return
 			}
 			var sent struct {
+				Ticket   json.RawMessage            `json:"settlement_ticket"`
 				Terminal billingv1.TerminalEnvelope `json:"terminal"`
 			}
 			if err := json.Unmarshal(body, &sent); err != nil {
 				t.Error(err)
+			}
+			if string(sent.Ticket) != string(authorized.Data["settlement_ticket"]) {
+				t.Errorf("the settle's ticket is %s, and the request's was %s", sent.Ticket, authorized.Data["settlement_ticket"])
 			}
 			hash, err := billingv1.CanonicalHash(sent.Terminal)
 			if err != nil {
@@ -181,11 +232,17 @@ func (c activityCall) settle(t *testing.T, allowed string) (settled map[string]a
 			w.WriteHeader(500)
 		}
 	}))
+	gateway := trustedrouter.New("http://127.0.0.1:18080", "test", router)
+	signer, err := receipt.NewSigner()
+	if err != nil {
+		t.Fatal(err)
+	}
+	gateway.ConfigureStageDBoot(signer)
 	served, client := net.Pipe()
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		serveOne(t.Context(), served, auth.New(nil), inTime{}, nil, nil, trustedrouter.New("http://127.0.0.1:18080", "test", router), nil)
+		serveOne(t.Context(), served, auth.New(nil), c.provider, nil, nil, gateway, nil)
 	}()
 	if _, err := fmt.Fprintf(client, "POST %s HTTP/1.1\r\nHost: api.example\r\nConnection: close\r\nAuthorization: Bearer key\r\nContent-Type: application/json\r\n"+
 		"X-Title: Example App\r\nHTTP-Referer: https://app.example/chat?of=1\r\nX-OpenRouter-Categories: cli-agent, chat\r\nX-Session-Id: session-7\r\n"+
@@ -197,16 +254,24 @@ func (c activityCall) settle(t *testing.T, allowed string) (settled map[string]a
 	if err != nil {
 		t.Fatal(err)
 	}
-	reply, err := io.ReadAll(response.Body)
-	if err != nil {
+	var reply []byte
+	for lines := bufio.NewReader(response.Body); err == nil; {
+		var line []byte
+		line, err = lines.ReadBytes('\n')
+		reply = append(reply, line...)
+		if c.slowly {
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	if err != io.EOF {
 		t.Fatal(err)
 	}
 	_ = client.Close()
 	<-done
 	noted.Lock()
 	defer noted.Unlock()
-	if response.StatusCode != 200 || settles != 1 {
-		t.Fatalf("status %d, %d settles: %s", response.StatusCode, settles, reply)
+	if response.StatusCode != 200 || settles != 1 || (heartbeats > 0) != (c.heartbeats && c.route != "messages") {
+		t.Fatalf("status %d, %d heartbeats, %d settles: %s", response.StatusCode, heartbeats, settles, reply)
 	}
 	return settled, response.Header.Get("X-Request-Id")
 }

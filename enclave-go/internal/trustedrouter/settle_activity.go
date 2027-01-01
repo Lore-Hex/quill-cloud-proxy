@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -20,9 +21,9 @@ import (
 // that it is read (Authorization.SettlementActivity): a control plane that
 // doesn't know it refuses the settle.
 //
-// A fault in any of it refuses the whole settle, which then goes on the older
-// wire. So what breaks a rule of the reader's is left out here. The rules are
-// quill-router's services/settle_activity.py.
+// A fault in any of it refuses the whole settle, which is then sent again without
+// it (dropActivity). So what breaks a rule of the reader's is left out here. The
+// rules are quill-router's services/settle_activity.py.
 type settleActivity struct {
 	V                int            `json:"v"`
 	App              string         `json:"app"`
@@ -50,23 +51,22 @@ func settleActivityOf(ctx context.Context, usage Usage) *settleActivity {
 	if usage.FirstTokenSeconds > 0 {
 		said.FirstTokenMS = activityMilliseconds(usage.FirstTokenSeconds)
 	}
-	if reason := strings.TrimSpace(usage.FinishReason); activityFinishReason.MatchString(reason) {
+	if reason := trimmed(usage.FinishReason); activityFinishReason.MatchString(reason) {
 		said.FinishReason = reason
 	} else if reason != "" {
 		said.FinishReason = "unknown" // a provider's own words, and no "stop"
 	}
-	// The reader takes the space off a text's ends before it looks at it.
-	app := strings.TrimSpace(usage.App)
+	app := trimmed(usage.App)
 	if app != "" && !strings.EqualFold(app, trustedSyntheticApp) && attributable(qtypes.OpenAIChatRequest{App: app}) {
 		said.App = app
 	}
-	if user := strings.TrimSpace(usage.User); attributable(qtypes.OpenAIChatRequest{User: user}) {
+	if user := trimmed(usage.User); attributable(qtypes.OpenAIChatRequest{User: user}) {
 		said.User = user
 	}
-	if session := strings.TrimSpace(usage.SessionID); attributable(qtypes.OpenAIChatRequest{SessionID: session}) {
+	if session := trimmed(usage.SessionID); attributable(qtypes.OpenAIChatRequest{SessionID: session}) {
 		said.SessionID = session
 	}
-	if referer := strings.TrimSpace(usage.HTTPReferer); attributable(qtypes.OpenAIChatRequest{HTTPReferer: referer}) && plainHost(referer) {
+	if referer := trimmed(usage.HTTPReferer); attributable(qtypes.OpenAIChatRequest{HTTPReferer: referer}) && plainHost(referer) {
 		said.HTTPReferer = referer
 	}
 	if attributable(qtypes.OpenAIChatRequest{AppCategories: usage.AppCategories}) {
@@ -82,10 +82,18 @@ func settleActivityOf(ctx context.Context, usage Usage) *settleActivity {
 // was held to before it was authorized too.
 func attributable(said qtypes.OpenAIChatRequest) bool { return said.ValidateAttribution() == nil }
 
-// plainHost leaves out the addresses that url.Parse takes and the reader's parser
-// does not: a port past the last one, and a host with a letter that Unicode
-// counts as another form of a sign with a meaning there. Of the hosts with a
-// letter outside ASCII it takes none, which costs a true one its address alone.
+// trimmed takes the space off a text's ends as the reader does before it looks at
+// it. Its language counts four separators as space that Go does not.
+func trimmed(text string) string {
+	return strings.TrimFunc(text, func(r rune) bool { return unicode.IsSpace(r) || r >= 0x1c && r <= 0x1f })
+}
+
+var plainName = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+
+// plainHost takes the addresses whose host is a plain name or an IP address, with
+// a port that exists. url.Parse takes more, and what the reader's parser makes of
+// the rest differs: brackets in a name, zones, letters that Unicode counts as
+// another form of a sign. A true host in such letters loses its address alone.
 func plainHost(address string) bool {
 	parsed, err := url.Parse(address)
 	if err != nil {
@@ -96,18 +104,26 @@ func plainHost(address string) bool {
 			return false
 		}
 	}
-	return !strings.ContainsFunc(parsed.Host, func(r rune) bool { return r > unicode.MaxASCII })
+	host := parsed.Hostname()
+	if strings.HasPrefix(parsed.Host, "[") {
+		ip, err := netip.ParseAddr(host)
+		return err == nil && ip.Zone() == ""
+	}
+	return plainName.MatchString(host)
 }
 
 // activityMilliseconds is a whole number from 1 to a day's.
 func activityMilliseconds(seconds float64) int64 {
+	if !(seconds > 0) { // also what is no number
+		return 1
+	}
 	return int64(math.RoundToEven(min(max(seconds*1000, 1), 86_400_000)))
 }
 
 // saysSynthetic reads the mark of our own monitor's requests as the control
 // plane reads it on the older wire (storage_models.is_synthetic_metadata).
 func saysSynthetic(metadata map[string]any) bool {
-	switch strings.ToLower(strings.TrimSpace(fmt.Sprint(metadata["trustedrouter_synthetic"]))) {
+	switch strings.ToLower(trimmed(fmt.Sprint(metadata["trustedrouter_synthetic"]))) {
 	case "1", "true", "yes", "on":
 		return true
 	}

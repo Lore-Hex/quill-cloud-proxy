@@ -2624,6 +2624,11 @@ func serveStreaming(
 	settlementContext := ctx
 	chargeAuth := authorization
 	var paidPeanut *trustedrouter.SettleResult
+	// A stream's times are taken once: as its answer ends, and before its last
+	// event goes out where that event waits for the settle without a ticket.
+	streamTook := sync.OnceValues(func() (elapsed, firstToken float64) {
+		return maxDurationSeconds(time.Since(requestStarted), 0.001), statsW.FirstWriteSeconds(requestStarted)
+	})
 	settleStream := func(settleCtx context.Context, result adapter.StreamResult) (*trustedrouter.SettleResult, trustedrouter.Usage, error) {
 		inputTokens, outputTokens, usageEstimated := tokensForSettlement(
 			result, trustedrouter.EstimateInputTokens(req),
@@ -2631,11 +2636,11 @@ func serveStreaming(
 			selectedRoute.Model(req.Model, authorization),
 			req, authorization, selectedRoute.Endpoint("", authorization),
 		)
+		elapsed, firstToken := streamTook()
 		usage := trustedrouter.Usage{
 			RequestID: requestID, InputTokens: inputTokens, OutputTokens: outputTokens,
-			ElapsedSeconds:    maxDurationSeconds(time.Since(requestStarted), 0.001),
-			FirstTokenSeconds: statsW.FirstWriteSeconds(requestStarted),
-			UsageEstimated:    usageEstimated, FinishReason: result.FinishReason,
+			ElapsedSeconds: elapsed, FirstTokenSeconds: firstToken,
+			UsageEstimated: usageEstimated, FinishReason: result.FinishReason,
 			Streamed: true, RouteType: routeType,
 			SelectedModel:    selectedRoute.Model(req.Model, authorization),
 			SelectedEndpoint: selectedRoute.Endpoint("", authorization),
@@ -2698,11 +2703,13 @@ func serveStreaming(
 				// Never refund after attempting settlement, even if Emit fails.
 				settledBeforeTerminal = true
 				stageDController.stopCadence()
+				elapsed, firstToken := streamTook()
 				usage := stageDController.terminalUsage(
 					terminal, requestID, routeType,
 					selectedRoute.Model(req.Model, authorization), req,
-					statsW.FirstWriteSeconds(requestStarted),
+					firstToken,
 				)
+				usage.ElapsedSeconds = elapsed
 				settleCtx, settleCancel := context.WithTimeout(settlementContext, stageDConfig.settleBeforeTerminal)
 				settlement, settleErr := settleAndBroadcast(
 					settleCtx, trGateway, authorization, secretCache, usage, req,
@@ -2786,6 +2793,7 @@ func serveStreaming(
 			var saved adapter.StreamTerminal
 			stageDControl.BeforeTerminal = func(terminal adapter.StreamTerminal) error {
 				stageDController.stopCadence()
+				streamTook()
 				metadataCreated = terminal.Created
 				saved = terminal
 				return terminal.Emit()
@@ -2798,6 +2806,9 @@ func serveStreaming(
 		} else {
 			stageDControl = &adapter.StreamControl{BeforeTerminal: func(terminal adapter.StreamTerminal) error {
 				metadataCreated = terminal.Created
+				if chatIncludeUsage(req) {
+					streamTook()
+				}
 				return terminal.Emit()
 			}}
 		}
@@ -2810,6 +2821,7 @@ func serveStreaming(
 					return nil, err
 				}
 			}
+			streamTook()
 			deliveredOutput = true
 			settledBeforeTerminal = true
 			settlementContext = context.WithoutCancel(ctx)

@@ -1,11 +1,11 @@
 package trustedrouter
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
-	"maps"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -51,7 +51,7 @@ func TestSettleActivityWords(t *testing.T) {
 		"least": {t.Context(), Usage{}, `{"v":1,"app":"attested-gateway","finish_reason":"stop","elapsed_ms":1}`},
 	} {
 		got, err := json.Marshal(settleActivityOf(tc.ctx, tc.usage))
-		if err != nil || string(got) != tc.want {
+		if err != nil || !reflect.DeepEqual(activityWords(t, got), activityWords(t, []byte(tc.want))) {
 			t.Errorf("%s: %s, %v, want %s", name, got, err, tc.want)
 		}
 	}
@@ -73,10 +73,13 @@ func TestSettleActivityKeepsToTheReadersRules(t *testing.T) {
 		{"no app", func(u *Usage) { u.App = "" }, "app", "attested-gateway"},
 		{"blank app", func(u *Usage) { u.App = " \t\u00a0" }, "app", "attested-gateway"},
 		{"app in space", func(u *Usage) { u.App = " \u2003An App\r\n" }, "app", "An App"},
+		{"app between separators", func(u *Usage) { u.App = "\x1c\x1dAn\x1fApp\x1e\x1f" }, "app", "An\x1fApp"},
+		{"app of separators", func(u *Usage) { u.App = "\x1c\x1f" }, "app", "attested-gateway"},
 		{"our monitor's name", func(u *Usage) { u.App = " trustedrouter SYNTHETIC\u00a0" }, "app", "attested-gateway"},
 		{"no finish reason", func(u *Usage) { u.FinishReason = "" }, "finish_reason", "stop"},
 		{"blank finish reason", func(u *Usage) { u.FinishReason = " " }, "finish_reason", "stop"},
 		{"finish reason in space", func(u *Usage) { u.FinishReason = " length " }, "finish_reason", "length"},
+		{"finish reason between separators", func(u *Usage) { u.FinishReason = "\x1clength\x1f" }, "finish_reason", "length"},
 		{"longest finish reason", func(u *Usage) { u.FinishReason = strings.Repeat("~", 64) }, "finish_reason", strings.Repeat("~", 64)},
 		{"too long a finish reason", func(u *Usage) { u.FinishReason = strings.Repeat("a", 65) }, "finish_reason", "unknown"},
 		{"finish reason in words", func(u *Usage) { u.FinishReason = "it is over" }, "finish_reason", "unknown"},
@@ -88,27 +91,41 @@ func TestSettleActivityKeepsToTheReadersRules(t *testing.T) {
 		{"a half is even", func(u *Usage) { u.ElapsedSeconds = 0.0625 }, "elapsed_ms", 62.0},
 		{"a day", func(u *Usage) { u.ElapsedSeconds = 86_400 }, "elapsed_ms", 86_400_000.0},
 		{"more than a day", func(u *Usage) { u.ElapsedSeconds = 86_400.001 }, "elapsed_ms", 86_400_000.0},
+		{"no number", func(u *Usage) { u.ElapsedSeconds = math.NaN() }, "elapsed_ms", 1.0},
 		{"no end of time", func(u *Usage) { u.ElapsedSeconds = math.Inf(1) }, "elapsed_ms", 86_400_000.0},
+		{"a first token at no number", func(u *Usage) { u.FirstTokenSeconds = math.NaN() }, "first_token_ms", nil},
 		{"no first token", func(u *Usage) { u.FirstTokenSeconds = 0 }, "first_token_ms", nil},
 		{"a first token before the start", func(u *Usage) { u.FirstTokenSeconds = -1 }, "first_token_ms", nil},
 		{"a first token at once", func(u *Usage) { u.FirstTokenSeconds = 0.0001 }, "first_token_ms", 1.0},
 		{"longest user", func(u *Usage) { u.User = wide(256) }, "user", wide(256)},
 		{"too long a user", func(u *Usage) { u.User = wide(257) }, "user", nil},
 		{"user in space", func(u *Usage) { u.User = "\vu 1 " }, "user", "u 1"},
+		{"user between separators", func(u *Usage) { u.User = "\x1cu\x1f" }, "user", "u"},
 		{"blank user", func(u *Usage) { u.User = "  " }, "user", nil},
 		{"longest session", func(u *Usage) { u.SessionID = wide(256) }, "session_id", wide(256)},
 		{"too long a session", func(u *Usage) { u.SessionID = wide(257) }, "session_id", nil},
 		{"session in space", func(u *Usage) { u.SessionID = " s 1\n" }, "session_id", "s 1"},
+		{"session between separators", func(u *Usage) { u.SessionID = "\x1cs\x1f" }, "session_id", "s"},
 		{"longest address", func(u *Usage) { u.HTTPReferer = address(2048) }, "http_referer", address(2048)},
 		{"too long an address", func(u *Usage) { u.HTTPReferer = address(2049) }, "http_referer", nil},
 		{"address in space", func(u *Usage) { u.HTTPReferer = " http://a.example " }, "http_referer", "http://a.example"},
 		{"an address by its space alone", func(u *Usage) { u.HTTPReferer = "https://private-text@ " }, "http_referer", nil},
+		{"address between separators", func(u *Usage) { u.HTTPReferer = "\x1chttp://a.example\x1f" }, "http_referer", "http://a.example"},
 		{"no address", func(u *Usage) { u.HTTPReferer = "private text" }, "http_referer", nil},
 		{"another scheme's", func(u *Usage) { u.HTTPReferer = "android-app://a.example" }, "http_referer", nil},
 		{"no host", func(u *Usage) { u.HTTPReferer = "https:///private" }, "http_referer", nil},
 		{"the last port", func(u *Usage) { u.HTTPReferer = "http://a.example:65535/a" }, "http_referer", "http://a.example:65535/a"},
 		{"a port past the last", func(u *Usage) { u.HTTPReferer = "http://a.example:65536/a" }, "http_referer", nil},
 		{"a port of no digits", func(u *Usage) { u.HTTPReferer = "http://a.example:/a" }, "http_referer", "http://a.example:/a"},
+		{"a name with every sign", func(u *Usage) { u.HTTPReferer = "http://A-1_b.example" }, "http_referer", "http://A-1_b.example"},
+		{"who asks in an address", func(u *Usage) { u.HTTPReferer = "http://a:b@a.example/" }, "http_referer", "http://a:b@a.example/"},
+		{"an IPv6 address", func(u *Usage) { u.HTTPReferer = "http://[2001:db8::1]:80/" }, "http_referer", "http://[2001:db8::1]:80/"},
+		{"an IPv4 address as IPv6", func(u *Usage) { u.HTTPReferer = "http://[::ffff:1.2.3.4]/" }, "http_referer", "http://[::ffff:1.2.3.4]/"},
+		{"a zone", func(u *Usage) { u.HTTPReferer = "http://[fe80::1%25en0]/" }, "http_referer", nil},
+		{"a zone with a space", func(u *Usage) { u.HTTPReferer = "http://[::1%25a%20b]/" }, "http_referer", nil},
+		{"an IPv4 address in brackets", func(u *Usage) { u.HTTPReferer = "http://[1.2.3.4]/" }, "http_referer", nil},
+		{"a name in brackets", func(u *Usage) { u.HTTPReferer = "http://[a.example]/" }, "http_referer", nil},
+		{"a bracket alone", func(u *Usage) { u.HTTPReferer = "http://a.example]/" }, "http_referer", nil},
 		{"another form of a sign", func(u *Usage) { u.HTTPReferer = "http://a.example\uff03b/a" }, "http_referer", nil},
 		{"a path not in ASCII", func(u *Usage) { u.HTTPReferer = "http://a.example/\u00fc?\uff03" }, "http_referer", "http://a.example/\u00fc?\uff03"},
 		{"a fragment that can't be read", func(u *Usage) { u.HTTPReferer = "http://a.example/?a#%zz" }, "http_referer", nil},
@@ -144,6 +161,7 @@ func TestSettleActivityOfARequestsContext(t *testing.T) {
 	}{
 		"both":             {activityContext(t), true, true},
 		"an id alone":      {WithRequestLogID(t.Context(), activityRequestID), true, false},
+		"a client alone":   {WithClientContext(t.Context(), &qtypes.ClientContext{V: 1, Source: "tr", SDK: "tr-py"}), false, true},
 		"no id's form":     {WithRequestLogID(t.Context(), "private"), false, false},
 		"no known library": {WithClientContext(t.Context(), &qtypes.ClientContext{V: 1, SDK: "private"}), false, false},
 		"an empty client":  {WithClientContext(t.Context(), &qtypes.ClientContext{}), false, false},
@@ -161,7 +179,7 @@ func TestSettleActivityOfOurMonitor(t *testing.T) {
 		mark any
 		want bool
 	}{
-		{true, true}, {"true", true}, {" TRUE ", true}, {"yes", true}, {"On", true}, {"1", true}, {1.0, true}, {1, true},
+		{true, true}, {"true", true}, {" TRUE ", true}, {"\x1cyes\x1f", true}, {"yes", true}, {"On", true}, {"1", true}, {1.0, true}, {1, true},
 		{false, false}, {"false", false}, {"", false}, {0.0, false}, {2.0, false}, {nil, false}, {"truely", false}, {[]any{true}, false},
 	} {
 		u := activityUsage()
@@ -180,6 +198,7 @@ func TestSettleActivityOfOurMonitor(t *testing.T) {
 // Every try of a settle sends the same bytes, whatever the later ones are told,
 // and nothing of the activity is logged or decides the charge.
 func TestSettleSendsItsActivityUnchangedOnEveryTry(t *testing.T) {
+	t.Setenv("TR_ASYNC_SETTLE_TICKET_PUBLIC_KEYS", fixtureKeyring)
 	synctest.Test(t, testSettleSendsItsActivityUnchangedOnEveryTry) // the waits between tries are of a test's clock
 }
 
@@ -225,10 +244,16 @@ func testSettleSendsItsActivityUnchangedOnEveryTry(t *testing.T) {
 			t.Fatalf("a later try sent\n%s\nafter\n%s", body, bodies[0])
 		}
 	}
-	if !strings.HasSuffix(bodies[0], `,"activity":`+wholeActivity+`}`) || strings.Contains(bodies[0], "private metadata") || strings.Contains(bodies[0], "private trace") {
+	var sent struct {
+		Activity json.RawMessage `json:"activity"`
+	}
+	if err := json.Unmarshal([]byte(bodies[0]), &sent); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(activityWords(t, sent.Activity), activityWords(t, []byte(wholeActivity))) || strings.Contains(bodies[0], "private metadata") || strings.Contains(bodies[0], "private trace") {
 		t.Fatalf("the settle is %s", bodies[0])
 	}
-	for _, word := range []string{"Example App", "Another App", "tool_calls", "user-7", "session-7", "app.example", "cli-agent", "tr-py", activityRequestID} {
+	for _, word := range []string{"Example App", "Another App", "tool_calls", "user-7", "session-7", "app.example", "cli-agent", "tr-py", activityRequestID, "private metadata", "private trace"} {
 		if strings.Contains(logged, word) {
 			t.Errorf("%q is logged: %s", word, logged)
 		}
@@ -238,9 +263,33 @@ func testSettleSendsItsActivityUnchangedOnEveryTry(t *testing.T) {
 	}
 }
 
-// Only the answer to the request's own authorize allows it, by a plain yes.
+// plainSettle is what a settle of the fixture's has said since before there was an
+// activity, to the byte: a router that doesn't know the word takes only this.
+func plainSettle(t *testing.T, a *Authorization) string {
+	t.Helper()
+	var snapshot bytes.Buffer
+	if err := json.Compact(&snapshot, a.BillingSnapshot); err != nil {
+		t.Fatal(err)
+	}
+	return `{"billing_snapshot":` + snapshot.String() + `,"settlement_ticket":"` + a.SettlementTicket + `",` +
+		`"raw_usage":{"input_tokens":1,"output_tokens":1,"cache_read_tokens":0,"cache_creation_tokens":0,"reasoning_tokens":0},"observed":{"typed":true,"usage_type":"Credits","authority":"local","route_type":"chat.completions","streamed":false,"service_tier":null,"app_markup":0,"custom_markup":0,"receipt_fee":0,"request_fee":0,"custom_model":false,"user_model":false,"tool_cost":false,"search_cost":false,"image_cost":false,"video_cost":false,"partner":false,"liberty":false,"native_batch":false,"fusion":false,"polyphemus":false,"private_tier_basis":false},` +
+		`"terminal":{"v":1,"authorization_id":"auth-v1","generation_id":"gen-c7a73498dd8a5d59a705f482070c9e56","workspace_id":"ws-v1","key_id":"key-v1","invocation_nonce":"nonce-v1","billing_authority":"local","journal_region":"us-central1","epoch":1,"selected_endpoint":"openai/billing-v1@openai/prepaid","snapshot_version":1,"snapshot_hash":"cb8feaf08da381f0d356dcd8ed4c6577f1d44a130e7f3b8029647fa3814872b4","usage":{"uncached_input_tokens":1,"total_prompt_tokens":1,"output_tokens":1,"cache_read_tokens":0,"cache_creation_tokens":0,"reasoning_tokens":0},"charge_micro":2,"terminal_kind":"settle","route_type":"chat.completions","streamed":false}}`
+}
+
+// Only the answer to the request's own authorize allows it, by a plain yes, and
+// not that of a request before it on the same client.
 func TestSettleSaysNothingUnlessItsAuthorizationAllowsIt(t *testing.T) {
-	for raw, want := range map[string]bool{"true": true, "false": false, "null": false, `"true"`: false, "1": false, "{}": false, "": false} {
+	t.Setenv("TR_ASYNC_SETTLE_TICKET_PUBLIC_KEYS", fixtureKeyring)
+	var sent []byte
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sent, _ = io.ReadAll(r.Body)
+		w.WriteHeader(202)
+		_, _ = w.Write(asyncFixture(t, "pending_v1"))
+	}))
+	defer server.Close()
+	c := fixtureClient()
+	c.baseURLs, c.httpc = []string{server.URL}, server.Client()
+	for _, allowed := range []string{"true", "", "true", "false", "null", `"true"`, "1", "{}", "true"} {
 		var fixture struct {
 			Response struct {
 				Data map[string]json.RawMessage `json:"data"`
@@ -249,8 +298,8 @@ func TestSettleSaysNothingUnlessItsAuthorizationAllowsIt(t *testing.T) {
 		if err := json.Unmarshal(asyncFixture(t, "authorize_v1_builder"), &fixture); err != nil {
 			t.Fatal(err)
 		}
-		if raw != "" {
-			fixture.Response.Data["settlement_activity"] = json.RawMessage(raw)
+		if allowed != "" {
+			fixture.Response.Data["settlement_activity"] = json.RawMessage(allowed)
 		}
 		answer, err := json.Marshal(fixture.Response.Data)
 		if err != nil {
@@ -258,33 +307,102 @@ func TestSettleSaysNothingUnlessItsAuthorizationAllowsIt(t *testing.T) {
 		}
 		a := fixtureAuthorization(t, true)
 		if err := json.Unmarshal(answer, a); err != nil {
-			t.Fatalf("%s: %v", raw, err)
+			t.Fatalf("%s: %v", allowed, err)
 		}
-		c := bindFixture(t, a)
-		var sent []byte
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			sent, _ = io.ReadAll(r.Body)
-			w.WriteHeader(202)
-			_, _ = w.Write(asyncFixture(t, "pending_v1"))
-		}))
-		c.baseURLs, c.httpc = []string{server.URL}, server.Client()
+		c.bindAsyncAuthorization(a, &qtypes.OpenAIChatRequest{}, "chat.completions")
 		a.pinControlPlaneEndpoint(0)
 		if _, err := c.Settle(activityContext(t), a, activityUsage()); err != nil {
-			t.Errorf("%q: %v", raw, err)
+			t.Errorf("%q: %v", allowed, err)
 		}
-		server.Close()
-		var members map[string]json.RawMessage
-		if err := json.Unmarshal(sent, &members); err != nil {
-			t.Fatal(err)
+		plain := plainSettle(t, a)
+		if allowed != "true" {
+			if string(sent) != plain {
+				t.Errorf("after %q the settle is\n%s\nwant\n%s", allowed, sent, plain)
+			}
+			continue
 		}
-		names := slices.Sorted(maps.Keys(members))
-		wanted := []string{"billing_snapshot", "observed", "raw_usage", "settlement_ticket", "terminal"}
-		if want {
-			wanted = append([]string{"activity"}, wanted...)
+		got, want := activityWords(t, sent), activityWords(t, []byte(plain))
+		want["activity"] = any(activityWords(t, []byte(wholeActivity)))
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("the settle is\n%v\nwant\n%v", got, want)
 		}
-		if !slices.Equal(names, wanted) {
-			t.Errorf("after %q the settle has %q", raw, names)
-		}
+	}
+}
+
+// A settle that is refused for its activity goes again without it, on the same
+// wire. Refused without one, it ends as it always has.
+func TestSettleRefusedForItsActivityIsSentWithoutIt(t *testing.T) {
+	t.Setenv("TR_ASYNC_SETTLE_TICKET_PUBLIC_KEYS", fixtureKeyring)
+	for _, tc := range []struct {
+		name    string
+		answers []int
+		modes   []string
+		with    int // the tries with the activity, the first ones
+		settled bool
+	}{
+		{"at once", []int{400, 202}, []string{"async-v1", "async-v1"}, 1, true},
+		{"at its last asynchronous try", []int{503, 503, 400, 200}, []string{"async-v1", "async-v1", "async-v1", "sync"}, 3, true},
+		{"when it is recorded at once", []int{503, 503, 503, 400, 200}, []string{"async-v1", "async-v1", "async-v1", "sync", "sync"}, 4, true},
+		{"at the last of all", []int{503, 503, 503, 503, 503, 400, 200}, []string{"async-v1", "async-v1", "async-v1", "sync", "sync", "sync", ""}, 6, true},
+		{"and without it too", []int{400, 400, 400, 400, 400}, []string{"async-v1", "async-v1", "async-v1", "sync", "sync"}, 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) { // the waits between tries are of a test's clock
+				var bodies, modes []string
+				a := fixtureAuthorization(t, true)
+				a.SettlementActivity = true
+				c := bindFixture(t, a)
+				c.baseURLs = []string{"http://router.invalid"}
+				c.httpc = &http.Client{Transport: asyncRoundTripper(func(r *http.Request) (*http.Response, error) {
+					raw, _ := io.ReadAll(r.Body)
+					bodies, modes = append(bodies, string(raw)), append(modes, r.Header.Get(asyncSettlementHeader))
+					answer := httptest.NewRecorder()
+					status := tc.answers[min(len(modes), len(tc.answers))-1]
+					answer.WriteHeader(status)
+					switch {
+					case status == 202:
+						_, _ = answer.Write(asyncFixture(t, "pending_v1"))
+					case status == 200 && modes[len(modes)-1] == "sync":
+						_, _ = answer.Write(asyncFixture(t, "snapshot_sync_v1"))
+					case status == 200:
+						_, _ = io.WriteString(answer, `{"data":{"settled":true,"cost_microdollars":2}}`)
+					default:
+						_, _ = io.WriteString(answer, `{"error":{"message":"refused"}}`)
+					}
+					return answer.Result(), nil
+				})}
+				a.pinControlPlaneEndpoint(0)
+				var result *SettleResult
+				var err error
+				logged := captureAsyncLogs(t, func() {
+					if result, err = c.Settle(activityContext(t), a, activityUsage()); err != nil && !tc.settled {
+						_, err = c.Settle(activityContext(t), a, activityUsage()) // as the queue of retries does
+					}
+				})
+				if (err == nil && result != nil && result.CostMicrodollars == 2) != tc.settled {
+					t.Fatalf("it ended with %+v, %v", result, err)
+				}
+				if !slices.Equal(modes, tc.modes) {
+					t.Fatalf("the tries were %q", modes)
+				}
+				plain := plainSettle(t, a)
+				for i, body := range bodies {
+					switch {
+					case modes[i] == "":
+						if strings.Contains(body, `"activity"`) {
+							t.Errorf("the older wire's settle has an activity: %s", body)
+						}
+					case i < tc.with && (body != bodies[0] || !strings.Contains(body, `"activity":{`)):
+						t.Errorf("try %d is\n%s", i, body)
+					case i >= tc.with && body != plain:
+						t.Errorf("try %d is\n%s\nwant\n%s", i, body, plain)
+					}
+				}
+				if strings.Count(logged, `event="activity_refused"`) != 1 {
+					t.Errorf("the log is %s", logged)
+				}
+			})
+		})
 	}
 }
 
@@ -294,8 +412,13 @@ func activityMembers(t *testing.T, said *settleActivity) (members map[string]any
 	if err != nil {
 		t.Fatal(err)
 	}
+	return activityWords(t, raw)
+}
+
+func activityWords(t *testing.T, raw []byte) (members map[string]any) {
+	t.Helper()
 	if err := json.Unmarshal(raw, &members); err != nil {
-		t.Fatal(err)
+		t.Fatalf("%s: %v", raw, err)
 	}
 	return members
 }
