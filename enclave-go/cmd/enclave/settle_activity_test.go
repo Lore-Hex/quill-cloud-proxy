@@ -221,8 +221,16 @@ func (p inTime) InvokeStreaming(_ context.Context, _ *types.OpenAIChatRequest, _
 func (c activityCall) settle(t *testing.T, allowed string) (settled map[string]any, requestID string) {
 	t.Helper()
 	t.Setenv("QUILL_USAGE_HEARTBEAT", map[bool]string{true: "on", false: "off"}[c.heartbeats])
-	t.Setenv("QUILL_TERMINATE_AT_CAP", "off")
-	t.Setenv("TR_ASYNC_SETTLE_NEGOTIATE", "on")
+	for name, value := range map[string]string{
+		"QUILL_TERMINATE_AT_CAP": "off", "TR_ASYNC_SETTLE_NEGOTIATE": "on",
+		// Words are held back for a moment, as in production.
+		"TR_SSE_BATCH_MS": "40", "TR_SSE_BATCH_MAX_BYTES": "4096",
+		// The rest as the code has it, whatever the machine says.
+		"QUILL_SETTLE_BEFORE_TERMINAL_MS": "", "QUILL_HEARTBEAT_BUDGET_MS": "", "QUILL_FIRST_BYTE_TIMEOUT_SECONDS": "",
+		"QUILL_FINAL_FIRST_BYTE_TIMEOUT_SECONDS": "", "TR_REQUEST_METADATA_ENFORCEMENT": "",
+	} {
+		t.Setenv(name, value)
+	}
 	resetProviderCircuitsForTest(t, time.Now)
 	raw, err := json.Marshal(asyncAuthorizeResponse(t, c.route, "openai", c.stream, c.heartbeats))
 	if err != nil {

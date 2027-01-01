@@ -256,6 +256,12 @@ func testSettleSendsItsActivityUnchangedOnEveryTry(t *testing.T) {
 	if !reflect.DeepEqual(activityWords(t, sent.Activity), activityWords(t, []byte(wholeActivity))) || strings.Contains(bodies[0], "private metadata") || strings.Contains(bodies[0], "private trace") {
 		t.Fatalf("the settle is %s", bodies[0])
 	}
+	logsNothingOfIt(t, logged)
+}
+
+// logsNothingOfIt is for the log of a settle whose facts are activityUsage's.
+func logsNothingOfIt(t *testing.T, logged string) {
+	t.Helper()
 	for _, word := range []string{"Example App", "Another App", "tool_calls", "user-7", "session-7", "app.example", "cli-agent", "tr-py", activityRequestID, "private metadata", "private trace"} {
 		if strings.Contains(logged, word) {
 			t.Errorf("%q is logged: %s", word, logged)
@@ -317,9 +323,11 @@ func TestSettleSaysNothingUnlessItsAuthorizationAllowsIt(t *testing.T) {
 		c.bindAsyncAuthorization(a, &qtypes.OpenAIChatRequest{}, "chat.completions")
 		a.pinControlPlaneEndpoint(0)
 		settles = nil
-		if _, err := c.Settle(activityContext(t), a, activityUsage()); err != nil {
-			t.Errorf("%q: %v", allowed, err)
-		}
+		logsNothingOfIt(t, captureAsyncLogs(t, func() {
+			if _, err := c.Settle(activityContext(t), a, activityUsage()); err != nil {
+				t.Errorf("%q: %v", allowed, err)
+			}
+		}))
 		if len(settles) != 1 {
 			t.Fatalf("after %q there are %d settles", allowed, len(settles))
 		}
@@ -408,13 +416,14 @@ func TestSettleRefusedForItsActivityIsSentWithoutIt(t *testing.T) {
 					t.Fatalf("the tries were %q", modes)
 				}
 				plain := plainSettle(t, a)
+				whole := any(activityWords(t, []byte(wholeActivity)))
 				for i, body := range bodies {
 					switch {
 					case modes[i] == "":
-						if strings.Contains(body, `"activity"`) {
-							t.Errorf("the older wire's settle has an activity: %s", body)
+						if older := olderSettle(t); body != older {
+							t.Errorf("the older wire's settle is\n%s\nwant\n%s", body, older)
 						}
-					case i < tc.with && (body != bodies[0] || !strings.Contains(body, `"activity":{`)):
+					case i < tc.with && (body != bodies[0] || !reflect.DeepEqual(activityWords(t, []byte(body))["activity"], whole)):
 						t.Errorf("try %d is\n%s", i, body)
 					case i >= tc.with && body != plain:
 						t.Errorf("try %d is\n%s\nwant\n%s", i, body, plain)
@@ -423,8 +432,83 @@ func TestSettleRefusedForItsActivityIsSentWithoutIt(t *testing.T) {
 				if strings.Count(logged, `event="activity_refused"`) != 1 {
 					t.Errorf("the log is %s", logged)
 				}
+				logsNothingOfIt(t, logged)
 			})
 		})
+	}
+}
+
+// olderSettle is what the older wire says of the fixture's settle when its request
+// had no ticket.
+func olderSettle(t *testing.T) (sent string) {
+	t.Helper()
+	a := fixtureAuthorization(t, true)
+	c := fixtureClient() // and it stays without one: nothing binds it
+	c.baseURLs = []string{"http://router.invalid"}
+	c.httpc = &http.Client{Transport: asyncRoundTripper(func(r *http.Request) (*http.Response, error) {
+		raw, _ := io.ReadAll(r.Body)
+		if mode := r.Header.Get(asyncSettlementHeader); mode != "" || sent != "" {
+			t.Errorf("a settle without a ticket is sent as %q, after %q", mode, sent)
+		}
+		sent = string(raw)
+		answer := httptest.NewRecorder()
+		_, _ = io.WriteString(answer, `{"data":{"settled":true,"cost_microdollars":2}}`)
+		return answer.Result(), nil
+	})}
+	a.pinControlPlaneEndpoint(0)
+	if _, err := c.Settle(activityContext(t), a, activityUsage()); err != nil {
+		t.Error(err)
+	}
+	if !strings.Contains(sent, "user-7") {
+		t.Errorf("the older wire's settle says nobody: %s", sent)
+	}
+	return sent
+}
+
+// Any other answer is none to the activity: the settle goes on with it, and ends as
+// one without any does.
+func TestSettleKeepsItsActivityAfterAnyOtherAnswer(t *testing.T) {
+	t.Setenv("TR_ASYNC_SETTLE_TICKET_PUBLIC_KEYS", fixtureKeyring)
+	for _, status := range []int{401, 403, 404, 409, 413, 422, 429, 500, 503} {
+		var without []string
+		for _, allowed := range []bool{false, true} {
+			synctest.Test(t, func(t *testing.T) {
+				var tries []string
+				a := fixtureAuthorization(t, true)
+				if allowed {
+					a.SettlementActivity = true
+				}
+				c := bindFixture(t, a)
+				c.baseURLs = []string{"http://router.invalid"}
+				c.httpc = &http.Client{Transport: asyncRoundTripper(func(r *http.Request) (*http.Response, error) {
+					raw, _ := io.ReadAll(r.Body)
+					mode := r.Header.Get(asyncSettlementHeader)
+					tries = append(tries, mode)
+					if _, has := activityWords(t, raw)["activity"]; has != (allowed && mode != "") {
+						t.Errorf("after %d, try %d (%q) has an activity: %v", status, len(tries), mode, has)
+					}
+					answer := httptest.NewRecorder()
+					answer.WriteHeader(status)
+					_, _ = io.WriteString(answer, `{"error":{"message":"refused"}}`)
+					return answer.Result(), nil
+				})}
+				a.pinControlPlaneEndpoint(0)
+				logged := captureAsyncLogs(t, func() {
+					if _, err := c.Settle(activityContext(t), a, activityUsage()); err == nil {
+						t.Errorf("a settle answered with %d is no error", status)
+					}
+				})
+				if strings.Contains(logged, "activity_refused") || len(tries) < 2 {
+					t.Errorf("after %d the tries were %q, the log %s", status, tries, logged)
+				}
+				logsNothingOfIt(t, logged)
+				if !allowed {
+					without = tries
+				} else if !slices.Equal(tries, without) {
+					t.Errorf("after %d the tries were %q, and without an activity %q", status, tries, without)
+				}
+			})
+		}
 	}
 }
 
