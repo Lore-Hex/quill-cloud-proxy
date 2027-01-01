@@ -1000,6 +1000,12 @@ type Usage struct {
 	// InputReported is true when only the output of an estimated usage is an
 	// estimate, and the input is the provider's count. Enclave-local, never sent.
 	InputReported bool
+	// AnsweredSeconds and AnsweredFirstTokenSeconds are the times that an async
+	// settle says of a stream. ElapsedSeconds and FirstTokenSeconds are those of
+	// any settle on the older wire, also of one that an async settle falls back
+	// to, and are said of a stream where the first is 0. Enclave-local.
+	AnsweredSeconds           float64
+	AnsweredFirstTokenSeconds float64
 }
 
 // RefundAttribution carries the same content-free request identifiers as a

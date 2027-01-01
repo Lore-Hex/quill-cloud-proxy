@@ -42,14 +42,18 @@ type settleActivity struct {
 var activityFinishReason = regexp.MustCompile(`^[!-~]{1,64}$`)
 
 func settleActivityOf(ctx context.Context, usage Usage) *settleActivity {
+	elapsed, firstToken := usage.ElapsedSeconds, usage.FirstTokenSeconds
+	if usage.AnsweredSeconds > 0 {
+		elapsed, firstToken = usage.AnsweredSeconds, usage.AnsweredFirstTokenSeconds
+	}
 	said := &settleActivity{
 		V: 1, App: gatewayApp, FinishReason: "stop",
-		ElapsedMS:        activityMilliseconds(usage.ElapsedSeconds),
+		ElapsedMS:        activityMilliseconds(elapsed),
 		Synthetic:        saysSynthetic(usage.Metadata),
 		GatewayRequestID: requestLogIDFromContext(ctx),
 	}
-	if usage.FirstTokenSeconds > 0 {
-		said.FirstTokenMS = activityMilliseconds(usage.FirstTokenSeconds)
+	if firstToken > 0 {
+		said.FirstTokenMS = activityMilliseconds(firstToken)
 	}
 	if reason := trimmed(usage.FinishReason); activityFinishReason.MatchString(reason) {
 		said.FinishReason = reason

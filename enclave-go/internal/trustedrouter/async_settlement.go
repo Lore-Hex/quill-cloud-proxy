@@ -306,10 +306,11 @@ func (c *Client) tryAsyncSettlement(ctx context.Context, auth *Authorization, us
 }
 
 // dropActivity takes the activity out of a settle that was refused with it, for
-// every further try, and reports whether there was one. It is no part of the
-// charge or its hash, and it must not cost a request its settlement.
-func (a *asyncAuthorization) dropActivity() bool {
-	if a.plain == nil {
+// every further try, and reports whether it did. It is no part of the charge or
+// its hash, and it must not cost a request its settlement. The status says enough:
+// what the refusal's body holds, and whether it ever comes, decides nothing.
+func (a *asyncAuthorization) dropActivity(status int) bool {
+	if status != http.StatusBadRequest || a.plain == nil {
 		return false
 	}
 	a.frozen, a.plain = a.plain, nil
@@ -356,12 +357,12 @@ func (c *Client) snapshotSyncAttempt(ctx context.Context, endpoint int, raw []by
 	if resp.StatusCode >= 500 {
 		return nil, true, errors.New("server_error")
 	}
+	if auth.async.dropActivity(resp.StatusCode) {
+		return nil, true, errors.New("activity_refused")
+	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 65537))
 	if err != nil {
 		return nil, true, errors.New("network")
-	}
-	if resp.StatusCode == http.StatusBadRequest && auth.async.dropActivity() {
-		return nil, true, errors.New("activity_refused")
 	}
 	if resp.StatusCode != http.StatusOK || len(data) > 65536 {
 		return nil, false, errors.New("snapshot sync rejected")
@@ -427,12 +428,12 @@ func (c *Client) asyncSettlementAttempt(ctx context.Context, endpoint int, raw [
 		return nil, true, "network"
 	}
 	defer resp.Body.Close()
+	if auth.async.dropActivity(resp.StatusCode) {
+		return nil, true, "activity_refused"
+	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 65537))
 	if err != nil || len(data) > 65536 {
 		return nil, true, "unknown"
-	}
-	if resp.StatusCode == http.StatusBadRequest && auth.async.dropActivity() {
-		return nil, true, "activity_refused"
 	}
 	var reply struct {
 		Data struct {

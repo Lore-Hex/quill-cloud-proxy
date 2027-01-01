@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"testing/synctest"
 
 	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
@@ -139,8 +140,8 @@ func TestSettleActivityKeepsToTheReadersRules(t *testing.T) {
 			u := activityUsage()
 			tc.change(&u)
 			got := activityMembers(t, settleActivityOf(activityContext(t), u))
-			if !reflect.DeepEqual(got[tc.member], tc.want) {
-				t.Fatalf("%s is %v, want %v", tc.member, got[tc.member], tc.want)
+			if _, there := got[tc.member]; there != (tc.want != nil) || !reflect.DeepEqual(got[tc.member], tc.want) {
+				t.Fatalf("%s is %v (there: %t), want %v", tc.member, got[tc.member], there, tc.want)
 			}
 			// It changes nothing else.
 			want := activityMembers(t, settleActivityOf(activityContext(t), activityUsage()))
@@ -167,7 +168,9 @@ func TestSettleActivityOfARequestsContext(t *testing.T) {
 		"an empty client":  {WithClientContext(t.Context(), &qtypes.ClientContext{}), false, false},
 	} {
 		got := activityMembers(t, settleActivityOf(tc.ctx, activityUsage()))
-		if (got["gateway_request_id"] != nil) != tc.id || (got["client"] != nil) != tc.client {
+		_, id := got["gateway_request_id"]
+		_, client := got["client"]
+		if id != tc.id || client != tc.client {
 			t.Errorf("%s: %v", name, got)
 		}
 	}
@@ -280,15 +283,17 @@ func plainSettle(t *testing.T, a *Authorization) string {
 // not that of a request before it on the same client.
 func TestSettleSaysNothingUnlessItsAuthorizationAllowsIt(t *testing.T) {
 	t.Setenv("TR_ASYNC_SETTLE_TICKET_PUBLIC_KEYS", fixtureKeyring)
-	var sent []byte
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		sent, _ = io.ReadAll(r.Body)
-		w.WriteHeader(202)
-		_, _ = w.Write(asyncFixture(t, "pending_v1"))
-	}))
-	defer server.Close()
+	var settles [][]byte
 	c := fixtureClient()
-	c.baseURLs, c.httpc = []string{server.URL}, server.Client()
+	c.baseURLs = []string{"http://router.invalid"}
+	c.httpc = &http.Client{Transport: asyncRoundTripper(func(r *http.Request) (*http.Response, error) {
+		raw, _ := io.ReadAll(r.Body)
+		settles = append(settles, raw)
+		answer := httptest.NewRecorder()
+		answer.WriteHeader(202)
+		_, _ = answer.Write(asyncFixture(t, "pending_v1"))
+		return answer.Result(), nil
+	})}
 	for _, allowed := range []string{"true", "", "true", "false", "null", `"true"`, "1", "{}", "true"} {
 		var fixture struct {
 			Response struct {
@@ -311,10 +316,14 @@ func TestSettleSaysNothingUnlessItsAuthorizationAllowsIt(t *testing.T) {
 		}
 		c.bindAsyncAuthorization(a, &qtypes.OpenAIChatRequest{}, "chat.completions")
 		a.pinControlPlaneEndpoint(0)
+		settles = nil
 		if _, err := c.Settle(activityContext(t), a, activityUsage()); err != nil {
 			t.Errorf("%q: %v", allowed, err)
 		}
-		plain := plainSettle(t, a)
+		if len(settles) != 1 {
+			t.Fatalf("after %q there are %d settles", allowed, len(settles))
+		}
+		sent, plain := settles[0], plainSettle(t, a)
 		if allowed != "true" {
 			if string(sent) != plain {
 				t.Errorf("after %q the settle is\n%s\nwant\n%s", allowed, sent, plain)
@@ -339,12 +348,19 @@ func TestSettleRefusedForItsActivityIsSentWithoutIt(t *testing.T) {
 		modes   []string
 		with    int // the tries with the activity, the first ones
 		settled bool
+		refusal func() io.ReadCloser // nil: a short one
 	}{
-		{"at once", []int{400, 202}, []string{"async-v1", "async-v1"}, 1, true},
-		{"at its last asynchronous try", []int{503, 503, 400, 200}, []string{"async-v1", "async-v1", "async-v1", "sync"}, 3, true},
-		{"when it is recorded at once", []int{503, 503, 503, 400, 200}, []string{"async-v1", "async-v1", "async-v1", "sync", "sync"}, 4, true},
-		{"at the last of all", []int{503, 503, 503, 503, 503, 400, 200}, []string{"async-v1", "async-v1", "async-v1", "sync", "sync", "sync", ""}, 6, true},
-		{"and without it too", []int{400, 400, 400, 400, 400}, []string{"async-v1", "async-v1", "async-v1", "sync", "sync"}, 1, false},
+		{"at once", []int{400, 202}, []string{"async-v1", "async-v1"}, 1, true, nil},
+		{"at its last asynchronous try", []int{503, 503, 400, 200}, []string{"async-v1", "async-v1", "async-v1", "sync"}, 3, true, nil},
+		{"when it is recorded at once", []int{503, 503, 503, 400, 200}, []string{"async-v1", "async-v1", "async-v1", "sync", "sync"}, 4, true, nil},
+		{"at the last of all", []int{503, 503, 503, 503, 503, 400, 200}, []string{"async-v1", "async-v1", "async-v1", "sync", "sync", "sync", ""}, 6, true, nil},
+		{"and without it too", []int{400, 400, 400, 400, 400}, []string{"async-v1", "async-v1", "async-v1", "sync", "sync"}, 1, false, nil},
+		{"at once, at length", []int{400, 202}, []string{"async-v1", "async-v1"}, 1, true, longRefusal},
+		{"at once, in a broken answer", []int{400, 202}, []string{"async-v1", "async-v1"}, 1, true, brokenRefusal},
+		{"at once, in an answer without an end", []int{400, 202}, []string{"async-v1", "async-v1"}, 1, true, endlessRefusal},
+		{"when it is recorded at once, at length", []int{503, 503, 503, 400, 200}, []string{"async-v1", "async-v1", "async-v1", "sync", "sync"}, 4, true, longRefusal},
+		{"when it is recorded at once, in a broken answer", []int{503, 503, 503, 400, 200}, []string{"async-v1", "async-v1", "async-v1", "sync", "sync"}, 4, true, brokenRefusal},
+		{"when it is recorded at once, in an answer without an end", []int{503, 503, 503, 400, 200}, []string{"async-v1", "async-v1", "async-v1", "sync", "sync"}, 4, true, endlessRefusal},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) { // the waits between tries are of a test's clock
@@ -369,19 +385,25 @@ func TestSettleRefusedForItsActivityIsSentWithoutIt(t *testing.T) {
 					default:
 						_, _ = io.WriteString(answer, `{"error":{"message":"refused"}}`)
 					}
-					return answer.Result(), nil
+					response := answer.Result()
+					if status == 400 && tc.refusal != nil {
+						response.Body = tc.refusal()
+					}
+					return response, nil
 				})}
 				a.pinControlPlaneEndpoint(0)
-				var result *SettleResult
-				var err error
+				settle := func() {
+					result, err := c.Settle(activityContext(t), a, activityUsage())
+					if tc.settled && (err != nil || result == nil || result.CostMicrodollars != 2) || !tc.settled && (err == nil || result != nil) {
+						t.Errorf("it ended with %+v, %v", result, err)
+					}
+				}
 				logged := captureAsyncLogs(t, func() {
-					if result, err = c.Settle(activityContext(t), a, activityUsage()); err != nil && !tc.settled {
-						_, err = c.Settle(activityContext(t), a, activityUsage()) // as the queue of retries does
+					settle()
+					if !tc.settled { // and if it is asked for once more
+						settle()
 					}
 				})
-				if (err == nil && result != nil && result.CostMicrodollars == 2) != tc.settled {
-					t.Fatalf("it ended with %+v, %v", result, err)
-				}
 				if !slices.Equal(modes, tc.modes) {
 					t.Fatalf("the tries were %q", modes)
 				}
@@ -404,6 +426,20 @@ func TestSettleRefusedForItsActivityIsSentWithoutIt(t *testing.T) {
 			})
 		})
 	}
+}
+
+func longRefusal() io.ReadCloser {
+	return io.NopCloser(strings.NewReader(`{"error":"` + strings.Repeat("x", 65537) + `"}`))
+}
+
+func brokenRefusal() io.ReadCloser {
+	return io.NopCloser(io.MultiReader(strings.NewReader(`{"error":`), iotest.ErrReader(io.ErrUnexpectedEOF)))
+}
+
+// endlessRefusal never comes to its end: a read of it waits until it is closed.
+func endlessRefusal() io.ReadCloser {
+	read, _ := io.Pipe()
+	return read
 }
 
 func activityMembers(t *testing.T, said *settleActivity) (members map[string]any) {

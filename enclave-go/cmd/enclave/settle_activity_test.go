@@ -99,7 +99,9 @@ func TestSettleWithATicketSaysWhoAsked(t *testing.T) {
 }
 
 // A stream's times are those of its answer, whichever way it is settled: to the
-// last word, and not to the provider's goodbye or to what the gateway adds.
+// last word, and not to the provider's goodbye or to what the gateway adds. Only
+// a chat stream without heartbeats or a shown usage is timed to its [DONE] where
+// it is settled after it, and a settle with a ticket comes before.
 func TestSettleWithATicketTakesTheSameTimes(t *testing.T) {
 	const withUsage = `{"model":"openai/billing-v1","stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"private prompt"}]}`
 	for _, route := range []struct {
@@ -107,6 +109,7 @@ func TestSettleWithATicketTakesTheSameTimes(t *testing.T) {
 		slowly           bool // the client reads, so that the last event takes its time
 	}{
 		{"chat.completions", "/v1/chat/completions", `{"model":"openai/billing-v1","stream":true,"messages":[{"role":"user","content":"private prompt"}]}`, false},
+		{"chat.completions", "/v1/chat/completions", `{"model":"openai/billing-v1","stream":true,"messages":[{"role":"user","content":"private prompt"}]}`, true},
 		{"chat.completions", "/v1/chat/completions", withUsage, false},
 		{"chat.completions", "/v1/chat/completions", withUsage, true},
 		{"responses", "/v1/responses", `{"model":"openai/billing-v1","stream":true,"input":"private prompt"}`, false},
@@ -116,14 +119,22 @@ func TestSettleWithATicketTakesTheSameTimes(t *testing.T) {
 		for _, heartbeats := range []bool{false, true} {
 			for _, silent := range []bool{false, true} {
 				t.Run(fmt.Sprintf("%s/usage=%t/slowly=%t/heartbeats=%t/silent=%t", route.name, route.body == withUsage, route.slowly, heartbeats, silent), onTestClock(func(t *testing.T) {
-					call := activityCall{route: route.name, path: route.path, body: route.body, stream: true, heartbeats: heartbeats, slowly: route.slowly, provider: inTime{silent: silent}}
+					call := activityCall{route: route.name, path: route.path, body: route.body, stream: true, heartbeats: heartbeats, slowly: route.slowly, provider: inTime{silent: silent, burst: !silent}}
+					done := 0.0
+					if route.slowly && !heartbeats && route.name == "chat.completions" && route.body != withUsage {
+						done = 20 // the two lines of a [DONE], which the client takes 10 ms each for
+					}
 					older, _ := call.settle(t, "")
 					with, _ := call.settle(t, `true`)
 					said, _ := with["activity"].(map[string]any)
 					for _, name := range []string{"elapsed", "first_token"} {
 						seconds, there := older[name+"_seconds"].(float64)
 						milliseconds, too := said[name+"_ms"].(float64)
-						if there != too || math.Round(seconds*1000) != milliseconds {
+						after := 0.0
+						if name == "elapsed" {
+							after = done
+						}
+						if there != too || math.Round(seconds*1000) != milliseconds+after {
 							t.Errorf("%s is %v s on the older wire, and %v ms here", name, older[name+"_seconds"], said[name+"_ms"])
 						}
 					}
@@ -139,6 +150,36 @@ func TestSettleWithATicketTakesTheSameTimes(t *testing.T) {
 	}
 }
 
+// A settle with a ticket that ends on the older wire says there what it always
+// has, its times too, whether it might have said more or not.
+func TestSettleThatFallsBackIsAsItWas(t *testing.T) {
+	for _, heartbeats := range []bool{false, true} {
+		t.Run(fmt.Sprintf("heartbeats=%t", heartbeats), onTestClock(func(t *testing.T) {
+			call := activityCall{
+				route: "chat.completions", path: "/v1/chat/completions", stream: true, heartbeats: heartbeats, slowly: true,
+				body:     `{"model":"openai/billing-v1","stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"private prompt"}]}`,
+				provider: inTime{uncounted: true}, // what it used is an estimate, and no ticket's settle
+			}
+			plain, _ := call.settle(t, `null`)
+			with, _ := call.settle(t, `true`)
+			for _, settle := range []map[string]any{plain, with} {
+				if settle["settlement_ticket"] != nil || settle["usage_estimated"] != true {
+					t.Fatalf("it did not fall back: %v", settle)
+				}
+				// The provider lets go 700 ms after its last word.
+				if settle["elapsed_seconds"] != 2.2 || settle["first_token_seconds"] != 0.3 {
+					t.Errorf("it took %v s, and the first word came after %v", settle["elapsed_seconds"], settle["first_token_seconds"])
+				}
+				delete(settle, "request_id")
+				delete(settle, "gateway_request_id")
+			}
+			if !reflect.DeepEqual(with, plain) {
+				t.Fatalf("the settle is\n%v\nand was\n%v", with, plain)
+			}
+		}))
+	}
+}
+
 type activityCall struct {
 	route, path, body          string
 	stream, heartbeats, slowly bool
@@ -146,11 +187,22 @@ type activityCall struct {
 }
 
 // inTime streams its first words after 300 milliseconds and its end 1200 later,
-// and lets go of the connection 700 after that. A silent one has only the end.
-type inTime struct{ silent bool }
+// and lets go of the connection 700 after that. A silent one has only the end. One
+// with a burst has two more words right before it, of which the gateway holds one
+// back for a moment. An uncounted one doesn't say what it used.
+type inTime struct{ silent, burst, uncounted bool }
 
 func (p inTime) InvokeStreaming(_ context.Context, _ *types.OpenAIChatRequest, _ *types.AnthropicMessagesRequest, out io.Writer, _ ...llm.InvokeOptions) error {
-	first, end, _ := strings.Cut(openAICacheWire, "event: message_delta")
+	wire := openAICacheWire
+	if p.uncounted {
+		wire = cacheWire("", "Hello", "")
+	}
+	first, end, _ := strings.Cut(wire, "event: message_delta")
+	end = "event: message_delta" + end
+	if p.burst {
+		word := cacheEvent("content_block_delta", `,"index":0,"delta":{"type":"text_delta","text":" again"}`)
+		end = word + word + end
+	}
 	time.Sleep(300 * time.Millisecond)
 	if !p.silent {
 		if _, err := io.WriteString(out, first); err != nil {
@@ -158,7 +210,7 @@ func (p inTime) InvokeStreaming(_ context.Context, _ *types.OpenAIChatRequest, _
 		}
 	}
 	time.Sleep(1200 * time.Millisecond)
-	_, err := io.WriteString(out, "event: message_delta"+end)
+	_, err := io.WriteString(out, end)
 	time.Sleep(700 * time.Millisecond)
 	return err
 }
@@ -207,7 +259,7 @@ func (c activityCall) settle(t *testing.T, allowed string) (settled map[string]a
 			if err := json.Unmarshal(body, &settled); err != nil {
 				t.Error(err)
 			}
-			if allowed == "" {
+			if settled["settlement_ticket"] == nil {
 				_, _ = io.WriteString(w, `{"data":{"settled":true,"disposition":"finalized","cost_microdollars":347}}`)
 				return
 			}
