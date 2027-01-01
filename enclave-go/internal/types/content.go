@@ -66,7 +66,7 @@ func RequestInputModalities(req *OpenAIChatRequest) []string {
 	}
 	hasImage := false
 	for _, message := range req.Messages {
-		if ContentImageCount(message.Content) > 0 {
+		if ContentImageCount(message.Content) > 0 || (req.NativeContent && ClaudeImageCount(message.Content) > 0) {
 			hasImage = true
 			break
 		}

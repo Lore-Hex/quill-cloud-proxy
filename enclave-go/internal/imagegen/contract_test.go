@@ -8,6 +8,7 @@ import (
 	"errors"
 	"image"
 	"image/color"
+	"image/gif"
 	"image/jpeg"
 	"image/png"
 	"io"
@@ -991,6 +992,45 @@ func TestRiverflowReceiptUsesExactMicrodollars(t *testing.T) {
 		}
 		if !tt.ok && err == nil {
 			t.Fatalf("exactUSDMicrodollars(%q) accepted %d", tt.raw, got)
+		}
+	}
+}
+
+// A job that ends in a GIF, a whole one or one that breaks off, brought no picture
+// that may be charged for, whatever the provider calls it.
+func TestKreaResultThatIsAGIFIsNoPicture(t *testing.T) {
+	var whole bytes.Buffer
+	frame := image.NewPaletted(image.Rect(0, 0, 1024, 1024), color.Palette{color.Black, color.White})
+	if err := gif.EncodeAll(&whole, &gif.GIF{Image: []*image.Paletted{frame, frame}, Delay: []int{1, 1}}); err != nil {
+		t.Fatal(err)
+	}
+	broken := whole.Bytes()[:whole.Len()*3/4]
+	if first, format, err := image.Decode(bytes.NewReader(broken)); err != nil || format != "gif" || first.Bounds().Dx() != 1024 {
+		t.Fatalf("the broken one has no first frame: %q, %v", format, err)
+	}
+	for name, data := range map[string][]byte{"whole": whole.Bytes(), "broken": broken} {
+		for _, declared := range []string{"image/gif", "image/png"} {
+			t.Run(name+", "+declared, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					resolved, err := Parse([]byte(`{"model":"krea/krea-2-medium","prompt":"cat"}`))
+					if err != nil {
+						t.Fatal(err)
+					}
+					polled := 0
+					client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+						body := `{"job_id":"job-one","status":"queued"}`
+						if req.Method == http.MethodGet {
+							polled++
+							body = `{"job_id":"job-one","status":"completed","result":{"urls":["data:` + declared + `;base64,` + base64.StdEncoding.EncodeToString(data) + `"]}}`
+						}
+						return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header)}, nil
+					})}
+					result, err := NewRegistry(ProviderKeys{Krea: "krea-key"}, client).Generate(t.Context(), resolved, "", "krea-one")
+					if result != nil || err == nil || !strings.Contains(err.Error(), "load Krea result") || polled != 1 {
+						t.Errorf("result %v after %d polls, err = %v", result != nil, polled, err)
+					}
+				})
+			})
 		}
 	}
 }

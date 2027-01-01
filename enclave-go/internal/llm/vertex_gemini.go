@@ -127,16 +127,40 @@ func geminiPayload(
 	modelID string,
 	streamArgs bool,
 	signatureDelimiter string,
+) (payload map[string]any, err error) {
+	err = fetchedLast(ctx, body, modelID, func(ctx context.Context) error {
+		payload, err = prepareGemini(ctx, req, body, modelID, streamArgs, signatureDelimiter)
+		return err
+	})
+	return payload, err
+}
+
+// prepareGemini makes what the model is sent, with the pictures in it.
+func prepareGemini(
+	ctx context.Context,
+	req *qtypes.OpenAIChatRequest,
+	body *qtypes.AnthropicMessagesRequest,
+	modelID string,
+	streamArgs bool,
+	signatureDelimiter string,
 ) (map[string]any, error) {
 	if body != nil && body.NativeContent {
 		// The Messages shim retains Anthropic client tool blocks. Reuse the
 		// client-tool projection while keeping Gemini's image handling intact.
+		messages := make([]qtypes.AnthropicMessage, len(req.Messages))
+		for i, message := range req.Messages {
+			messages[i] = qtypes.AnthropicMessage{Role: message.Role, Content: message.Content}
+		}
+		history, err := claudeHistory(messages)
+		if err != nil {
+			return nil, err
+		}
 		copy := *req
-		copy.Messages = make([]qtypes.OpenAIChatMessage, 0, len(req.Messages))
-		for _, message := range req.Messages {
-			converted, ok := openAICompatibleToolMessages(qtypes.AnthropicMessage{Role: message.Role, Content: message.Content})
+		copy.Messages = make([]qtypes.OpenAIChatMessage, 0, len(history))
+		for _, message := range history {
+			converted, ok := openAICompatibleToolMessages(message)
 			if !ok {
-				copy.Messages = append(copy.Messages, message)
+				copy.Messages = append(copy.Messages, qtypes.OpenAIChatMessage{Role: message.Role, Content: message.Content})
 				continue
 			}
 			for _, chat := range converted {
@@ -495,11 +519,7 @@ func vertexGeminiTypedParts(ctx context.Context, parts []qtypes.ChatContentPart)
 }
 
 func vertexGeminiInlineData(ctx context.Context, rawURL string) (map[string]any, error) {
-	mediaType, data, err := loadImageBytes(ctx, rawURL)
-	if err != nil {
-		return nil, err
-	}
-	normalizedType, normalizedData, err := normalizeImageBytes(mediaType, data)
+	normalizedType, normalizedData, err := LoadNormalizedImage(ctx, rawURL)
 	if err != nil {
 		return nil, err
 	}
@@ -507,11 +527,6 @@ func vertexGeminiInlineData(ctx context.Context, rawURL string) (map[string]any,
 		"mimeType": normalizedType,
 		"data":     base64.StdEncoding.EncodeToString(normalizedData),
 	}, nil
-}
-
-func vertexGeminiImageModel(modelID string) bool {
-	modelID = strings.ToLower(modelID)
-	return strings.Contains(modelID, "image") || strings.TrimPrefix(modelID, "google/") == "gemini-nano-banana-3"
 }
 
 func vertexGeminiThinkingConfig(modelID string, req *qtypes.OpenAIChatRequest) (config map[string]any) {

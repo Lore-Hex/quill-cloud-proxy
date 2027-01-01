@@ -57,10 +57,17 @@ func newImageFetchRequest(ctx context.Context, rawURL string) (*http.Request, er
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Accept", "image/png,image/jpeg,image/webp")
+	accept := "image/png,image/jpeg,image/webp"
+	if takesGIFs(ctx) {
+		accept += ",image/gif"
+	}
+	req.Header.Set("Accept", accept)
 	req.Header.Set("User-Agent", "TrustedRouter-ImageFetcher/1.0 (+https://trustedrouter.com)")
 	return req, nil
 }
+
+// fetchesClaudePictures: this enclave fetches a picture itself.
+const fetchesClaudePictures = true
 
 func safeImageHTTPClient() *http.Client {
 	var base http.RoundTripper = &http.Transport{
@@ -79,6 +86,8 @@ func safeImageHTTPClient() *http.Client {
 			if req.URL.Scheme != "https" && req.URL.Scheme != "http" {
 				return errors.New("llm/image: unsupported redirect scheme")
 			}
+			// The address may be signed, so the host it leads to is not told of it.
+			req.Header.Del("Referer")
 			return nil
 		},
 	}

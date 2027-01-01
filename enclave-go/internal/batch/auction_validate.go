@@ -787,7 +787,7 @@ func validateAuctionTextOnlyObject(dec *json.Decoder, topLevel bool) *APIError {
 			return badRequest("invalid request body", "", "bad_request")
 		}
 		if strings.EqualFold(key, "type") {
-			if typeVal, ok := valTok.(string); ok && matchesAnyFold(typeVal, auctionForbiddenMediaTypes) {
+			if typeVal, ok := valTok.(string); ok && matchesAnyFold(strings.TrimSpace(typeVal), auctionForbiddenMediaTypes) {
 				return badRequest(
 					fmt.Sprintf("pool batches support text-only inputs; content type %q is not allowed", typeVal),
 					"",

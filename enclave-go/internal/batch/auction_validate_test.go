@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 )
 
 func TestAuctionPoolBlockValidForms(t *testing.T) {
@@ -956,6 +957,43 @@ func TestAuctionAdditionalForbiddenTopLevelKeys(t *testing.T) {
 			_, apiErr := parseCreate(makeBatch(tc.endpoint, tc.body), true)
 			if apiErr == nil || apiErr.Status != 400 || apiErr.Code != "unsupported_parameter" || apiErr.Param != tc.wantParam {
 				t.Fatalf("apiErr = %#v, want 400 unsupported_parameter param=%q", apiErr, tc.wantParam)
+			}
+		})
+	}
+}
+
+// Pool sells text, so what its check lets through must hold nothing that is read
+// as a picture later. The two read a block's type each for itself.
+func TestWhatPoolTakesForTextIsNoPicture(t *testing.T) {
+	t.Parallel()
+	const source = `"source":{"type":"base64","media_type":"image/png","data":"AAAA"}`
+	for block, taken := range map[string]bool{
+		`{"type":"image",` + source + `}`:                                                             false,
+		`{"type":"Image",` + source + `}`:                                                             false,
+		`{"type":"image ",` + source + `}`:                                                            false,
+		`{"type":" image",` + source + `}`:                                                            false,
+		`{"type":"image\n",` + source + `}`:                                                           false,
+		`{"type":"input_image "}`:                                                                     false,
+		`{"type":"\timage_url"}`:                                                                      false,
+		`{"type":" text ","text":"not a picture"}`:                                                    true,
+		`{"type":"image_url ","image_url":{"url":"data:image/png;base64,AAAA"}}`:                      false,
+		`{"type":"input_image ","image_url":"data:image/png;base64,AAAA"}`:                            false,
+		`{"type":"tool_result","tool_use_id":"a","content":[{"type":"image",` + source + `}]}`:        false,
+		`{"type":"tool_result","tool_use_id":"a","content":[{"type":"image ",` + source + `}]}`:       false,
+		`{"type":"tool_result","tool_use_id":"a","content":[{"type":"text","text":"not a picture"}]}`: true,
+	} {
+		t.Run(block, func(t *testing.T) {
+			t.Parallel()
+			_, apiErr := parseCreate([]byte(`{"endpoint":"/v1/messages","model":"professional","pool":{"max_price":"85%","finish_within":"2h"},"requests":[{"custom_id":"item-0","body":{"max_tokens":16,"messages":[{"role":"user","content":[`+block+`]}]}}]}`), true)
+			if (apiErr == nil) != taken {
+				t.Fatalf("taken = %t, want %t: %v", apiErr == nil, taken, apiErr)
+			}
+			var content any
+			if err := json.Unmarshal([]byte(`[`+block+`]`), &content); err != nil {
+				t.Fatal(err)
+			}
+			if pictures := types.ClaudeImageCount(content); taken && pictures != 0 {
+				t.Errorf("it is taken for text and has %d pictures", pictures)
 			}
 		})
 	}

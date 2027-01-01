@@ -428,6 +428,19 @@ func (c *Client) authorizeAuctionGrant(
 		run.recordFailed(err.StatusCode, err.Type)
 		return nil, err
 	}
+	if len(qtypes.RequestInputModalities(req)) != 0 {
+		// A grant is sold for text, and bounds what text can cost. No run of this
+		// request can succeed, and the grant has no part in that: "client_error"
+		// ends the request and leaves the grant to the others.
+		err := &ControlPlaneError{
+			Path:       "/internal/gateway/authorize",
+			StatusCode: http.StatusBadRequest,
+			Type:       "pool_grant_text_only",
+			Message:    "a pool grant covers text alone",
+		}
+		run.recordFailed(err.StatusCode, "client_error")
+		return nil, err
+	}
 	if !grant.Open && !ConfidentialOnly(ctx) {
 		err := &ControlPlaneError{
 			Path:       "/internal/gateway/authorize",

@@ -49,6 +49,9 @@ func imageFetchTrustedRouter() *trustedrouter.Client {
 	return imageFetchClient
 }
 
+// fetchesClaudePictures: only the router could fetch a picture for this enclave.
+const fetchesClaudePictures = false
+
 func fetchHTTPImage(ctx context.Context, rawURL string) (string, []byte, error) {
 	tr := imageFetchTrustedRouter()
 	if tr == nil || !tr.Enabled() {

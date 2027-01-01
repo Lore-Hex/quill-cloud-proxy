@@ -377,6 +377,26 @@ func TestAuctionWorkerC1OutcomeClassification(t *testing.T) {
 			wantItem1Ran:      true,
 		},
 		{
+			// So is one that the grant's own authorization refuses for its
+			// content: a picture.
+			name: "step2d_attempts_zero_unauthorized_client_input_400_is_final",
+			item0Fn: func(_ *manualDeadlineContext) (int, string, []byte, trustedrouter.AuctionGrantOutcome, error) {
+				return http.StatusBadRequest, "",
+					[]byte(`{"error":{"message":"a pool grant covers text alone","type":"invalid_request_error"}}`),
+					trustedrouter.AuctionGrantOutcome{
+						Failed:      true,
+						ErrorStatus: http.StatusBadRequest,
+						ErrorType:   "client_error",
+					}, nil
+			},
+			wantItem0Stored:   true,
+			wantDelivered:     2,
+			wantInputTokens:   10,
+			wantOutputTokens:  5,
+			wantOverloadCount: 0,
+			wantItem1Ran:      true,
+		},
+		{
 			// So is a run closed because the request could not be put into
 			// the route's form, here with the gateway's 501.
 			name: "step2e_attempts_zero_adapter_501_recorded_is_final",
