@@ -236,6 +236,7 @@ func (m *multiClient) InvokeStreaming(
 	if provider == "river" || isRiverChatEndpoint(option) {
 		client := m.direct["river"]
 		if provider != "river" || client == nil || req == nil || !riverChatID(option.UpstreamModel) ||
+			(option.UpstreamModel == riverBaseNative) != (option.Model == riverBaseModel) ||
 			option.Model == "" || (req.Model != "" && req.Model != option.Model) ||
 			option.EndpointID != option.Model+"@river/prepaid" ||
 			!strings.EqualFold(option.UsageType, "Credits") || option.ProviderAPIKey != "" {

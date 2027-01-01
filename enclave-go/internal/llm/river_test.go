@@ -17,6 +17,7 @@ import (
 )
 
 var riverAllowedIDs = []string{
+	riverBaseNative,
 	"GLM-5.3",
 	"Qwen/Qwen3.8-27B-FP8",
 	"Qwen/Qwen4-35B-A3B-FP8",
@@ -28,6 +29,108 @@ var riverAllowedIDs = []string{
 	"nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4",
 	"zai-org/GLM-5.3-Flash",
 	"zai-org/GLM-5.4",
+}
+
+func TestRiverBaseCompletion(t *testing.T) {
+	clients := newBootstrapDirectClients(map[string]string{"river": "fixture-river"})
+	if !approvedProviderHost("api.river.ai") {
+		if clients["river"] != nil {
+			t.Fatal("unexpected River client")
+		}
+		return
+	}
+	m := &multiClient{direct: clients}
+	opt := InvokeOptions{Provider: "river", Model: riverBaseModel, UpstreamModel: riverBaseNative,
+		EndpointID: riverBaseModel + "@river/prepaid", UsageType: "Credits"}
+	limit := 6
+	req := &qtypes.OpenAIChatRequest{Model: riverBaseModel, MaxTokens: &limit,
+		Messages: []qtypes.OpenAIChatMessage{{Role: "user", Content: "prefix\n  "}}}
+	body, err := adapter.ToAnthropic(req, riverBaseModel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The adapter must use the transformed body, not re-read the raw request.
+	req.Messages[0].Content = "original"
+	const header = `data: {"object":"text_completion","id":"one","model":"river/River-1-Base","choices":`
+	const first = header + `[{"index":0,"text":"a","logprobs":null,"finish_reason":null}]}` + "\n\n"
+	const last = header + `[{"index":0,"text":"b","matched_stop":null,"finish_reason":"length"}]}` + "\n\n"
+	const meter = header + `[],"usage":{"prompt_tokens":6,"completion_tokens":6,"total_tokens":12,"prompt_tokens_details":{"cached_tokens":2}}}` + "\n\n"
+	const done = "data: [DONE]\n\n"
+	stream := first + last + meter + done
+	prep, err := prepareOpenAICompatible(t.Context(), "river", riverBaseNative, riverBaseNative, req, body, openAICompatibleInvocationOptions{})
+	if err != nil || prep.Path != "/completions" {
+		t.Fatalf("prepare: %v, path %q", err, prep.Path)
+	}
+	calls := 0
+	clients["river"].httpc = &http.Client{Transport: byokRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		calls++
+		var wire map[string]any
+		if r.Method != "POST" || r.URL.String() != "https://api.river.ai/v1/completions" ||
+			r.Header.Get("Authorization") != "Bearer fixture-river" ||
+			json.NewDecoder(r.Body).Decode(&wire) != nil ||
+			!reflect.DeepEqual(wire, map[string]any{"model": riverBaseNative, "prompt": "prefix\n  ",
+				"max_tokens": float64(6), "stream": true, "stream_options": map[string]any{"include_usage": true}}) {
+			t.Fatalf("unexpected River completion request: %v", wire)
+		}
+		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(stream))}, nil
+	})}
+	for _, callerStream := range []bool{false, true} {
+		req.Stream = callerStream
+		var out bytes.Buffer
+		if err := m.InvokeStreaming(t.Context(), req, body, &out, opt); err != nil {
+			t.Fatal(err)
+		}
+		for _, want := range []string{`"text":"a"`, `"text":"b"`, `"input_tokens":6`, `"output_tokens":6`, `"cache_read_input_tokens":2`, "message_stop"} {
+			if !strings.Contains(out.String(), want) {
+				t.Fatalf("missing %q: %s", want, out.String())
+			}
+		}
+	}
+	if calls != 2 {
+		t.Fatal("expected one request in each client mode")
+	}
+	for _, bad := range []string{
+		first + last + done, first + last + meter, first + last + meter + meter + done,
+		first + last + strings.Replace(meter, "one", "two", 1) + done,
+		first + last + strings.Replace(meter, riverBaseNative, "GLM-5.3", 1) + done,
+		first + last + strings.Replace(meter, `"cached_tokens":2`, `"cached_tokens":7`, 1) + done,
+		first + last + strings.Replace(meter, `"total_tokens":12`, `"total_tokens":10`, 1) + done,
+		strings.Replace(first, `"text":"a"`, `"delta":{"content":"a"}`, 1) + last + meter + done,
+		strings.Replace(first, `"index":0`, `"index":1`, 1) + last + meter + done,
+	} {
+		stream = bad
+		var out bytes.Buffer
+		if err := m.InvokeStreaming(t.Context(), req, body, &out, opt); err == nil || strings.Contains(out.String(), "message_stop") {
+			t.Fatalf("accepted invalid stream %s", bad)
+		}
+	}
+	before := calls
+	for _, change := range []func(*qtypes.OpenAIChatRequest, *qtypes.AnthropicMessagesRequest, *InvokeOptions){
+		func(r *qtypes.OpenAIChatRequest, b *qtypes.AnthropicMessagesRequest, o *InvokeOptions) {
+			r.Tools = []any{"tool"}
+		},
+		func(r *qtypes.OpenAIChatRequest, b *qtypes.AnthropicMessagesRequest, o *InvokeOptions) {
+			b.System = "system"
+		},
+		func(r *qtypes.OpenAIChatRequest, b *qtypes.AnthropicMessagesRequest, o *InvokeOptions) {
+			b.Messages = append(b.Messages, b.Messages[0])
+		},
+		func(r *qtypes.OpenAIChatRequest, b *qtypes.AnthropicMessagesRequest, o *InvokeOptions) {
+			b.Messages = []qtypes.AnthropicMessage{{Role: "user", Content: []qtypes.ChatContentPart{{Type: "image_url"}}}}
+		},
+		func(r *qtypes.OpenAIChatRequest, b *qtypes.AnthropicMessagesRequest, o *InvokeOptions) {
+			o.UpstreamModel = "GLM-5.3"
+		},
+		func(r *qtypes.OpenAIChatRequest, b *qtypes.AnthropicMessagesRequest, o *InvokeOptions) {
+			o.UsageType = "BYOK"
+		},
+	} {
+		r, b, o := *req, *body, opt
+		change(&r, &b, &o)
+		if err := m.InvokeStreaming(t.Context(), &r, &b, io.Discard, o); err == nil || calls != before {
+			t.Fatal("invalid base route reached provider")
+		}
+	}
 }
 
 func TestRiverCatalogIdentities(t *testing.T) {

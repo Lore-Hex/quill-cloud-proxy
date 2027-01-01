@@ -115,6 +115,7 @@ func translateChatStreamWithLines(r io.Reader, w io.Writer, provider string, pol
 		return errConfAI
 	}
 	normalized := normalizeDirectProvider(provider)
+	riverBase := normalized == "river" && native == riverBaseNative
 	var expectedModel string
 	switch provider {
 	case "onton":
@@ -261,6 +262,15 @@ func translateChatStreamWithLines(r io.Reader, w io.Writer, provider string, pol
 				return &upstreamHTTPError{status: http.StatusBadGateway, body: "Tencent TokenHub returned a malformed stream chunk"}
 			}
 			continue
+		}
+		if riverBase {
+			text, ok := riverBaseEvent(payload, sawFinish, sawUsageOnly)
+			if !ok {
+				return invalid()
+			}
+			if text != nil {
+				chunk.Choices[0].Delta.Content = text
+			}
 		}
 		if expectedModel != "" {
 			// Check every event, including the usage trailer. A different
@@ -484,6 +494,9 @@ func translateChatStreamWithLines(r io.Reader, w io.Writer, provider string, pol
 		return fmt.Errorf("llm/openai-stream: scan: %w", err)
 	}
 	if strict {
+		if riverBase && (!sawUsageOnly || !sawVisible) {
+			return invalid()
+		}
 		if !sawDone || !sawFinish || (stopReason == "end_turn" && !sawVisible && len(toolCalls) == 0) ||
 			(stopReason == "tool_use" && len(toolCalls) == 0) {
 			return invalid()

@@ -384,6 +384,12 @@ func invokeOpenAICompatibleStreamingWithClientOptions(
 		}
 	}
 	upstreamID := directModelID(provider, req.Model, upstreamModel)
+	if normalizeDirectProvider(provider) == "river" && upstreamID == riverBaseNative {
+		// Reject unsupported media before the normal image fetcher runs.
+		if baseURL != "https://api.river.ai/v1" || options.wireModel != "" || !riverBaseInput(req, body) {
+			return invalidRiverBaseInput()
+		}
+	}
 	var prepared PreparedChatRequest
 	if err := fetchedLast(ctx, body, upstreamID, func(ctx context.Context) (err error) {
 		prepared, err = prepareOpenAICompatible(ctx, provider, upstreamID, upstreamModel, req, body, options)

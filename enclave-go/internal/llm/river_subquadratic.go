@@ -13,9 +13,12 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/upstreamerror"
 )
 
+const riverBaseNative = "river/River-1-Base"
+const riverBaseModel = "river/river-1-base"
+
 func riverChatID(id string) bool {
 	switch id {
-	case "GLM-5.3",
+	case riverBaseNative, "GLM-5.3",
 		"Qwen/Qwen3.8-27B-FP8",
 		"Qwen/Qwen4-35B-A3B-FP8",
 		"deepseek-ai/DeepSeek-V4.1-Flash",
