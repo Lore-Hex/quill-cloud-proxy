@@ -2625,6 +2625,7 @@ func serveStreaming(
 	settlementContext := ctx
 	chargeAuth := authorization
 	var paidPeanut *trustedrouter.SettleResult
+	var answeredSeconds, answeredFirstTokenSeconds float64 // for an async settle that says them
 	settleStream := func(settleCtx context.Context, result adapter.StreamResult) (*trustedrouter.SettleResult, trustedrouter.Usage, error) {
 		inputTokens, outputTokens, usageEstimated := tokensForSettlement(
 			result, trustedrouter.EstimateInputTokens(req),
@@ -2636,7 +2637,8 @@ func serveStreaming(
 			RequestID: requestID, InputTokens: inputTokens, OutputTokens: outputTokens,
 			ElapsedSeconds:    maxDurationSeconds(time.Since(requestStarted), 0.001),
 			FirstTokenSeconds: statsW.FirstWriteSeconds(requestStarted),
-			UsageEstimated:    usageEstimated, FinishReason: result.FinishReason,
+			AnsweredSeconds:   answeredSeconds, AnsweredFirstTokenSeconds: answeredFirstTokenSeconds,
+			UsageEstimated: usageEstimated, FinishReason: result.FinishReason,
 			Streamed: true, RouteType: routeType,
 			SelectedModel:    selectedRoute.Model(req.Model, authorization),
 			SelectedEndpoint: selectedRoute.Endpoint("", authorization),
@@ -2704,6 +2706,7 @@ func serveStreaming(
 					selectedRoute.Model(req.Model, authorization), req,
 					statsW.FirstWriteSeconds(requestStarted),
 				)
+				usage.AnsweredSeconds, usage.AnsweredFirstTokenSeconds = answeredSeconds, answeredFirstTokenSeconds
 				settleCtx, settleCancel := context.WithTimeout(settlementContext, stageDConfig.settleBeforeTerminal)
 				settlement, settleErr := settleAndBroadcast(
 					settleCtx, trGateway, authorization, secretCache, usage, req,
@@ -2780,6 +2783,15 @@ func serveStreaming(
 	if trGateway.AsyncSettlementNegotiated(authorization) {
 		var metadataCreated int64
 		var settleStageD func() (*trustedrouter.SettleResult, error)
+		// An async settle comes after the terminal event and the provider's end. It
+		// says the times that the settle without a ticket takes: before the event
+		// that waits for it, and after all before that has gone out.
+		timeAnswer := func() {
+			if answeredSeconds == 0 {
+				answeredSeconds = maxDurationSeconds(time.Since(requestStarted), 0.001)
+				answeredFirstTokenSeconds = statsW.FirstWriteSeconds(requestStarted)
+			}
+		}
 		if stageDController != nil {
 			// Retain Stage D metering, cap enforcement, winner reconciliation,
 			// and retry ownership. Move only its terminal settlement after Emit.
@@ -2787,6 +2799,7 @@ func serveStreaming(
 			var saved adapter.StreamTerminal
 			stageDControl.BeforeTerminal = func(terminal adapter.StreamTerminal) error {
 				stageDController.stopCadence()
+				timeAnswer()
 				metadataCreated = terminal.Created
 				saved = terminal
 				return terminal.Emit()
@@ -2799,6 +2812,14 @@ func serveStreaming(
 		} else {
 			stageDControl = &adapter.StreamControl{BeforeTerminal: func(terminal adapter.StreamTerminal) error {
 				metadataCreated = terminal.Created
+				if bool(authorization.SettlementActivity) && chatIncludeUsage(req) {
+					if batchW != nil {
+						if err := batchW.Flush(); err != nil {
+							return err
+						}
+					}
+					timeAnswer()
+				}
 				return terminal.Emit()
 			}}
 		}
@@ -2811,6 +2832,9 @@ func serveStreaming(
 					return nil, err
 				}
 			}
+			// A chat stream that shows no usage is settled last of all without a
+			// ticket, so that time has its [DONE] too, which here is still to come.
+			timeAnswer()
 			deliveredOutput = true
 			settledBeforeTerminal = true
 			settlementContext = context.WithoutCancel(ctx)

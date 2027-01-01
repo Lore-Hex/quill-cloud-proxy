@@ -29,6 +29,7 @@ type asyncAuthorization struct {
 	attempted  bool
 	accepted   *SettleResult
 	frozen     []byte
+	plain      []byte // frozen without its activity, while it has one
 	hash       string
 	charge     int64
 	legacy     bool
@@ -58,6 +59,7 @@ type asyncSettlementRequest struct {
 	Raw      billingv1.RawUsage         `json:"raw_usage"`
 	Observed billingv1.Eligibility      `json:"observed"`
 	Terminal billingv1.TerminalEnvelope `json:"terminal"`
+	Activity *settleActivity            `json:"activity,omitempty"`
 }
 
 // asyncCohort is a route that AuthorizeWithRoute asks a ticket for. The router
@@ -203,7 +205,7 @@ func buildAsyncSettlement(a *asyncAuthorization, usage Usage) (asyncSettlementRe
 	if err := billingv1.ValidateEnvelope(a.snapshot, terminal); err != nil {
 		return body, err
 	}
-	return asyncSettlementRequest{a.raw, a.ticket, raw, observed, terminal}, nil
+	return asyncSettlementRequest{Snapshot: a.raw, Ticket: a.ticket, Raw: raw, Observed: observed, Terminal: terminal}, nil
 }
 
 func asyncLog(event, reason string) {
@@ -247,6 +249,13 @@ func (c *Client) tryAsyncSettlement(ctx context.Context, auth *Authorization, us
 		if err != nil {
 			return nil, err
 		}
+		if auth.SettlementActivity {
+			a.plain = a.frozen
+			body.Activity = settleActivityOf(ctx, usage)
+			if a.frozen, err = json.Marshal(body); err != nil {
+				return nil, err
+			}
+		}
 		a.hash, err = billingv1.CanonicalHash(body.Terminal)
 		if err != nil {
 			return nil, err
@@ -258,7 +267,7 @@ func (c *Client) tryAsyncSettlement(ctx context.Context, auth *Authorization, us
 	if endpoint < 0 {
 		return nil, errors.New("async settlement: unpinned authority")
 	}
-	raw, hash := a.frozen, a.hash
+	hash := a.hash
 	retryCtx, cancel := context.WithTimeout(context.WithValue(ctx, asyncModeKey{}, "async-v1"), settlementRetryBudget)
 	defer cancel()
 	policy := normalizeRetryPolicy(retryPolicy{attempts: 3, baseDelay: 250 * time.Millisecond, maxDelay: time.Second})
@@ -266,7 +275,7 @@ func (c *Client) tryAsyncSettlement(ctx context.Context, auth *Authorization, us
 	if first && time.Unix(a.expires, 0).Sub(c.asyncNow()) >= asyncTicketMargin {
 		attemptCtx := retryCtx
 		for attempt := 1; attempt <= policy.attempts; attempt++ {
-			result, retry, why := c.asyncSettlementAttempt(attemptCtx, endpoint, raw, hash, a.charge, auth)
+			result, retry, why := c.asyncSettlementAttempt(attemptCtx, endpoint, a.frozen, hash, a.charge, auth)
 			attemptCtx = aroundNodesContext(retryCtx)
 			reason = why
 			if result != nil {
@@ -284,7 +293,7 @@ func (c *Client) tryAsyncSettlement(ctx context.Context, auth *Authorization, us
 	}
 	asyncLog("fallback", reason)
 	// The nodes read no snapshot sync settle: they only pass it on.
-	result, hard, err := c.snapshotSyncSettlement(aroundNodesContext(retryCtx), endpoint, raw, hash, a.charge, auth)
+	result, hard, err := c.snapshotSyncSettlement(aroundNodesContext(retryCtx), endpoint, hash, a.charge, auth)
 	if hard {
 		a.legacy = true
 		asyncLog("legacy_fallback", "snapshot_sync_"+err.Error())
@@ -296,14 +305,27 @@ func (c *Client) tryAsyncSettlement(ctx context.Context, auth *Authorization, us
 	return result, err
 }
 
-func (c *Client) snapshotSyncSettlement(ctx context.Context, endpoint int, raw []byte, hash string, charge int64, auth *Authorization) (*SettleResult, bool, error) {
+// dropActivity takes the activity out of a settle that was refused with it, for
+// every further try, and reports whether it did. It is no part of the charge or
+// its hash, and it must not cost a request its settlement. The status says enough:
+// what the refusal's body holds, and whether it ever comes, decides nothing.
+func (a *asyncAuthorization) dropActivity(status int) bool {
+	if status != http.StatusBadRequest || a.plain == nil {
+		return false
+	}
+	a.frozen, a.plain = a.plain, nil
+	asyncLog("activity_refused", "")
+	return true
+}
+
+func (c *Client) snapshotSyncSettlement(ctx context.Context, endpoint int, hash string, charge int64, auth *Authorization) (*SettleResult, bool, error) {
 	ctx = context.WithValue(ctx, asyncModeKey{}, "sync")
 	policy := normalizeRetryPolicy(retryPolicy{attempts: 3, baseDelay: 250 * time.Millisecond, maxDelay: time.Second})
 	for attempt := 1; attempt <= policy.attempts; attempt++ {
 		if ctx.Err() != nil {
 			return nil, false, ctx.Err()
 		}
-		result, hard, err := c.snapshotSyncAttempt(ctx, endpoint, raw, hash, charge, auth)
+		result, hard, err := c.snapshotSyncAttempt(ctx, endpoint, auth.async.frozen, hash, charge, auth)
 		if !hard || attempt == policy.attempts {
 			return result, hard, err
 		}
@@ -334,6 +356,9 @@ func (c *Client) snapshotSyncAttempt(ctx context.Context, endpoint int, raw []by
 	defer resp.Body.Close()
 	if resp.StatusCode >= 500 {
 		return nil, true, errors.New("server_error")
+	}
+	if auth.async.dropActivity(resp.StatusCode) {
+		return nil, true, errors.New("activity_refused")
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 65537))
 	if err != nil {
@@ -403,6 +428,9 @@ func (c *Client) asyncSettlementAttempt(ctx context.Context, endpoint int, raw [
 		return nil, true, "network"
 	}
 	defer resp.Body.Close()
+	if auth.async.dropActivity(resp.StatusCode) {
+		return nil, true, "activity_refused"
+	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 65537))
 	if err != nil || len(data) > 65536 {
 		return nil, true, "unknown"

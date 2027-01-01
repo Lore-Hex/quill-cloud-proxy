@@ -43,6 +43,9 @@ const timeLeftHeader = "X-TR-Time-Left-Ms"
 
 const trustedSyntheticApp = "TrustedRouter Synthetic"
 
+// gatewayApp is the app of a request that named none.
+const gatewayApp = "attested-gateway"
+
 const imageOutputTokenEstimate = 1290
 
 const signedReceiptTotalFeeBasisPoints = 1200
@@ -677,6 +680,7 @@ type Authorization struct {
 	auctionRun                            *AuctionGrantRun
 	BillingSnapshotHash                   BillingSnapshotDigest `json:"billing_snapshot_hash,omitempty"`
 	AsyncEligible                         AsyncEligibility      `json:"async_eligible,omitempty"`
+	SettlementActivity                    AsyncEligibility      `json:"settlement_activity,omitempty"` // its async-v1 settle may say "activity"
 	GenerationID                          string                `json:"generation_id,omitempty"`
 	SettlementMode                        string                `json:"settlement_mode,omitempty"`
 	BillingSnapshot                       json.RawMessage       `json:"billing_snapshot,omitempty"`
@@ -996,6 +1000,12 @@ type Usage struct {
 	// InputReported is true when only the output of an estimated usage is an
 	// estimate, and the input is the provider's count. Enclave-local, never sent.
 	InputReported bool
+	// AnsweredSeconds and AnsweredFirstTokenSeconds are the times that an async
+	// settle says of a stream. ElapsedSeconds and FirstTokenSeconds are those of
+	// any settle on the older wire, also of one that an async settle falls back
+	// to, and are said of a stream where the first is 0. Enclave-local.
+	AnsweredSeconds           float64
+	AnsweredFirstTokenSeconds float64
 }
 
 // RefundAttribution carries the same content-free request identifiers as a
@@ -1565,7 +1575,7 @@ func buildSettleBody(ctx context.Context, auth *Authorization, usage Usage) ([]b
 	}
 	app := usage.App
 	if app == "" || strings.EqualFold(app, trustedSyntheticApp) {
-		app = "attested-gateway"
+		app = gatewayApp
 	}
 	body := map[string]any{
 		"authorization_id":     auth.AuthorizationID,
