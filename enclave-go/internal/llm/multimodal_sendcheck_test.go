@@ -63,7 +63,7 @@ func TestImageFetchSendCheck(t *testing.T) {
 						return nil
 					})
 				}
-				req, err := newImageFetchRequest(ctx, "http://example.invalid/image")
+				req, err := newImageFetchRequest(ctx, "http://example.invalid/image", true)
 				if err != nil {
 					t.Fatal(err)
 				}

@@ -30,7 +30,7 @@ func TestAuctionGrantRefusesARemoteImageBeforeAnyFetch(t *testing.T) {
 	// Nothing listens on this loopback port: a fetch that is attempted fails
 	// in its own way without leaving the machine.
 	for _, remote := range []string{"http://127.0.0.1:9/x.png", "https://127.0.0.1:9/x.png", " HTTPS://127.0.0.1:9/x.png "} {
-		_, _, err := loadImageBytes(grantCtx, remote)
+		_, _, err := loadImageBytes(grantCtx, remote, true)
 		if err == nil || !strings.Contains(err.Error(), refusal) {
 			t.Fatalf("loadImageBytes(%q) under a grant = %v, want the refusal", remote, err)
 		}
@@ -40,14 +40,14 @@ func TestAuctionGrantRefusesARemoteImageBeforeAnyFetch(t *testing.T) {
 		}
 		// Control: without a grant the same reference is not refused by this
 		// rule; it goes on to the fetch, which fails for its own reason.
-		_, _, err = loadImageBytes(context.Background(), remote)
+		_, _, err = loadImageBytes(context.Background(), remote, true)
 		if err == nil || strings.Contains(err.Error(), refusal) {
 			t.Fatalf("loadImageBytes(%q) without a grant = %v, want the fetch's own failure", remote, err)
 		}
 	}
 
 	inline := "data:image/png;base64," + base64.StdEncoding.EncodeToString([]byte("not really a png"))
-	mediaType, data, err := loadImageBytes(grantCtx, inline)
+	mediaType, data, err := loadImageBytes(grantCtx, inline, true)
 	if err != nil || mediaType != "image/png" || string(data) != "not really a png" {
 		t.Fatalf("an inline image under a grant = (%q, %q, %v)", mediaType, data, err)
 	}

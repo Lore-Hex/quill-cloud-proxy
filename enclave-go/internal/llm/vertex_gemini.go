@@ -180,6 +180,10 @@ func prepareGemini(
 		}
 		req = &copy
 	}
+	shown := loadConversationImage
+	if req.ImageGeneration || vertexGeminiImageModel(modelID) {
+		shown = LoadNormalizedImage // what it is shown, it may draw from
+	}
 	contents := make([]map[string]any, 0, len(req.Messages))
 	systemParts := make([]map[string]any, 0, 1)
 	toolNameByID := map[string]string{}
@@ -195,7 +199,7 @@ func prepareGemini(
 		role := strings.TrimSpace(strings.ToLower(message.Role))
 		switch role {
 		case "system", "developer":
-			parts, err := vertexGeminiParts(ctx, message.Content)
+			parts, err := vertexGeminiParts(ctx, message.Content, shown)
 			if err != nil {
 				return nil, err
 			}
@@ -269,7 +273,7 @@ func prepareGemini(
 			}
 			contents = append(contents, map[string]any{"role": "model", "parts": parts})
 		default:
-			parts, err := vertexGeminiParts(ctx, message.Content)
+			parts, err := vertexGeminiParts(ctx, message.Content, shown)
 			if err != nil {
 				return nil, err
 			}
@@ -461,7 +465,8 @@ func geminiToolArgs(arguments string) map[string]any {
 	return parsed
 }
 
-func vertexGeminiParts(ctx context.Context, content any) ([]map[string]any, error) {
+// vertexGeminiParts loads each picture with load.
+func vertexGeminiParts(ctx context.Context, content any, load imageLoader) ([]map[string]any, error) {
 	if blocks, ok := content.([]map[string]any); ok {
 		items := make([]any, len(blocks))
 		for i, block := range blocks {
@@ -475,7 +480,7 @@ func vertexGeminiParts(ctx context.Context, content any) ([]map[string]any, erro
 	case string:
 		return []map[string]any{{"text": value}}, nil
 	case []qtypes.ChatContentPart:
-		return vertexGeminiTypedParts(ctx, value)
+		return vertexGeminiTypedParts(ctx, value, load)
 	case []any:
 		parts := make([]qtypes.ChatContentPart, 0, len(value))
 		for _, item := range value {
@@ -485,13 +490,13 @@ func vertexGeminiParts(ctx context.Context, content any) ([]map[string]any, erro
 			}
 			parts = append(parts, part)
 		}
-		return vertexGeminiTypedParts(ctx, parts)
+		return vertexGeminiTypedParts(ctx, parts, load)
 	default:
 		return []map[string]any{{"text": fmt.Sprint(value)}}, nil
 	}
 }
 
-func vertexGeminiTypedParts(ctx context.Context, parts []qtypes.ChatContentPart) ([]map[string]any, error) {
+func vertexGeminiTypedParts(ctx context.Context, parts []qtypes.ChatContentPart, load imageLoader) ([]map[string]any, error) {
 	out := make([]map[string]any, 0, len(parts))
 	for _, part := range parts {
 		switch part.Type {
@@ -503,7 +508,7 @@ func vertexGeminiTypedParts(ctx context.Context, parts []qtypes.ChatContentPart)
 			if part.ImageURL == nil || strings.TrimSpace(part.ImageURL.URL) == "" {
 				return nil, fmt.Errorf("llm/vertex-gemini: image_url is required")
 			}
-			inline, err := vertexGeminiInlineData(ctx, part.ImageURL.URL)
+			inline, err := vertexGeminiInlineData(ctx, part.ImageURL.URL, load)
 			if err != nil {
 				return nil, err
 			}
@@ -518,8 +523,8 @@ func vertexGeminiTypedParts(ctx context.Context, parts []qtypes.ChatContentPart)
 	return out, nil
 }
 
-func vertexGeminiInlineData(ctx context.Context, rawURL string) (map[string]any, error) {
-	normalizedType, normalizedData, err := loadConversationImage(ctx, rawURL)
+func vertexGeminiInlineData(ctx context.Context, rawURL string, load imageLoader) (map[string]any, error) {
+	normalizedType, normalizedData, err := load(ctx, rawURL)
 	if err != nil {
 		return nil, err
 	}

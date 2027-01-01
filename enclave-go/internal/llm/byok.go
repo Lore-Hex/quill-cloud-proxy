@@ -1261,21 +1261,24 @@ func openAICompatibleImageDataURL(ctx context.Context, raw string) (string, erro
 // GIF: what was generated and paid for must be the whole picture, and not the
 // first frame of one.
 func LoadNormalizedImage(ctx context.Context, raw string) (string, []byte, error) {
-	mediaType, data, err := loadImageBytes(ctx, raw)
-	if err != nil {
-		return "", nil, err
-	}
-	if contentTypeMedia(mediaType) == "image/gif" || bytes.HasPrefix(data, []byte("GIF8")) {
-		return "", nil, markImageInputError(errors.New("llm/image: unsupported image media type"))
-	}
-	return normalizeImageBytes(mediaType, data)
+	return loadImage(ctx, raw, false)
 }
 
 // loadConversationImage is a picture that somebody shows a model, a GIF too.
 func loadConversationImage(ctx context.Context, raw string) (string, []byte, error) {
-	mediaType, data, err := loadImageBytes(ctx, raw)
+	return loadImage(ctx, raw, true)
+}
+
+type imageLoader = func(ctx context.Context, raw string) (mediaType string, data []byte, err error)
+
+// loadImage asks a picture's host for a GIF, and takes one, only if gifs says so.
+func loadImage(ctx context.Context, raw string, gifs bool) (string, []byte, error) {
+	mediaType, data, err := loadImageBytes(ctx, raw, gifs)
 	if err != nil {
 		return "", nil, err
+	}
+	if !gifs && (contentTypeMedia(mediaType) == "image/gif" || bytes.HasPrefix(data, []byte("GIF8"))) {
+		return "", nil, markImageInputError(errors.New("llm/image: unsupported image media type"))
 	}
 	return normalizeImageBytes(mediaType, data)
 }

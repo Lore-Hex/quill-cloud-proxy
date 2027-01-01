@@ -364,7 +364,7 @@ func textAlone(body map[string]any) (int, string) {
 func TestMessagesWithoutPicturesKeepNoRoutesForPictures(t *testing.T) {
 	now := time.Date(2026, 12, 31, 20, 0, 0, 0, time.UTC)
 	remembered := func(messages string, refuses func(map[string]any) (int, string)) map[string]int {
-		resetProviderCircuitsForTest(t, func() time.Time { return now })
+		isolateProviderCircuits(t).now = func() time.Time { return now }
 		failCircuitAttempt(t, providerCircuits, llm.InvokeOptions{Provider: "openai", Model: "openai/gpt-5.4-mini"}, providerCircuitTenant(&trustedrouter.Authorization{WorkspaceID: "ws_1"}))
 		callMessages(t, messages, false, true, refuses)
 		providerCircuits.mu.Lock()
@@ -397,7 +397,7 @@ func TestMessagesWithoutPicturesKeepNoRoutesForPictures(t *testing.T) {
 // down. It is then refused as one that never had a picture is: without a hold.
 func TestMessagesWithoutPicturesAskForNoRouteThatIsDown(t *testing.T) {
 	now := time.Date(2026, 12, 31, 20, 0, 0, 0, time.UTC)
-	resetProviderCircuitsForTest(t, func() time.Time { return now })
+	isolateProviderCircuits(t).now = func() time.Time { return now }
 	option := llm.InvokeOptions{Provider: "openai", Model: "openai/gpt-5.4-mini", EndpointID: "openai/gpt-5.4-mini@openai/prepaid"}
 	tenant := providerCircuitTenant(&trustedrouter.Authorization{WorkspaceID: "ws_1"})
 	// One failure, so that the routes of the next request are remembered.

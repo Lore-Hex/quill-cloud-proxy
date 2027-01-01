@@ -8,13 +8,21 @@ import (
 )
 
 func TestNewImageFetchRequestSetsPublicFetcherHeaders(t *testing.T) {
-	req, err := newImageFetchRequest(t.Context(), "https://example.com/image.jpg")
+	req, err := newImageFetchRequest(t.Context(), "https://example.com/image.jpg", true)
 	if err != nil {
 		t.Fatalf("newImageFetchRequest: %v", err)
 	}
 	if got := req.Header.Get("Accept"); !strings.Contains(got, "image/jpeg") ||
 		!strings.Contains(got, "image/png") || !strings.Contains(got, "image/webp") {
 		t.Fatalf("Accept = %q, want jpeg, png, and webp", got)
+	} else if !strings.Contains(got, "image/gif") {
+		t.Fatalf("Accept = %q, want a GIF too for a conversation", got)
+	}
+	if req, err = newImageFetchRequest(t.Context(), "https://example.com/image.jpg", false); err != nil {
+		t.Fatalf("newImageFetchRequest: %v", err)
+	}
+	if got := req.Header.Get("Accept"); got != "image/png,image/jpeg,image/webp" {
+		t.Fatalf("Accept = %q where a GIF is refused", got)
 	}
 	if got := req.Header.Get("User-Agent"); !strings.Contains(got, "TrustedRouter-ImageFetcher") {
 		t.Fatalf("User-Agent = %q, want TrustedRouter image fetcher", got)

@@ -188,7 +188,7 @@ func TestOpenAICompatibleStreamTranslatesToolCalls(t *testing.T) {
 }
 
 func TestImageFetcherRejectsPrivateHosts(t *testing.T) {
-	_, _, err := loadImageBytes(t.Context(), "http://127.0.0.1/private.png")
+	_, _, err := loadImageBytes(t.Context(), "http://127.0.0.1/private.png", true)
 	if err == nil || !strings.Contains(err.Error(), "fetch failed") {
 		t.Fatalf("err = %v, want private host fetch failure", err)
 	}
@@ -223,7 +223,7 @@ func TestNormalizeImageBytesAcceptsLargePageScanDimensions(t *testing.T) {
 
 func TestOversizedInlineImageNamesTheByteLimit(t *testing.T) {
 	_, _, err := loadImageBytes(t.Context(),
-		"data:image/png;base64,"+base64.StdEncoding.EncodeToString(make([]byte, maxImageBytes+1)))
+		"data:image/png;base64,"+base64.StdEncoding.EncodeToString(make([]byte, maxImageBytes+1)), false)
 	var marker interface{ ClientInputMessage() string }
 	if !errors.As(err, &marker) || !strings.Contains(marker.ClientInputMessage(), "bytes decoded") {
 		t.Fatalf("err = %v, want byte-limit client message", err)

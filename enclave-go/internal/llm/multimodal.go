@@ -238,7 +238,7 @@ func loadAnthropicImageSource(ctx context.Context, raw string) (map[string]any, 
 // each fetchHTTPImage variant: the GCP variant rejects locally;
 // the AWS variant delegates to the TR control plane which performs the
 // same checks server-side.
-func loadImageBytes(ctx context.Context, raw string) (string, []byte, error) {
+func loadImageBytes(ctx context.Context, raw string, gifs bool) (string, []byte, error) {
 	raw = strings.TrimSpace(raw)
 	if strings.HasPrefix(raw, "data:") {
 		mediaType, data, err := imageBytesFromDataURL(raw)
@@ -260,7 +260,7 @@ func loadImageBytes(ctx context.Context, raw string) (string, []byte, error) {
 		*met = true
 		return rehearsedImage(u)
 	}
-	mediaType, data, err := fetchHTTPImage(ctx, u.String())
+	mediaType, data, err := fetchHTTPImage(ctx, u.String(), gifs)
 	return mediaType, data, markImageInputError(err)
 }
 
