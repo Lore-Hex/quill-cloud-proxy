@@ -11,6 +11,7 @@ import (
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/adapter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/llm"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 )
 
@@ -98,8 +99,9 @@ func newOrchestrationStream(ctx context.Context, conn io.Writer, req *types.Open
 	events, eventsW := io.Pipe()
 	s.chat = chatW
 	go func() {
+		defer chat.Close() // nobody may wait for a reader that has ended
+		defer panicguard.Catch("orchestration_relay", requestID, func(err error) { _ = eventsW.CloseWithError(err) })
 		_ = eventsW.CloseWithError(llm.RelayOwnChatStream(chat, eventsW))
-		_ = chat.Close() // nobody may wait for a reader that has ended
 	}()
 	control := &adapter.StreamControl{
 		ExposeResponsesUsage: true,
@@ -114,6 +116,7 @@ func newOrchestrationStream(ctx context.Context, conn io.Writer, req *types.Open
 	go func() {
 		defer close(s.encoded)
 		defer events.Close()
+		defer panicguard.Catch("orchestration_encoder", requestID, func(err error) { s.err = err })
 		// The first event, whatever it is, tells the client that its answer has
 		// begun. The first word may take minutes.
 		begin := strings.NewReader("event: ping\ndata: {}\n\n")

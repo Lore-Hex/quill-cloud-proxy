@@ -18,6 +18,7 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/adapter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/byokcache"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/llm"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/streamhttp"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
@@ -1766,6 +1767,7 @@ func runFusionPanelObserved(
 		admission.Add(1)
 		go func(i int) {
 			defer admission.Done()
+			defer panicguard.Catch("fusion_admission", requestLogID, func(err error) { admissionErrors[i] = err })
 			authorizations[i].started = time.Now()
 			authorizations[i].authz, authorizations[i].options, admissionErrors[i] = authorizeFusionCall(ctx, requests[i], trGateway, secretCache, bearer, "fusion.panel", fmt.Sprintf("%s:panel:%d", requestID, i))
 		}(i)
@@ -1805,6 +1807,12 @@ func runFusionPanelObserved(
 		wg.Add(1)
 		go func(i int, model string) {
 			defer wg.Done()
+			defer panicguard.Catch("fusion_panel", requestLogID, func(err error) {
+				successes[i], errs[i] = false, err
+				text := fmt.Sprintf("[panel member %d, model %s failed before producing an answer: %s]", i+1, model, err.Error())
+				panel[i] = fusionCallResult{Result: adapter.StreamResult{Text: text, FinishReason: "error"}, PublicText: text, Model: model}
+				refundUnclosedHold(ctx, trGateway, authorizations[i].authz, "fusion.panel", authorizations[i].started, requests[i].Metadata)
+			})
 			emit(map[string]any{
 				"event": "panel.started",
 				"stage": "panel",

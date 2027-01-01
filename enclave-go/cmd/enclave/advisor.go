@@ -15,6 +15,7 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/adapter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/byokcache"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/llm"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 )
@@ -1245,6 +1246,9 @@ func runAdvisorAdvice(
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			defer panicguard.Catch("advisor", requestLogID, func(err error) {
+				results[i] = advisorAdviceModelResult{Index: i, Model: advisorModel, Err: err}
+			})
 			emitter.Event(map[string]any{
 				"event": "advisor.started",
 				"stage": "advisor",

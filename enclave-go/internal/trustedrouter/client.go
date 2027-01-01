@@ -1147,6 +1147,7 @@ func (c *Client) ValidateKeyInfo(ctx context.Context, bearer string, routeType s
 		body["route_type"] = routeType
 	}
 	addContractRejection(ctx, body, routeType)
+	addFault(ctx, body)
 	if lenienceProbe(ctx) {
 		body["lenience_probe"] = true
 	}

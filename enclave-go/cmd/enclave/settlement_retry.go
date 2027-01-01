@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/settleoutbox"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
@@ -464,7 +465,7 @@ func (q *settlementRetryQueue) run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case job := <-q.jobs:
-			q.process(ctx, job)
+			panicguard.Step("settlement_retry", job.requestLogID, func() { q.process(ctx, job) })
 		case check := <-q.idleChecks:
 			// deferred first: a held job is pushed before its counter drops, so a
 			// zero count means every released job is already in q.jobs, which

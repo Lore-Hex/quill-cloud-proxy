@@ -10,6 +10,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/upstreamerror"
 )
 
@@ -218,6 +219,7 @@ func translateChutesEncryptedStream(
 	reader, writer := io.Pipe()
 	defer reader.Close()
 	go func() {
+		defer panicguard.Catch("decrypt", "", func(err error) { _ = writer.CloseWithError(err) })
 		err := decryptChutesStream(r, writer, responseSK)
 		_ = writer.CloseWithError(err)
 	}()

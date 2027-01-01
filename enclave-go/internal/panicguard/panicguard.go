@@ -1,0 +1,101 @@
+// Package panicguard keeps a defect that one piece of work hits from stopping the
+// process, which does every other piece of work too.
+package panicguard
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path"
+	"runtime"
+	"strings"
+)
+
+// ErrInternal is what a step that did not end has left.
+var ErrInternal = errors.New("internal error")
+
+const (
+	maxFrames = 16
+	maxText   = 200 // of a kind, and of a frame
+)
+
+// Report says which code panicked. It holds functions, files, lines and what the
+// runtime itself says of a fault (an index, a length, the names of types), never the
+// panic's value, which can quote a request.
+//
+// It is the error of the work that ended in the panic. A caller may see its text.
+type Report struct {
+	Where  string   `json:"where"`
+	Kind   string   `json:"kind"`
+	Frames []string `json:"frames"` // innermost first
+}
+
+func (*Report) Error() string { return ErrInternal.Error() }
+
+// Catch ends the panic of the function that defers it, writes where it was to the
+// log, and calls failed, when given, with a *Report: it leaves what a failure of that
+// work leaves.
+//
+// It works only when it is itself deferred ("defer panicguard.Catch(...)"), because
+// recover does, and only for its own goroutine: each goroutine that does work for a
+// request defers its own. The defers registered after this one have run by then, so a
+// hold that they give back is given back.
+func Catch(where, requestLogID string, failed func(error)) {
+	value := recover()
+	if value == nil {
+		return
+	}
+	report := describe(where, value)
+	write(os.Stderr, requestLogID, report)
+	if failed != nil {
+		failed(report)
+	}
+}
+
+// Step runs one step of a loop that must outlive a step that panics.
+func Step(where, requestLogID string, step func()) {
+	defer Catch(where, requestLogID, nil)
+	step()
+}
+
+func write(w io.Writer, requestLogID string, report *Report) {
+	fmt.Fprintf(w, "enclave.panic where=%q request_log_id=%q kind=%q stack=%q\n",
+		report.Where, requestLogID, report.Kind, strings.Join(report.Frames, " < "))
+}
+
+// describe must run while the panic is being recovered: the frames of a panicking
+// goroutine are still there while its deferred functions run.
+func describe(where string, value any) *Report {
+	kind := fmt.Sprintf("%T", value)
+	var fault runtime.Error
+	if err, ok := value.(error); ok && errors.As(err, &fault) {
+		kind = fault.Error()
+	}
+	return &Report{Where: where, Kind: shorten(kind), Frames: frames()}
+}
+
+func frames() []string {
+	callers := make([]uintptr, 64)
+	walk := runtime.CallersFrames(callers[:runtime.Callers(1, callers)])
+	named := []string{}
+	raised := false
+	for {
+		frame, more := walk.Next()
+		if strings.HasPrefix(frame.Function, "runtime.") {
+			raised = raised || frame.Function == "runtime.gopanic"
+		} else if raised && len(named) < maxFrames {
+			named = append(named, shorten(fmt.Sprintf("%s(%s:%d)", path.Base(frame.Function), path.Base(frame.File), frame.Line)))
+		}
+		if !more {
+			return named
+		}
+	}
+}
+
+func shorten(text string) string {
+	if len(text) > maxText {
+		return text[:maxText]
+	}
+	return text
+}

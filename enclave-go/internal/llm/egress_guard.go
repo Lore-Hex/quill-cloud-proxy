@@ -14,6 +14,7 @@ import (
 
 	"golang.org/x/net/idna"
 
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
 )
 
@@ -331,6 +332,12 @@ func (b *idleTimeoutBody) Read(p []byte) (int, error) {
 		err error
 	}, 1)
 	go func() {
+		defer panicguard.Catch("upstream_read", "", func(err error) {
+			result <- struct {
+				n   int
+				err error
+			}{err: err}
+		})
 		n, err := b.ReadCloser.Read(buffer)
 		result <- struct {
 			n   int

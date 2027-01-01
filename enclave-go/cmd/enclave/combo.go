@@ -14,6 +14,7 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/adapter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/byokcache"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/llm"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 )
@@ -526,8 +527,7 @@ func runMapReduceParts(
 		wg.Add(1)
 		go func(i int, part mapReducePart) {
 			defer wg.Done()
-			result, err := runMapReducePart(ctx, br, req, config, part, i, trGateway, secretCache, bearer, requestID, requestLogID)
-			if err != nil {
+			failed := func(err error) {
 				errs[i] = err
 				parts[i] = fusionCallResult{
 					Result: adapter.StreamResult{
@@ -536,6 +536,11 @@ func runMapReduceParts(
 					},
 					Model: config.ParallelModels[0],
 				}
+			}
+			defer panicguard.Catch("mapreduce", requestLogID, failed)
+			result, err := runMapReducePart(ctx, br, req, config, part, i, trGateway, secretCache, bearer, requestID, requestLogID)
+			if err != nil {
+				failed(err)
 				return
 			}
 			parts[i] = result

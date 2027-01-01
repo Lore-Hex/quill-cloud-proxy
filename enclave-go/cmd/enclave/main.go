@@ -45,6 +45,7 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/imagegen"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/llm"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/maple"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/pqtransport"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/privatemode"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/proxyproto"
@@ -886,6 +887,14 @@ func serveOneRequest(
 			phases.Snapshot(),
 		)
 	}()
+	// Registered after the end of the request above, so that it runs before it: the
+	// end then records the 500 that the client got.
+	defer panicguard.Catch("request", requestLogID, func(err error) {
+		keepAlive = false
+		billingSuppressed = false
+		errors.As(err, &requestIdentity.fault)
+		answerPanic(statsConn, requestRoute)
+	})
 
 	method, path, bearer, idempotencyKey, attribution, sealedRead, body, err := readRequestWithSealedRead(
 		requestReader,

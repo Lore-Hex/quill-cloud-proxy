@@ -35,55 +35,62 @@ type holdLedger struct {
 	settles                    int
 	validations                int
 	refunds                    []map[string]any
+	faults                     []map[string]any
 	settleStatus, refundStatus int
 }
 
 func (l *holdLedger) gateway(t *testing.T) *trustedrouter.Client {
 	t.Helper()
-	return trustedrouter.New("https://trustedrouter.com", "internal-token", &http.Client{
-		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-			raw, err := io.ReadAll(r.Body)
-			if err != nil {
-				return nil, err
+	return trustedrouter.New("https://trustedrouter.com", "internal-token", &http.Client{Transport: l.transport(t)})
+}
+
+func (l *holdLedger) transport(t *testing.T) roundTripFunc {
+	t.Helper()
+	return func(r *http.Request) (*http.Response, error) {
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			return nil, err
+		}
+		var body map[string]any
+		_ = json.Unmarshal(raw, &body)
+		respond := func(status int, payload string) (*http.Response, error) {
+			return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(payload)), Request: r}, nil
+		}
+		failure := func(status int) (*http.Response, error) {
+			return respond(status, fmt.Sprintf(`{"error":{"message":"control plane says %d","type":"test"}}`, status))
+		}
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		switch r.URL.Path {
+		case "/internal/gateway/authorize":
+			l.authorizes++
+			model, _ := body["model"].(string)
+			return respond(200, fmt.Sprintf(
+				`{"data":{"authorization_id":"auth_%d","workspace_id":"ws_1","api_key_hash":"key_1","model":%q,"endpoint_id":"e@openai/prepaid","provider":"openai","usage_type":"Credits","limit_usage_type":"Credits","route_candidates":[]}}`,
+				l.authorizes, model,
+			))
+		case "/internal/gateway/settle":
+			l.settles++
+			if l.settleStatus != 0 {
+				return failure(l.settleStatus)
 			}
-			var body map[string]any
-			_ = json.Unmarshal(raw, &body)
-			respond := func(status int, payload string) (*http.Response, error) {
-				return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(payload)), Request: r}, nil
+			return respond(200, `{"data":{"settled":true,"generation_id":"gen_1","cost_microdollars":12,"model":"m","provider":"openai","region":"us-central1"}}`)
+		case "/internal/gateway/refund":
+			l.refunds = append(l.refunds, body)
+			if l.refundStatus != 0 {
+				return failure(l.refundStatus)
 			}
-			failure := func(status int) (*http.Response, error) {
-				return respond(status, fmt.Sprintf(`{"error":{"message":"control plane says %d","type":"test"}}`, status))
+			return respond(200, `{"data":{"refunded":true}}`)
+		case "/internal/gateway/validate":
+			l.validations++
+			if fault, ok := body["gateway_fault"].(map[string]any); ok {
+				l.faults = append(l.faults, fault)
 			}
-			l.mu.Lock()
-			defer l.mu.Unlock()
-			switch r.URL.Path {
-			case "/internal/gateway/authorize":
-				l.authorizes++
-				model, _ := body["model"].(string)
-				return respond(200, fmt.Sprintf(
-					`{"data":{"authorization_id":"auth_%d","workspace_id":"ws_1","api_key_hash":"key_1","model":%q,"endpoint_id":"e@openai/prepaid","provider":"openai","usage_type":"Credits","limit_usage_type":"Credits","route_candidates":[]}}`,
-					l.authorizes, model,
-				))
-			case "/internal/gateway/settle":
-				l.settles++
-				if l.settleStatus != 0 {
-					return failure(l.settleStatus)
-				}
-				return respond(200, `{"data":{"settled":true,"generation_id":"gen_1","cost_microdollars":12,"model":"m","provider":"openai","region":"us-central1"}}`)
-			case "/internal/gateway/refund":
-				l.refunds = append(l.refunds, body)
-				if l.refundStatus != 0 {
-					return failure(l.refundStatus)
-				}
-				return respond(200, `{"data":{"refunded":true}}`)
-			case "/internal/gateway/validate":
-				l.validations++
-				return respond(200, `{"data":{"workspace_id":"ws_1","api_key_hash":"key_1"}}`)
-			}
-			t.Errorf("unexpected control-plane path %s", r.URL.Path)
-			return failure(500)
-		}),
-	})
+			return respond(200, `{"data":{"workspace_id":"ws_1","api_key_hash":"key_1"}}`)
+		}
+		t.Errorf("unexpected control-plane path %s", r.URL.Path)
+		return failure(500)
+	}
 }
 
 // calls returns the authorize, settle and refund counts.
@@ -109,6 +116,17 @@ func (l *holdLedger) validated() int {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.validations
+}
+
+// fault returns the one fault that the control plane was told of.
+func (l *holdLedger) fault(t *testing.T) map[string]any {
+	t.Helper()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.faults) != 1 {
+		t.Fatalf("the control plane was told of %d faults, want one", len(l.faults))
+	}
+	return l.faults[0]
 }
 
 // wantCalls fails unless the control plane saw exactly these counts.

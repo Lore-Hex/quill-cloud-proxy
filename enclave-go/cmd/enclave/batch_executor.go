@@ -16,6 +16,7 @@ import (
 	batchapi "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/byokcache"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/llm"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 )
@@ -146,6 +147,7 @@ func (e *batchEnclaveExecutor) execute(
 	serverDone := make(chan struct{})
 	go func() {
 		defer close(serverDone)
+		defer panicguard.Catch("batch_item", "", nil)
 		serveOne(ctx, serverConn, e.registry, e.backend, nil, e.deviceBlob, e.gateway, e.byok)
 	}()
 	defer func() {
