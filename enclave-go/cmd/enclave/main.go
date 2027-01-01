@@ -26,6 +26,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -2970,6 +2971,42 @@ func serveStreaming(
 	}
 }
 
+// dropToolResultImages takes the pictures out of the tool results of a request
+// that has pictures nowhere else, and reports whether it did. A picture that the
+// user sent is the question itself, so a request with one is left as it is.
+func dropToolResultImages(req *types.OpenAIChatRequest, body *types.AnthropicMessagesRequest) bool {
+	chat, native := slices.Clone(req.Messages), slices.Clone(body.Messages)
+	dropped := false
+	for i := range chat {
+		var found bool
+		chat[i].Content, found = types.WithoutToolResultImages(chat[i].Role, chat[i].Content)
+		dropped = dropped || found
+	}
+	if !dropped || len(types.RequestInputModalities(&types.OpenAIChatRequest{Messages: chat, NativeContent: true})) > 0 {
+		return false
+	}
+	for i := range native {
+		native[i].Content, _ = types.WithoutToolResultImages(native[i].Role, native[i].Content)
+	}
+	req.Messages, body.Messages = chat, native
+	return true
+}
+
+// mayBeWithoutImages reports whether a request that the router refused so can be
+// asked for once more without its pictures: the router has no route of the model
+// that takes them, and holds nothing. A sealed item can have been here before. Its
+// key then has the hold of a request without them, and the router, which may look
+// for the key before it looks for routes, says that this is another request. The
+// item's nonce gives it that hold back, and nobody else.
+func mayBeWithoutImages(err error, sealed bool) bool {
+	var refused *trustedrouter.ControlPlaneError
+	if !errors.As(err, &refused) {
+		return false
+	}
+	return refused.StatusCode == http.StatusBadRequest && refused.Type == "model_not_supported" ||
+		sealed && refused.StatusCode == http.StatusConflict && refused.Type == "conflict"
+}
+
 func serveMessages(
 	ctx context.Context,
 	conn io.Writer,
@@ -3117,6 +3154,15 @@ func serveMessages(
 			return
 		}
 		authorization, err = trGateway.AuthorizeWithRoute(ctx, bearer, req, "messages")
+		if mayBeWithoutImages(err, sealed) && dropToolResultImages(req, anthropicReq) {
+			// An agent that has once read a picture sends it with every later turn,
+			// so go on without it.
+			routeMemoryKey, routeDemand = providerRouteMemoryKey(ctx, bearer, "messages", req), providerRouteDemandFor(req)
+			if providerCircuitFastFail(ctx, conn, routeMemoryKey, routeDemand, "messages", req.Model, requestLogID) {
+				return
+			}
+			authorization, err = trGateway.AuthorizeWithRoute(ctx, bearer, req, "messages")
+		}
 		if err != nil {
 			writeAnthropicGatewayAuthorizationError(conn, err)
 			return

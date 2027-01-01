@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"image/draw"
+	_ "image/gif"
 	"image/jpeg"
 	"image/png"
 	"mime"
@@ -213,11 +215,7 @@ func chatPartFromAny(item any) (qtypes.ChatContentPart, error) {
 }
 
 func loadAnthropicImageSource(ctx context.Context, raw string) (map[string]any, error) {
-	mediaType, data, err := loadImageBytes(ctx, raw)
-	if err != nil {
-		return nil, err
-	}
-	normalizedType, normalizedData, err := normalizeImageBytes(mediaType, data)
+	normalizedType, normalizedData, err := LoadNormalizedImage(ctx, raw)
 	if err != nil {
 		return nil, err
 	}
@@ -257,6 +255,10 @@ func loadImageBytes(ctx context.Context, raw string) (string, []byte, error) {
 		// A granted item makes one outbound request, to its provider. The
 		// gateway fetches nothing else on its behalf, on any cloud.
 		return "", nil, markImageInputError(fmt.Errorf("llm/image: a granted request cannot name a remote image"))
+	}
+	if met, ok := ctx.Value(rehearsalKey{}).(*bool); ok {
+		*met = true
+		return rehearsedImage(u)
 	}
 	mediaType, data, err := fetchHTTPImage(ctx, u.String())
 	return mediaType, data, markImageInputError(err)
@@ -302,34 +304,53 @@ func normalizeImageBytesUnchecked(mediaType string, data []byte) (string, []byte
 		if err := validateImageConfig(data); err != nil {
 			return "", nil, err
 		}
-		img, _, err := image.Decode(bytes.NewReader(data))
+		img, format, err := image.Decode(bytes.NewReader(data))
 		if err != nil {
 			return "", nil, fmt.Errorf("llm/image: decode jpeg: %w", err)
+		}
+		if format == "gif" {
+			return "", nil, errors.New("llm/image: a gif named jpeg")
 		}
 		var out bytes.Buffer
 		if err := jpeg.Encode(&out, img, &jpeg.Options{Quality: 92}); err != nil {
 			return "", nil, fmt.Errorf("llm/image: encode jpeg: %w", err)
 		}
 		return mediaType, out.Bytes(), nil
-	case "image/png":
+	case "image/png", "image/gif":
+		// A GIF goes on as a PNG of its first frame, which is all that models
+		// read of one, because not every provider takes the format.
 		if err := validateImageConfig(data); err != nil {
 			return "", nil, err
 		}
-		img, _, err := image.Decode(bytes.NewReader(data))
+		img, format, err := image.Decode(bytes.NewReader(data))
 		if err != nil {
-			return "", nil, fmt.Errorf("llm/image: decode png: %w", err)
+			return "", nil, fmt.Errorf("llm/image: decode png or gif: %w", err)
+		}
+		if format == "gif" {
+			// A frame may cover a part of the picture only.
+			config, _, err := image.DecodeConfig(bytes.NewReader(data))
+			if err != nil {
+				return "", nil, fmt.Errorf("llm/image: decode gif: %w", err)
+			}
+			whole := image.NewNRGBA(image.Rect(0, 0, config.Width, config.Height))
+			draw.Draw(whole, img.Bounds(), img, img.Bounds().Min, draw.Src)
+			img = whole
 		}
 		var out bytes.Buffer
 		if err := png.Encode(&out, img); err != nil {
 			return "", nil, fmt.Errorf("llm/image: encode png: %w", err)
 		}
-		return mediaType, out.Bytes(), nil
+		return "image/png", out.Bytes(), nil
 	case "image/webp":
 		if err := validateImageConfig(data); err != nil {
 			return "", nil, err
 		}
-		if _, _, err := image.Decode(bytes.NewReader(data)); err != nil {
+		_, format, err := image.Decode(bytes.NewReader(data))
+		if err != nil {
 			return "", nil, fmt.Errorf("llm/image: decode webp: %w", err)
+		}
+		if format == "gif" {
+			return "", nil, errors.New("llm/image: a gif named webp")
 		}
 		// x/image/webp is decode-only. Preserve the validated WebP bytes so
 		// image-generation routes can honor their promised output format.

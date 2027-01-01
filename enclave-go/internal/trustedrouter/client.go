@@ -2238,7 +2238,11 @@ func LookupHash(raw string) string {
 func EstimateInputTokens(req *qtypes.OpenAIChatRequest) int {
 	total := 0
 	for _, message := range req.Messages {
-		total += qtypes.ContentTokenEstimate(message.Content) + 4
+		estimate := qtypes.ContentTokenEstimate
+		if req.NativeContent {
+			estimate = qtypes.ClaudeTokenEstimate
+		}
+		total += estimate(message.Content) + 4
 	}
 	tools := req.Tools
 	if req.Response != nil && req.Response.NativeCustom != nil {
