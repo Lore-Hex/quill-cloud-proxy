@@ -519,11 +519,7 @@ func vertexGeminiTypedParts(ctx context.Context, parts []qtypes.ChatContentPart)
 }
 
 func vertexGeminiInlineData(ctx context.Context, rawURL string) (map[string]any, error) {
-	mediaType, data, err := loadImageBytes(ctx, rawURL)
-	if err != nil {
-		return nil, err
-	}
-	normalizedType, normalizedData, err := normalizeImageBytes(mediaType, data)
+	normalizedType, normalizedData, err := loadConversationImage(ctx, rawURL)
 	if err != nil {
 		return nil, err
 	}

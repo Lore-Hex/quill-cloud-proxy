@@ -72,12 +72,25 @@ func withChatPictures(content any) (any, error) {
 }
 
 // resultWithChatPictures is withChatPictures of a tool result that has some. A
-// picture is taken from no other place there than among its blocks.
+// picture is taken from no other place there than among its blocks, and asks for no
+// detail: not every provider reads that, and the estimate is made before one is
+// chosen.
 func resultWithChatPictures(content any) (any, error) {
 	if blocks, _ := content.([]any); !qtypes.HoldsBlocksAlone(blocks) {
 		return nil, &contentInputError{message: "a tool result with an image must hold content blocks alone, and no other tool result"}
 	}
-	return withChatPictures(content)
+	content, err := withChatPictures(content)
+	blocks, _ := content.([]any)
+	for i, item := range blocks { // which are withChatPictures' own
+		if block, _ := item.(map[string]any); qtypes.IsClaudePicture(stringValue(block["type"])) {
+			address, _ := imageURLAndDetail(block)
+			plain := maps.Clone(block)
+			plain["image_url"] = map[string]any{"url": address}
+			delete(plain, "detail")
+			blocks[i] = plain
+		}
+	}
+	return content, err
 }
 
 // chatPicture is a picture's block in the form of Chat Completions. One that has

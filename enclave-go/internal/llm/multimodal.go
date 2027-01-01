@@ -215,11 +215,7 @@ func chatPartFromAny(item any) (qtypes.ChatContentPart, error) {
 }
 
 func loadAnthropicImageSource(ctx context.Context, raw string) (map[string]any, error) {
-	mediaType, data, err := loadImageBytes(ctx, raw)
-	if err != nil {
-		return nil, err
-	}
-	normalizedType, normalizedData, err := normalizeImageBytes(mediaType, data)
+	normalizedType, normalizedData, err := loadConversationImage(ctx, raw)
 	if err != nil {
 		return nil, err
 	}

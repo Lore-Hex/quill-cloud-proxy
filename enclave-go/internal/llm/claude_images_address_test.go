@@ -5,6 +5,7 @@ package llm
 import (
 	"bytes"
 	"context"
+	"crypto/mlkem"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -13,9 +14,11 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/adapter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/maple"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 )
 
@@ -79,6 +82,43 @@ type sentOver struct {
 	err     error
 }
 
+const chutesTestID = "aac09863-35b4-5d9b-9b67-6e6a9d54273a"
+
+// chutesMachine is Chutes with one machine, which opens what is sealed for it.
+func chutesMachine(t *testing.T, sent *sentOver) pictureHost {
+	t.Helper()
+	machine, err := mlkem.GenerateKey768()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return func(r *http.Request) (*http.Response, error) {
+		sent.asked = true
+		answer := []byte("{}")
+		switch r.URL.Path {
+		case "/e2e/invoke":
+			sealed, err := io.ReadAll(r.Body)
+			if err != nil {
+				t.Error(err)
+			}
+			opened := decryptChutesTestRequest(t, sealed, machine)
+			delete(opened, "e2e_response_pk") // which is another one each time
+			wire, err := json.Marshal(opened)
+			if err != nil {
+				t.Error(err)
+			}
+			sent.path, sent.body = r.URL.Path, string(wire)
+			return nil, errors.New("no provider")
+		case "/e2e/instances/" + chutesTestID:
+			if answer, err = json.Marshal(chutesDiscoveryResponse{NonceExpiresIn: 60, Instances: []chutesInstance{{
+				InstanceID: "machine", E2EPubkey: base64.StdEncoding.EncodeToString(machine.EncapsulationKey().Bytes()), Nonces: []string{"1"},
+			}}}); err != nil {
+				t.Error(err)
+			}
+		}
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(bytes.NewReader(answer)), Request: r}, nil
+	}
+}
+
 // overRoutes sends a /v1/messages request over each kind of route as production does.
 func overRoutes(t *testing.T, request string) map[string]sentOver {
 	t.Helper()
@@ -104,10 +144,13 @@ func overRoutes(t *testing.T, request string) map[string]sentOver {
 			}
 			return err
 		},
-		"chutes": func(host *http.Client, _ *sentOver, req *qtypes.OpenAIChatRequest, body *qtypes.AnthropicMessagesRequest) error {
+		"chutes": func(_ *http.Client, sent *sentOver, req *qtypes.OpenAIChatRequest, body *qtypes.AnthropicMessagesRequest) error {
 			client := newChutesE2EE("key")
-			client.httpc = host
-			return client.InvokeStreaming(t.Context(), req, body, io.Discard, InvokeOptions{UpstreamModel: "test"})
+			client.httpc = &http.Client{Transport: chutesMachine(t, sent)}
+			client.verifyEvidence = func(context.Context, *chutesEvidenceEnvelope) (*chutesVerificationResult, error) {
+				return &chutesVerificationResult{ExpiresAt: client.now().Add(time.Hour)}, nil
+			}
+			return client.InvokeStreaming(t.Context(), req, body, io.Discard, InvokeOptions{UpstreamModel: chutesTestID})
 		},
 		"gemini": func(host *http.Client, _ *sentOver, req *qtypes.OpenAIChatRequest, body *qtypes.AnthropicMessagesRequest) error {
 			client := &aiStudioGeminiClient{apiKey: "key", baseURL: "https://provider.test/v1", httpc: host}
@@ -226,16 +269,13 @@ func TestEachPictureOfARequestIsFetchedOnce(t *testing.T) {
 		content = append(content, `{"type":"image","source":{"type":"url","url":"`+address+`"}}`)
 	}
 	// OpenAI's own models are asked over Responses once there is a tool.
-	paths := map[string]string{"chat": "/v1/chat/completions", "responses": "/v1/responses", "gemini": "/v1/models/gemini-3.1-pro:streamGenerateContent"}
+	paths := map[string]string{"chat": "/v1/chat/completions", "chutes": "/e2e/invoke", "responses": "/v1/responses", "gemini": "/v1/models/gemini-3.1-pro:streamGenerateContent"}
 	for route, sent := range overRoutes(t, `{"model":"test","max_tokens":64,"tools":[{"name":"look","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":[`+strings.Join(content, ",")+`]}]}`) {
 		if want, ok := paths[route]; ok && sent.path != want {
 			t.Errorf("%s: sent to %s, want %s", route, sent.path, want)
 		}
 		if !slices.Equal(sent.fetched, addresses) || !sent.asked {
 			t.Errorf("%s: fetched %q, asked %t, err = %v", route, sent.fetched, sent.asked, sent.err)
-		}
-		if route == "chutes" { // which seals it for a machine that it asks for first
-			continue
 		}
 		var wire any
 		if err := json.Unmarshal([]byte(sent.body), &wire); err != nil {
@@ -245,6 +285,66 @@ func TestEachPictureOfARequestIsFetchedOnce(t *testing.T) {
 		for colour, want := range map[string]int{"red": 3, "blue": 1} {
 			if got := strings.Count(named, `base64,`+colour+`"`) + strings.Count(named, `"data":"`+colour+`"`); got != want {
 				t.Errorf("%s: %d %s pictures in %s", route, got, colour, named)
+			}
+		}
+	}
+}
+
+// A moving picture goes on over every route, and from a chat request to Claude.
+func TestMovingPictureReachesEveryKindOfProvider(t *testing.T) {
+	moving, err := base64.StdEncoding.DecodeString(movingGIF)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for route, sent := range overRoutes(t, `{"model":"test","max_tokens":64,"messages":[{"role":"user","content":[`+claudeImage("image/gif", moving)+`]}]}`) {
+		if got := redPictures(t, sent.body); !sent.asked || got != 1 {
+			t.Errorf("%s: asked %t, err = %v, %d red pictures", route, sent.asked, sent.err, got)
+		}
+	}
+	content, err := anthropicContentWithFetchedImages(t.Context(), []any{map[string]any{"type": "image_url", "image_url": map[string]any{"url": "data:image/gif;base64," + movingGIF}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire, err := json.Marshal(content)
+	if got := redPictures(t, string(wire)); err != nil || got != 1 {
+		t.Errorf("claude: %d red pictures, %v", got, err)
+	}
+}
+
+func redPictures(t *testing.T, body string) int {
+	t.Helper()
+	var wire any
+	if err := json.Unmarshal([]byte(body), &wire); err != nil {
+		t.Errorf("%q: %v", body, err)
+	}
+	named := namedPictures(t, wire)
+	return strings.Count(named, `base64,red"`) + strings.Count(named, `"data":"red"`)
+}
+
+// A picture in a tool result has no detail to ask for, in whatever form it is: no
+// provider is told of one, and the estimate is the same.
+func TestPictureInAResultHasNoDetail(t *testing.T) {
+	request := func(detail string) string {
+		data := "data:image/png;base64," + base64.StdEncoding.EncodeToString(pictureOf(t, "red"))
+		return `{"model":"test","max_tokens":64,"messages":[{"role":"user","content":"look"},{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"look","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":[
+			{"type":"input_image",` + detail + `"image_url":"` + data + `"},{"type":"image_url","image_url":{` + detail + `"url":"` + data + `"}},{"type":"image_url",` + detail + `"image_url":{"url":"` + data + `"}}]}]}]}`
+	}
+	estimate := func(body string) int {
+		var native adapter.AnthropicNativeRequest
+		if err := json.Unmarshal([]byte(body), &native); err != nil {
+			t.Fatal(err)
+		}
+		return trustedrouter.EstimateInputTokens(adapter.MessagesToChatShim(&native))
+	}
+	plain := overRoutes(t, request(""))
+	for _, detail := range []string{"low", "auto", "high", "original"} {
+		asks := request(`"detail":"` + detail + `",`)
+		if got, want := estimate(asks), estimate(request("")); got != want || got < 3*1024 {
+			t.Errorf("%s: an estimate of %d, want %d", detail, got, want)
+		}
+		for route, sent := range overRoutes(t, asks) {
+			if !sent.asked || sent.body == "" || sent.body != plain[route].body || strings.Count(sent.body, "detail") != 0 {
+				t.Errorf("%s, %s: asked %t, err = %v, sent %s", route, detail, sent.asked, sent.err, namedPictures(t, sent.body))
 			}
 		}
 	}

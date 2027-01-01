@@ -253,6 +253,22 @@ func TestClaudePicturesReachClaudeUnchanged(t *testing.T) {
 // give the code under test the decoder that it has to bring itself.
 const movingGIF = "R0lGODlhBAAEAAAAACH/C05FVFNDQVBFMi4wAwEAAAAh+QQAAQAAACwBAAEAAgACAID/AAAAAAACAoRRACH5BAABAAAALAAAAAAEAAQAgAAA/wAAAAIEhI8JBQA7"
 
+// One is sent in a conversation alone. A picture that was generated, or that one is
+// made from, is refused as before, also under another format's name.
+func TestMovingPictureIsNoPictureToGenerateFrom(t *testing.T) {
+	for _, declared := range []string{"image/gif", "IMAGE/GIF; x=1", "image/png", "image/jpeg", "image/webp", ""} {
+		_, _, err := LoadNormalizedImage(t.Context(), "data:"+declared+";base64,"+movingGIF)
+		var refused interface{ ClientInputMessage() string }
+		if !errors.As(err, &refused) || refused.ClientInputMessage() != "invalid image input" {
+			t.Errorf("%q: err = %v", declared, err)
+		}
+	}
+	mediaType, data, err := LoadNormalizedImage(t.Context(), "data:image/png;base64,"+base64.StdEncoding.EncodeToString(pictureOf(t, "red")))
+	if err != nil || mediaType != "image/png" || len(data) == 0 {
+		t.Errorf("a PNG: %q of %d, %v", mediaType, len(data), err)
+	}
+}
+
 // The picture that goes on is the first frame, in its place on the whole.
 func TestMovingPictureIsSentAsItsFirstFrame(t *testing.T) {
 	data, err := base64.StdEncoding.DecodeString(movingGIF)

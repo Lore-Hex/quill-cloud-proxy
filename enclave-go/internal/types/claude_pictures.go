@@ -52,8 +52,9 @@ func claudeImageTokens(blocks []any) int {
 			// with it goes to no provider.
 			tokens += imageTokenEstimate("")
 		case kind == "tool_result":
+			// Nor has a picture here, whatever its form (resultWithChatPictures).
 			inside, _ := m["content"].([]any)
-			tokens += claudeImageTokens(inside) + removedImages(inside)*len(RemovedImage)/4
+			tokens += ClaudeImageCount(inside)*imageTokenEstimate("") + removedImages(inside)*len(RemovedImage)/4
 		case isImagePart(kind):
 			tokens += imageTokenEstimate(imageDetail(m))
 		}

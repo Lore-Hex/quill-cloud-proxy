@@ -30,7 +30,7 @@ func TestClaudePicturesAreCounted(t *testing.T) {
 		"in and beside one":      {`[{"type":"tool_result","tool_use_id":"a","content":[` + claudePicture + `]},` + claudePicture + `]`, 2, 2048},
 		"with a detail":          {`[{"type":"image","detail":"low","source":{"type":"base64","media_type":"image/png","data":"AAAA"}}]`, 1, 1024},
 		"a chat one, low":        {`[{"type":"input_image","detail":"low","image_url":"data:image/png;base64,AAAA"}]`, 1, 85},
-		"chat ones, in a result": {`[{"type":"tool_result","tool_use_id":"a","content":[{"type":"input_image","detail":"low","image_url":"data:image/png;base64,AAAA"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA","detail":"original"}},` + claudePicture + `]}]`, 3, 85 + 1700 + 1024},
+		"chat ones, in a result": {`[{"type":"tool_result","tool_use_id":"a","content":[{"type":"input_image","detail":"low","image_url":"data:image/png;base64,AAAA"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA","detail":"original"}},` + claudePicture + `]}]`, 3, 3 * 1024},
 		"taken out of results":   {`[{"type":"tool_result","tool_use_id":"a","content":[{"type":"text","text":"[An image was here. This model does not accept images.]"},{"type":"text","text":"[An image was here. This model does not accept images.]"}]}]`, 0, 27},
 		"in what is no result":   {`[{"type":"tool_result ","tool_use_id":"a","content":[` + claudePicture + `]}]`, 0, 1},
 		"what is no picture":     {`[{"type":"image ","source":{"type":"base64","media_type":"image/png","data":"AAAA"}},{"type":"Image","source":{"type":"base64","media_type":"image/png","data":"AAAA"}}]`, 0, 1},

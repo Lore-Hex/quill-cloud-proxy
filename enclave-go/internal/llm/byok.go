@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -1246,7 +1247,7 @@ func openAICompatiblePartsWithFetchedImages(
 }
 
 func openAICompatibleImageDataURL(ctx context.Context, raw string) (string, error) {
-	normalizedType, normalizedData, err := LoadNormalizedImage(ctx, raw)
+	normalizedType, normalizedData, err := loadConversationImage(ctx, raw)
 	if err != nil {
 		return "", err
 	}
@@ -1256,8 +1257,22 @@ func openAICompatibleImageDataURL(ctx context.Context, raw string) (string, erro
 // LoadNormalizedImage is the enclave-wide input-image boundary. Native image
 // generation adapters reuse the same URL, byte, format, dimension, and pixel
 // checks as chat/Responses vision so one provider cannot accidentally regain
-// an SSRF or decompression path that another adapter already closed.
+// an SSRF or decompression path that another adapter already closed. It takes no
+// GIF: what was generated and paid for must be the whole picture, and not the
+// first frame of one.
 func LoadNormalizedImage(ctx context.Context, raw string) (string, []byte, error) {
+	mediaType, data, err := loadImageBytes(ctx, raw)
+	if err != nil {
+		return "", nil, err
+	}
+	if contentTypeMedia(mediaType) == "image/gif" || bytes.HasPrefix(data, []byte("GIF8")) {
+		return "", nil, markImageInputError(errors.New("llm/image: unsupported image media type"))
+	}
+	return normalizeImageBytes(mediaType, data)
+}
+
+// loadConversationImage is a picture that somebody shows a model, a GIF too.
+func loadConversationImage(ctx context.Context, raw string) (string, []byte, error) {
 	mediaType, data, err := loadImageBytes(ctx, raw)
 	if err != nil {
 		return "", nil, err
