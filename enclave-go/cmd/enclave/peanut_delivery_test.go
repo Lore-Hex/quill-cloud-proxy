@@ -46,15 +46,23 @@ func (p *peanutWire) Write(b []byte) (int, error) {
 // Do not release the payment reply until visible text has crossed the
 // client socket. Merely sending headers or an empty role delta cannot pass.
 func TestPeanutDeliveryBeforePayment(t *testing.T) {
+	for _, model := range []string{trustedrouter.PeanutModel, trustedrouter.WalnutModel} {
+		t.Run(model, func(t *testing.T) { testLocalDeliveryBeforePayment(t, model) })
+	}
+}
+
+func testLocalDeliveryBeforePayment(t *testing.T, model string) {
+	endpoint := trustedrouter.LocalEndpoint(model)
 	for _, tc := range []struct {
-		name                             string
-		payment                          int
-		usage                            bool
-		badGrant, badPayment, disconnect bool
+		name                                         string
+		payment                                      int
+		usage                                        bool
+		badGrant, badPayment, disconnect, otherModel bool
 	}{
 		{name: "funded", payment: 200, usage: true}, {name: "declined", payment: 402, usage: true},
 		{name: "unavailable", payment: 503, usage: true}, {name: "without usage", payment: 402},
 		{name: "wrong digest", usage: true, badGrant: true},
+		{name: "other local grant", usage: true, otherModel: true},
 		{name: "unconfirmed hold", payment: 200, usage: true, badPayment: true},
 		{name: "disconnect", payment: 200, usage: true, disconnect: true},
 	} {
@@ -62,7 +70,7 @@ func TestPeanutDeliveryBeforePayment(t *testing.T) {
 			t.Setenv("QUILL_USAGE_HEARTBEAT", "on")
 			t.Setenv("TR_REGION", "us-central1")
 			t.Setenv("TR_INTERNAL_GATEWAY_TOKEN", "fixture")
-			body := fmt.Sprintf(`{"model":"hixtube/peanut","max_tokens":8,"stream":true,"stream_options":{"include_usage":%t},"messages":[{"role":"user","content":"synthetic"}],"provider":{"only":["hixtube"],"allow_fallbacks":false,"usage":"credits","min_privacy":"trusted"}}`, tc.usage)
+			body := fmt.Sprintf(`{"model":%q,"max_tokens":8,"stream":true,"stream_options":{"include_usage":%t},"messages":[{"role":"user","content":"synthetic"}],"provider":{"only":["hixtube"],"allow_fallbacks":false,"usage":"credits","min_privacy":"trusted"}}`, model, tc.usage)
 			conn := &peanutWire{scriptedConn: newScriptedConn(fmt.Sprintf("POST /v1/chat/completions HTTP/1.1\r\nAuthorization: Bearer test-peanut\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", len(body), body), nil), visible: make(chan struct{})}
 			conn.disconnect = tc.disconnect
 			var offers, payments, settles, refunds atomic.Int32
@@ -74,13 +82,20 @@ func TestPeanutDeliveryBeforePayment(t *testing.T) {
 				case spendlease.AuthorizePath:
 					var fields map[string]any
 					if json.Unmarshal(raw, &fields) != nil || r.Header.Get(spendlease.BootAuthHeader) == "" ||
-						fields["idempotency_key_source"] != "gateway" || fields["peanut_open_ms"] == nil {
+						fields["model"] != model || fields["idempotency_key_source"] != "gateway" || fields["peanut_open_ms"] == nil {
 						t.Error("missing signed local opening")
 						w.WriteHeader(400)
 						return
 					}
 					digest := fmt.Sprintf("%x", sha256.Sum256(raw))
-					route := map[string]any{"workspace_id": "workspace", "api_key_hash": "key", "region": "us-central1", "invocation_nonce": fields["invocation_nonce"], "model": trustedrouter.PeanutModel, "endpoint_id": trustedrouter.PeanutEndpoint, "provider": "trustedrouter", "upstream_model": trustedrouter.PeanutNative, "usage_type": "Credits"}
+					served := model
+					if tc.otherModel {
+						served = trustedrouter.WalnutModel
+						if model == served {
+							served = trustedrouter.PeanutModel
+						}
+					}
+					route := map[string]any{"workspace_id": "workspace", "api_key_hash": "key", "region": "us-central1", "invocation_nonce": fields["invocation_nonce"], "model": served, "endpoint_id": trustedrouter.LocalEndpoint(served), "provider": "trustedrouter", "upstream_model": trustedrouter.LocalNative(served), "usage_type": "Credits"}
 					if fields["peanut_delivery_v1"] == true {
 						offers.Add(1)
 						delete(fields, "peanut_delivery_v1")
@@ -117,8 +132,8 @@ func TestPeanutDeliveryBeforePayment(t *testing.T) {
 					if tc.badPayment {
 						digest = "not the approved payment"
 					}
-					route["candidate_prices"] = []trustedrouter.CandidatePrice{{EndpointID: trustedrouter.PeanutEndpoint, PriceHistoryVersion: 1, Rounding: "half_up_per_million", Rates: trustedrouter.PriceRates{InputMicroPerMillion: 10000, OutputMicroPerMillion: 10000}}}
-					proof := map[string]any{"authorization_id": "paid", "invocation_nonce": fields["invocation_nonce"], "request_sha256": digest, "selected_endpoint_id": trustedrouter.PeanutEndpoint, "started_at_ms": fields["peanut_open_ms"], "usage": map[string]any{"input_tokens": fields["estimated_input_tokens"]}, "accepted": true, "seq": 1, "expires_at_ms": time.Now().Add(time.Hour).UnixMilli(), "running_micro": 1, "cap_micro": 1}
+					route["candidate_prices"] = []trustedrouter.CandidatePrice{{EndpointID: endpoint, PriceHistoryVersion: 1, Rounding: "half_up_per_million", Rates: trustedrouter.PriceRates{InputMicroPerMillion: 10000, OutputMicroPerMillion: 10000}}}
+					proof := map[string]any{"authorization_id": "paid", "invocation_nonce": fields["invocation_nonce"], "request_sha256": digest, "selected_endpoint_id": endpoint, "started_at_ms": fields["peanut_open_ms"], "usage": map[string]any{"input_tokens": fields["estimated_input_tokens"]}, "accepted": true, "seq": 1, "expires_at_ms": time.Now().Add(time.Hour).UnixMilli(), "running_micro": 1, "cap_micro": 1}
 					_ = json.NewEncoder(w).Encode(map[string]any{"data": route, "peanut_open_v1": proof})
 				case "/internal/gateway/settle":
 					settles.Add(1)
@@ -146,7 +161,7 @@ func TestPeanutDeliveryBeforePayment(t *testing.T) {
 			client.ConfigureStageDBoot(signer)
 			provider := &peanutPreviewClient{}
 			provider.invoke = func(option llm.InvokeOptions, out io.Writer) error {
-				if option.EndpointID != trustedrouter.PeanutEndpoint || offers.Load() != 1 {
+				if option.Model != model || option.EndpointID != endpoint || option.UpstreamModel != trustedrouter.LocalNative(model) || offers.Load() != 1 {
 					t.Error("bad dispatch")
 				}
 				_, err := io.WriteString(out, strings.Replace(providerStreamTestResponse, "event: message_stop", `event: message_delta
@@ -163,7 +178,7 @@ event: message_stop`, 1))
 				return
 			}
 			resp, data := readHTTPResponseBody(t, bufio.NewReader(&conn.writes))
-			if tc.badGrant {
+			if tc.badGrant || tc.otherModel {
 				if offers.Load() != 1 || resp.StatusCode < 400 || strings.Contains(data, "data: ") || len(provider.endpoints()) != 0 || payments.Load() != 0 || settles.Load() != 0 {
 					t.Fatal("invalid delivery grant accepted")
 				}

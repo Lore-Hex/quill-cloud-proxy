@@ -16,7 +16,7 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/spendlease"
 )
 
-func repeatFixture(t *testing.T) (*Client, *PeanutConnection, context.Context, map[string]any, *Authorization, *SettleResult) {
+func repeatFixture(t *testing.T, model string) (*Client, *PeanutConnection, context.Context, map[string]any, *Authorization, *SettleResult) {
 	t.Helper()
 	signer, err := receipt.NewSigner()
 	if err != nil {
@@ -26,12 +26,13 @@ func repeatFixture(t *testing.T) (*Client, *PeanutConnection, context.Context, m
 	c.ConfigureStageDBoot(signer)
 	conn := new(PeanutConnection)
 	ctx := conn.Begin(t.Context())
-	body := map[string]any{"api_key_lookup_hash": "lookup", "model": PeanutModel, "estimated_input_tokens": 20, "provider": map[string]any{"only": []string{"hixtube"}}, "stream": true, "max_tokens": 32, "idempotency_key": "old", "peanut_open_ms": 123, "region": c.region}
-	o := &opening{start: time.Now(), proof: &openProof{RepeatWindowMS: 1000, AuthorizationID: "aid", Nonce: strings.Repeat("a", 32)}}
+	body := map[string]any{"api_key_lookup_hash": "lookup", "model": model, "estimated_input_tokens": 20, "provider": map[string]any{"only": []string{"hixtube"}}, "stream": true, "max_tokens": 32, "idempotency_key": "old", "peanut_open_ms": 123, "region": c.region}
+	o := &opening{start: time.Now(), proof: &openProof{RepeatWindowMS: 1000, AuthorizationID: "aid", Nonce: strings.Repeat("a", 32), Endpoint: LocalEndpoint(model)}}
+	o.offer.SelectedEndpointID = LocalEndpoint(model)
 	if c.takePeanutRepeat(ctx, o, body, o.proof.Nonce) != nil {
 		t.Fatal("first call local")
 	}
-	a := &Authorization{peanutOpen: o, AuthorizationID: "aid", Region: c.region, WorkspaceID: "ws", APIKeyHash: "key", InvocationNonce: o.proof.Nonce, CapMicro: 1, EndpointID: PeanutEndpoint, Provider: "trustedrouter", UpstreamModel: PeanutNative, UsageType: "Credits", Model: PeanutModel}
+	a := &Authorization{peanutOpen: o, AuthorizationID: "aid", Region: c.region, WorkspaceID: "ws", APIKeyHash: "key", InvocationNonce: o.proof.Nonce, CapMicro: 1, EndpointID: LocalEndpoint(model), Provider: "trustedrouter", UpstreamModel: LocalNative(model), UsageType: "Credits", Model: model}
 	a.pinControlPlaneEndpoint(0)
 	body["idempotency_key"] = "new"
 	body["peanut_open_ms"] = 456
@@ -40,7 +41,7 @@ func repeatFixture(t *testing.T) (*Client, *PeanutConnection, context.Context, m
 
 func TestPeanutOneUse(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		c, conn, ctx, body, a, paid := repeatFixture(t)
+		c, conn, ctx, body, a, paid := repeatFixture(t, PeanutModel)
 		c.ConfirmPeanutRepeat(ctx, a, paid)
 		next := conn.Begin(ctx)
 		c.ConfirmPeanutRepeat(ctx, a, paid)
@@ -67,11 +68,17 @@ func TestPeanutOneUse(t *testing.T) {
 }
 
 func TestPeanutRepeatDispatch(t *testing.T) {
-	if !trustedManagedRoutes[[3]string{"trustedrouter", PeanutModel, PeanutNative}] {
-		t.Skip("the production Peanut worker is GCP Linux amd64 only")
+	for _, model := range []string{PeanutModel, WalnutModel} {
+		t.Run(model, func(t *testing.T) { testRepeatDispatch(t, model) })
+	}
+}
+
+func testRepeatDispatch(t *testing.T, model string) {
+	if !trustedManagedRoutes[[3]string{"trustedrouter", model, LocalNative(model)}] {
+		t.Skip("local workers are GCP Linux amd64 only")
 	}
 	synctest.Test(t, func(t *testing.T) {
-		c, conn, ctx, body, a, paid := repeatFixture(t)
+		c, conn, ctx, body, a, paid := repeatFixture(t, model)
 		body["idempotency_key_source"] = idempotencyKeySourceGateway
 		body["route_type"] = "chat.completions"
 		body["peanut_delivery_v1"] = true
@@ -83,15 +90,18 @@ func TestPeanutRepeatDispatch(t *testing.T) {
 			var got map[string]any
 			if r.URL.Path != spendlease.AuthorizePath || r.Header.Get(spendlease.BootAuthHeader) == "" ||
 				json.NewDecoder(r.Body).Decode(&got) != nil || got["peanut_delivery_v1"] != nil ||
-				got["idempotency_key"] != "new" || got["invocation_nonce"] == a.InvocationNonce {
+				got["model"] != model || got["idempotency_key"] != "new" || got["invocation_nonce"] == a.InvocationNonce {
 				t.Error("payment was not a freshly signed ordinary authorization")
 			}
 			return &http.Response{StatusCode: 402, Body: io.NopCloser(strings.NewReader(`{"error":{"message":"no credit"}}`))}, nil
 		})}
-		next := c.WithLocalOpening(WithAuthorizationInvocation(conn.Begin(t.Context())), PeanutModel, time.Now(), 20)
+		next := c.WithLocalOpening(WithAuthorizationInvocation(conn.Begin(t.Context())), model, time.Now(), 20)
 		delivered, authority, err := c.authorizeAtDecodeSeam(next, "lookup", body, spendlease.EstimateRequest{})
 		if err != nil || !delivered.PeanutDelivery() || delivered.AuthorizationID != "" || authority != 0 || posts.Load() != 0 {
 			t.Fatal("local authorization did not produce a delivery-only decision")
+		}
+		if delivered.Model != model || delivered.RequestedModel != model || !validLocalAuthorization(delivered) {
+			t.Fatal("wrong local model on repeat")
 		}
 		first, second := delivered.StartPeanutPayment(), delivered.StartPeanutPayment()
 		if first() != nil || second() != nil || posts.Load() != 1 || conn.next.Load() != nil {
@@ -100,11 +110,33 @@ func TestPeanutRepeatDispatch(t *testing.T) {
 	})
 }
 
+func TestLocalRepeatModelBound(t *testing.T) {
+	for _, model := range []string{PeanutModel, WalnutModel} {
+		t.Run(model, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, conn, ctx, body, a, paid := repeatFixture(t, model)
+				c.ConfirmPeanutRepeat(ctx, a, paid)
+				if conn.next.Load() == nil {
+					t.Fatal("missing signed approval")
+				}
+				other := WalnutModel
+				if model == WalnutModel {
+					other = PeanutModel
+				}
+				body["model"] = other
+				if p := c.takePeanutRepeat(conn.Begin(ctx), &opening{}, body, strings.Repeat("b", 32)); p != nil || conn.next.Load() != nil {
+					t.Fatal("other model must consume but never use the approval")
+				}
+			})
+		})
+	}
+}
+
 func TestPeanutRepeatRestrictions(t *testing.T) {
 	for _, reason := range []string{"key", "provider", "limit", "tokens", "stale", "host", "other connection", "skipped", "old boot", "tamper", "nonce", "region", "waived", "pending", "expired", "not offered", "too long", "replay", "refund", "canceled"} {
 		t.Run(reason, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				c, conn, ctx, body, a, paid := repeatFixture(t)
+				c, conn, ctx, body, a, paid := repeatFixture(t, PeanutModel)
 				switch reason {
 				case "waived":
 					paid.CostMicrodollars = 0

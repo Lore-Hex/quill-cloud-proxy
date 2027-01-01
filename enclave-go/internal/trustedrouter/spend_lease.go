@@ -289,7 +289,7 @@ func (c *Client) authorizeAtDecodeSeamWithAdmission(
 			body["peanut_open_ms"] = o.offer.StartedAtMS
 		}
 	}
-	offerDelivery := open != nil && body["model"] == PeanutModel &&
+	offerDelivery := open != nil &&
 		body["idempotency_key_source"] == idempotencyKeySourceGateway && body["tags"] == nil
 	if offerDelivery {
 		body["peanut_delivery_v1"] = true
