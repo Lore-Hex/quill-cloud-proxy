@@ -901,6 +901,7 @@ func TestSealedItemMarkReferencesPinned(t *testing.T) {
 		{name: "SealedItem", file: "internal/trustedrouter/client.go", function: "FetchImage"},
 		{name: "SealedItem", file: "internal/trustedrouter/spend_lease.go", function: "authorizeAtDecodeSeamWithAdmission"},
 		{name: "SealedItem", file: rejectFile, function: "WithContractRejection"},
+		{name: "SealedItem", file: "internal/trustedrouter/fault.go", function: "WithFault"},
 		{name: "SealedItem", file: designFile, function: "PurchaseDesign"},
 		{name: "SealedItem", file: "internal/trustedrouter/frozen_terminal.go", function: "PostFrozenTerminal"},
 		{name: "SealedItem", file: stageCFile, function: "ReserveSpendLeaseAdmission"},

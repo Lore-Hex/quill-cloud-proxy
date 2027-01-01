@@ -11,6 +11,7 @@ import (
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/adapter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/llm"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 )
@@ -216,16 +217,21 @@ func (c *stageDController) startCadenceLocked() {
 			case <-c.stopCh:
 				return
 			case <-ticker.C:
-				c.mu.Lock()
-				if !c.heartbeatLost && !c.sliceInFlight && time.Since(c.lastAccepted) >= stageDHeartbeatInterval {
-					if err := c.sendHeartbeatLocked(c.seq + 1); err != nil {
-						c.markHeartbeatLostLocked(err)
-					}
-				}
-				c.mu.Unlock()
+				c.heartbeatIfIdle()
 			}
 		}
 	}()
+}
+
+func (c *stageDController) heartbeatIfIdle() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	defer panicguard.Catch("heartbeat", "", c.markHeartbeatLostLocked)
+	if !c.heartbeatLost && !c.sliceInFlight && time.Since(c.lastAccepted) >= stageDHeartbeatInterval {
+		if err := c.sendHeartbeatLocked(c.seq + 1); err != nil {
+			c.markHeartbeatLostLocked(err)
+		}
+	}
 }
 
 func (c *stageDController) stopCadence() {

@@ -5,6 +5,8 @@ import (
 	"io"
 	"sync"
 	"time"
+
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 )
 
 // sseKeepaliveEvery is how long a stream may be silent.
@@ -85,6 +87,7 @@ func startSSEKeepalive(ctx context.Context, out io.Writer, interval time.Duratio
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
+		defer panicguard.Catch("sse_keepalive", "", failed)
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {

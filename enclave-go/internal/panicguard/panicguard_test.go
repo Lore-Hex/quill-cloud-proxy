@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"net/url"
 	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -46,8 +48,22 @@ func TestCatchNamesTheTypesOfAFailedConversion(t *testing.T) {
 	}
 }
 
+// claimed is an error of ours that says it is the runtime's.
+type claimed struct{}
+
+func (claimed) Error() string { return private }
+func (claimed) RuntimeError() {}
+
+// rude panics when it is asked anything.
+type rude struct{ error }
+
+func (*rude) RuntimeError() {}
+
 func TestCatchQuotesNoValue(t *testing.T) {
-	for _, value := range []any{private, errors.New(private), fmt.Errorf("%s", private), struct{ S string }{private}} {
+	for _, value := range []any{
+		claimed{}, &claimed{}, (*claimed)(nil), (*url.Error)(nil), (*rude)(nil), &rude{}, (*runtime.TypeAssertionError)(nil),
+		fmt.Errorf("%s: %w", private, claimed{}),
+		private, errors.New(private), fmt.Errorf("%s", private), struct{ S string }{private}} {
 		report := caught(t, func() { panic(value) })
 		var log bytes.Buffer
 		write(&log, "rlog_1", report)
@@ -94,5 +110,16 @@ func TestALoopOutlivesAStepThatPanics(t *testing.T) {
 	}
 	if ran != 3 {
 		t.Fatalf("ran %d steps, want 3", ran)
+	}
+}
+
+func TestAFailureThatPanicsGoesNoFurther(t *testing.T) {
+	told := false
+	func() {
+		defer Catch("test", "", func(error) { told = true; panic(private) })
+		panic(private)
+	}()
+	if !told {
+		t.Fatal("nobody was told of the first panic")
 	}
 }

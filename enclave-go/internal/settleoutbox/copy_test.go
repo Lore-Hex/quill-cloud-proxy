@@ -177,6 +177,31 @@ func TestACopyIsWrittenAndRemovedOnceItIsNotNeeded(t *testing.T) {
 	})
 }
 
+// A store that panics loses the copy, not the process, and holds up no other copy.
+func TestACopyWhoseStorePanicsIsLost(t *testing.T) {
+	panics := 0
+	withCopies(t, nil, func(call string) error {
+		if strings.HasPrefix(call, "put a") || strings.HasPrefix(call, "delete a") {
+			panics++
+			panic("store")
+		}
+		return nil
+	}, func(t *testing.T, f *copyFixture) {
+		lost := f.Copy(terminalOf("a"), 1)
+		synctest.Wait()
+		lost.Drop()
+		f.expect(t, "lost", 0, nil, nil)
+		if panics != 2 {
+			t.Fatalf("%d panics, want one of the write and one of the removal", panics)
+		}
+		f.Copy(terminalOf("b"), 1)
+		f.expect(t, "next", 0, []string{"0s copy put b 1: ok"}, []string{"copies b"})
+		if len(f.copying) != 0 || len(f.slot) != 0 {
+			t.Fatalf("%d copies and %d writes still hold a place", len(f.copying), len(f.slot))
+		}
+	})
+}
+
 // Each way that the copy of a job is still on its way, or never arrives, when
 // its job has its answer.
 func TestDroppingACopyThatIsNotInTheBucketYet(t *testing.T) {

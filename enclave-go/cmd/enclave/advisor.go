@@ -749,6 +749,7 @@ func serveAdvisorNonStreaming(
 		writeFusionError(ctx, conn, trGateway, advisorRequestError(ctx, err))
 		return
 	}
+	defer refundUnclosedHold(ctx, trGateway, partnerAuth, parasailLiberty20TopLevelRoute, requestStarted, req.Metadata)
 	final, workerAttempts, advisorAttempts, adviceCalls, budgetExhausted, err := runAdvisor(ctx, br, req, config, trGateway, secretCache, bearer, requestID, requestLogID, originalInput, nil, 0, nil)
 	err = advisorRequestError(ctx, err)
 	if err != nil {
@@ -857,6 +858,7 @@ func serveAdvisorStreaming(
 		writeFusionError(ctx, conn, trGateway, advisorRequestError(ctx, err))
 		return
 	}
+	defer refundUnclosedHold(ctx, trGateway, partnerAuth, parasailLiberty20TopLevelRoute, requestStarted, req.Metadata)
 	if err := writeResponseHead(conn, 200, "text/event-stream"); err != nil {
 		refundPartnerTopLevel(
 			ctx,
@@ -1247,7 +1249,11 @@ func runAdvisorAdvice(
 		go func() {
 			defer wg.Done()
 			defer panicguard.Catch("advisor", requestLogID, func(err error) {
-				results[i] = advisorAdviceModelResult{Index: i, Model: advisorModel, Err: err}
+				// What it had answered by then was charged for.
+				results[i].Index, results[i].Model = i, advisorModel
+				if len(results[i].Attempts) == 0 {
+					results[i].Err = err
+				}
 			})
 			emitter.Event(map[string]any{
 				"event": "advisor.started",

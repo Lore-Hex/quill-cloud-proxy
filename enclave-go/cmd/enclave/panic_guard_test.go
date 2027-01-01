@@ -12,7 +12,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -20,7 +19,9 @@ import (
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/auth"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/byokcache"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/llm"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/websearch"
@@ -253,22 +254,171 @@ func TestAPanelMemberThatPanicsIsAMemberThatFailed(t *testing.T) {
 	})
 	t.Run("settlement", func(t *testing.T) {
 		ledger := &holdLedger{}
-		panel, err := runFusionPanel(t.Context(), &fakeStreamingLLM{}, request(), config, panickingGateway(t, ledger, "/internal/gateway/settle", 1), nil, "bearer", "panel", "rlog_panel")
+		queue := isolateSettlementRetries(t)
+		panel, err := runFusionPanel(t.Context(), allModels(), request(), config, panickingGateway(t, ledger, "/internal/gateway/settle", 1), nil, "bearer", "panel", "rlog_panel")
 		if err != nil || len(panel) != 2 {
 			t.Fatalf("panel=%+v err=%v", panel, err)
 		}
-		if _, settles, _ := ledger.calls(); settles != 1 {
-			t.Fatalf("settles=%d, want the other member settled", settles)
+		ledger.wantCalls(t, 2, 1, 0)
+		if len(queue.jobs) != 1 {
+			t.Fatalf("%d settlements wait for a retry, want the one that panicked", len(queue.jobs))
 		}
+	})
+	t.Run("event", func(t *testing.T) {
+		ledger := &holdLedger{}
+		stream := &panicsOn{text: `"panel.done"`}
+		panel, err := runFusionPanelObserved(t.Context(), allModels(), request(), config, ledger.gateway(t), nil, "bearer", "panel", "rlog_panel", stream, 0, nil)
+		if err != nil || len(panel) != 2 || panel[0].Result.Text != "Hello world" || panel[1].Result.Text != "Hello world" {
+			t.Fatalf("panel=%+v err=%v, want both answers, which were charged for", panel, err)
+		}
+		ledger.wantCalls(t, 2, 2, 0)
+	})
+	t.Run("start", func(t *testing.T) {
+		ledger := &holdLedger{}
+		stream := &panicsOn{text: `"panel.started"`}
+		if panel, err := runFusionPanelObserved(t.Context(), allModels(), request(), config, ledger.gateway(t), nil, "bearer", "panel", "rlog_panel", stream, 0, nil); err == nil {
+			t.Fatalf("panel=%+v, want none", panel)
+		}
+		ledger.wantCalls(t, 2, 0, 2)
 	})
 	t.Run("admission", func(t *testing.T) {
 		ledger := &holdLedger{}
-		_, err := runFusionPanel(t.Context(), &fakeStreamingLLM{}, request(), config, panickingGateway(t, ledger, "/internal/gateway/authorize", 1), nil, "bearer", "panel", "rlog_panel")
+		_, err := runFusionPanel(t.Context(), allModels(), request(), config, panickingGateway(t, ledger, "/internal/gateway/authorize", 1), nil, "bearer", "panel", "rlog_panel")
 		if err == nil {
 			t.Fatal("a panel that could not be admitted ran")
 		}
 		ledger.wantCalls(t, 1, 0, 1)
 	})
+}
+
+// allModels answers every model, and keeps nothing that two members could share.
+func allModels() llm.Client { return &panickingLLM{models: map[string]bool{}} }
+
+// panicsOn panics in each write that holds text.
+type panicsOn struct{ text string }
+
+func (w *panicsOn) Write(p []byte) (int, error) {
+	if strings.Contains(string(p), w.text) {
+		panic(panicText)
+	}
+	return len(p), nil
+}
+
+// A hold that the authorize gave is given back when what follows it panics, before the
+// caller has it.
+func TestAnAuthorizedCallThatPanicsGivesItsHoldBack(t *testing.T) {
+	ledger := &holdLedger{}
+	plane := ledger.transport(t)
+	gateway := trustedrouter.New("https://trustedrouter.com", "internal-token", &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		response, err := plane(r)
+		if r.URL.Path == "/internal/gateway/authorize" {
+			raw, _ := io.ReadAll(response.Body)
+			response.Body = io.NopCloser(strings.NewReader(strings.Replace(string(raw), `"usage_type":"Credits","limit_usage_type"`, `"byok_encrypted_secret":{"algorithm":"`+byokcache.AlgorithmV2+`"},"usage_type":"BYOK","limit_usage_type"`, 1)))
+		}
+		return response, err
+	})})
+	var failure error
+	func() {
+		defer panicguard.Catch("test", "", func(err error) { failure = err })
+		keys := byokcache.New(byokcache.Options{Now: func() time.Time { panic(panicText) }})
+		_, _, _ = authorizeFusionCall(t.Context(), &types.OpenAIChatRequest{Model: "openai/gpt-4o-mini", Messages: []types.OpenAIChatMessage{{Role: "user", Content: "hi"}}}, gateway, keys, "bearer", "fusion.panel", "id")
+	}()
+	if failure == nil {
+		t.Fatal("resolving the key did not panic")
+	}
+	ledger.wantCalls(t, 1, 0, 1)
+}
+
+// A settle that panicked may have been sent: it is asked again, not given up.
+func TestASettlementRetryThatPanicsIsRetried(t *testing.T) {
+	queue := isolateSettlementRetries(t)
+	queue.maxAttempts = 3
+	ledger := &holdLedger{}
+	gateway := panickingGateway(t, ledger, "/internal/gateway/settle", 2)
+	if status, body := postChat(t, gateway, &fakeStreamingLLM{}, `{"model":"openai/gpt-4o-mini","stream":true,"messages":[{"role":"user","content":"hi"}]}`); status != 200 {
+		t.Fatalf("status=%d body=%s", status, body)
+	}
+	for attempt := 1; attempt <= 2; attempt++ {
+		if len(queue.jobs) != 1 {
+			t.Fatalf("attempt %d: %d settlements wait, want one", attempt, len(queue.jobs))
+		}
+		queue.process(t.Context(), <-queue.jobs)
+	}
+	ledger.wantCalls(t, 1, 1, 0)
+	if len(queue.jobs) != 0 {
+		t.Fatalf("%d settlements still wait", len(queue.jobs))
+	}
+}
+
+// The end of a request asks who sent it. A panic there is reported too.
+func TestThePanicOfARequestsEndIsReported(t *testing.T) {
+	ledger := &holdLedger{}
+	conn := newScriptedConn(wirePost("/v1/chat/completions", `{"model":"openai/gpt-4o-mini","messages":"hi"}`), nil)
+	serveOne(context.Background(), conn, auth.New(nil), &fakeStreamingLLM{}, nil, nil, panickingGateway(t, ledger, "/internal/gateway/validate", 1), nil)
+	if response, body := readRawHTTPResponse(t, conn.writes.Bytes()); response.StatusCode != 400 {
+		t.Fatalf("status=%d body=%s, want the answer it already had", response.StatusCode, body)
+	}
+	if fault := ledger.fault(t); fault["where"] != "request_end" {
+		t.Fatalf("the control plane was told %v", fault)
+	}
+}
+
+// The status of an answer that has begun says 200, whatever ends it.
+func TestAPanicInsideAnAnswerIsReported(t *testing.T) {
+	isolateSettlementRetries(t)
+	ledger := &holdLedger{}
+	conn := &panicsAfterHead{scriptedConn: newScriptedConn(wirePost("/v1/chat/completions",
+		`{"model":"openai/gpt-4o-mini","stream":true,"messages":[{"role":"user","content":"hi"}]}`), nil)}
+	serveOne(context.Background(), conn, auth.New(nil), &fakeStreamingLLM{}, nil, nil, ledger.gateway(t), nil)
+	if fault := ledger.fault(t); fault["where"] != "request" {
+		t.Fatalf("the control plane was told %v", fault)
+	}
+}
+
+type panicsAfterHead struct {
+	*scriptedConn
+	wrote bool
+}
+
+func (c *panicsAfterHead) Write(p []byte) (int, error) {
+	if c.wrote {
+		panic(panicText)
+	}
+	c.wrote = true
+	return c.scriptedConn.Write(p)
+}
+
+// What runs beside the handler ends its stream as a failed write or heartbeat does.
+func TestWhatRunsBesideAStreamCatchesItsPanics(t *testing.T) {
+	t.Run("heartbeat", func(t *testing.T) {
+		canceled := false
+		c := &stageDController{
+			auth: &trustedrouter.Authorization{AuthorizationID: "auth_1"}, cancel: func() { canceled = true },
+			gateway: panickingGateway(t, &holdLedger{}, trustedrouter.HeartbeatPath, 1), ctx: t.Context(), config: stageDConfig{heartbeatBudget: time.Minute},
+		}
+		c.heartbeatIfIdle()
+		if !canceled || !c.heartbeatLost || !c.mu.TryLock() {
+			t.Fatalf("canceled=%t lost=%t, want the stream ended and the meter free", canceled, c.heartbeatLost)
+		}
+	})
+	t.Run("keepalive", onTestClock(func(t *testing.T) {
+		failed := make(chan error, 1)
+		_, stop := startSSEKeepalive(t.Context(), &panicsOn{text: "keepalive"}, time.Second, func(err error) { failed <- err })
+		if err := <-failed; err.Error() != "internal error" {
+			t.Fatal(err)
+		}
+		stop()
+	}))
+	t.Run("flush", onTestClock(func(t *testing.T) {
+		w := newSSEBatchWriter(&panicsOn{text: `"content":"b"`})
+		if _, err := io.WriteString(w, contentEvent("a")+contentEvent("b")); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Second)
+		if _, err := io.WriteString(w, contentEvent("c")); err == nil || err.Error() != "internal error" {
+			t.Fatalf("err=%v, want that of the flush", err)
+		}
+	}))
 }
 
 type panickingSearch struct{}
@@ -284,49 +434,78 @@ func TestASearchThatPanicsIsASearchThatFailed(t *testing.T) {
 	}
 }
 
-// unguardedGoroutines are the goroutines of this package that do no work for a
-// request or that only wait: a panic in one of them is a defect no request can reach.
-// Anything that reads what a caller or a provider sent belongs behind panicguard.Catch.
-var unguardedGoroutines = map[string]string{
-	"clientDisconnect":                      "asks the socket whether the client is there",
-	"cancelOnClientDisconnect":              "waits",
-	"serveWithDrainClock":                   "waits",
-	"startSSEKeepalive":                     "writes a fixed comment",
-	"startCadenceLocked":                    "sends a heartbeat",
-	"startProviderCircuitStats":             "counts",
-	"Start":                                 "starts a loop whose steps are guarded",
-	"deferUntilDue":                         "waits",
-	"launchProbe":                           "asks Privatemode's fixed question",
-	"execute":                               "writes a request of our own to a pipe",
-	"main":                                  "starts the process's own loops",
-	"startHealthListener":                   "net/http recovers in each request",
-	"maybeStartAttestSidecar":               "waits for a child",
-	"startGrowthAttempts":                   "sends the attempts",
-	"initializeReceiptSignerWithSpendLease": "mints the receipts' attestation",
-	"initializeSpeculation":                 "has a recover of its own",
-	"startSealingDrain":                     "asks the control plane whether to drain",
-	"startSealedCustodyWithMode":            "the custody manager has recovers of its own",
-	"startSealedShadowReports":              "has a recover of its own",
+// unguardedStarts are the goroutines and timers of this package that do no work for a
+// request, or only wait, or guard each step: how many a function starts, and why they
+// need no more. Anything that reads what a caller or a provider sent, or that writes to
+// one, defers panicguard.Catch.
+var unguardedStarts = map[string]struct {
+	starts int
+	why    string
+}{
+	"clientDisconnect":                      {1, "asks the socket whether the client is there"},
+	"cancelOnClientDisconnect":              {1, "waits"},
+	"answerContext":                         {1, "cancels"},
+	"serveWithDrainClock":                   {2, "wait"},
+	"startCadenceLocked":                    {1, "each heartbeat guards itself"},
+	"startProviderInvocation":               {1, "invokeProviderStream guards itself"},
+	"runAuthorizedFusionCallAttempt":        {1, "invokeProviderStream guards itself"},
+	"invokeProviderStream":                  {1, "closes a pipe"},
+	"startDesignWorker":                     {1, "each step is guarded"},
+	"Start":                                 {2, "each step is guarded"},
+	"deferUntilDue":                         {1, "waits"},
+	"startProviderCircuitStats":             {1, "counts"},
+	"execute":                               {1, "writes a request of our own to a pipe"},
+	"main":                                  {1, "starts the process's own loops"},
+	"startHealthListener":                   {1, "net/http recovers in each request"},
+	"maybeStartAttestSidecar":               {1, "waits for a child"},
+	"startGrowthAttempts":                   {1, "sends the attempts"},
+	"initializeReceiptSignerWithSpendLease": {1, "mints the receipts' attestation"},
+	"initializeSpeculation":                 {1, "has a recover of its own"},
+	"startSealingDrain":                     {1, "asks the control plane whether to drain"},
+	"startSealedCustodyWithMode":            {1, "the custody manager has recovers of its own"},
+	"startSealedShadowReports":              {2, "have recovers of their own"},
+	"newShadowClosing":                      {1, "closes"},
 }
 
-func TestEveryGoroutineOfARequestCatchesItsPanics(t *testing.T) {
+// starting returns what a go statement or a timer runs, or nil.
+func starting(node ast.Node) ast.Expr {
+	switch node := node.(type) {
+	case *ast.GoStmt:
+		return node.Call.Fun
+	case *ast.CallExpr:
+		if function, ok := node.Fun.(*ast.SelectorExpr); ok && function.Sel.Name == "AfterFunc" {
+			return node.Args[len(node.Args)-1]
+		}
+	}
+	return nil
+}
+
+func TestWhateverARequestStartsCatchesItsPanics(t *testing.T) {
 	files, err := filepath.Glob("*.go")
 	if err != nil {
 		t.Fatal(err)
 	}
-	starts := map[string]bool{}
+	starts := map[string]int{}
+	places := map[string][]string{}
 	for _, name := range files {
 		if strings.HasSuffix(name, "_test.go") {
 			continue
 		}
-		source, err := os.ReadFile(name)
+		set := token.NewFileSet()
+		file, err := parser.ParseFile(set, name, nil, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
-		set := token.NewFileSet()
-		file, err := parser.ParseFile(set, name, source, 0)
-		if err != nil {
-			t.Fatal(err)
+		called := func(call *ast.CallExpr) string {
+			switch function := call.Fun.(type) {
+			case *ast.Ident:
+				return function.Name
+			case *ast.SelectorExpr:
+				if from, ok := function.X.(*ast.Ident); ok {
+					return from.Name + "." + function.Sel.Name
+				}
+			}
+			return ""
 		}
 		for _, declaration := range file.Decls {
 			function, ok := declaration.(*ast.FuncDecl)
@@ -334,27 +513,34 @@ func TestEveryGoroutineOfARequestCatchesItsPanics(t *testing.T) {
 				continue
 			}
 			ast.Inspect(function, func(node ast.Node) bool {
-				statement, ok := node.(*ast.GoStmt)
-				if !ok {
+				work := starting(node)
+				if work == nil {
 					return true
 				}
-				text := string(source[set.Position(statement.Pos()).Offset:set.Position(statement.End()).Offset])
-				guarded := strings.Contains(text, "defer panicguard.Catch(") || strings.Contains(text, "panicguard.Step(") ||
-					strings.Contains(text, "invokeProviderStream(") // guards itself
-				if guarded {
-					return true
+				if named, ok := work.(*ast.Ident); ok && named.Name == "invokeProviderStream" {
+					return true // it defers its own
 				}
-				starts[function.Name.Name] = true
-				if _, known := unguardedGoroutines[function.Name.Name]; !known {
-					t.Errorf("%s: %s starts a goroutine without panicguard.Catch: one panic there stops the gateway", set.Position(statement.Pos()), function.Name.Name)
+				if literal, ok := work.(*ast.FuncLit); ok {
+					for _, statement := range literal.Body.List {
+						if deferred, ok := statement.(*ast.DeferStmt); ok && called(deferred.Call) == "panicguard.Catch" {
+							return true
+						}
+					}
 				}
+				starts[function.Name.Name]++
+				places[function.Name.Name] = append(places[function.Name.Name], set.Position(node.Pos()).String())
 				return true
 			})
 		}
 	}
-	for name := range unguardedGoroutines {
-		if !starts[name] {
-			t.Errorf("%s starts no unguarded goroutine: take it off the list", name)
+	for name, n := range starts {
+		if known := unguardedStarts[name]; known.starts != n {
+			t.Errorf("%s starts %d goroutines or timers without panicguard.Catch (%s), want %d: one panic there stops the gateway", name, n, strings.Join(places[name], ", "), known.starts)
+		}
+	}
+	for name := range unguardedStarts {
+		if starts[name] == 0 {
+			t.Errorf("%s starts nothing unguarded: take it off the list", name)
 		}
 	}
 }

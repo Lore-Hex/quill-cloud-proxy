@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/streamhttp"
 )
@@ -302,10 +303,14 @@ func startIn(slots chan uint32, ctx context.Context, key, scope string, body []b
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		err := relay(reader, w, wait)
-		cancel()
-		_ = wait()
-		_ = w.CloseWithError(err)
+		var err error
+		defer func() {
+			cancel()
+			_ = wait()
+			_ = w.CloseWithError(err)
+		}()
+		defer panicguard.Catch("maple_relay", "", func(failure error) { err = failure })
+		err = relay(reader, w, wait)
 	}()
 	return 200, &responseBody{PipeReader: r, cancel: cancel, done: done}, nil
 }

@@ -64,7 +64,7 @@ func (identity *requestAuditIdentity) resolveFailure(
 	if _, _, sealed := trustedrouter.SealedItem(ctx); trustedrouter.HasAuctionGrant(ctx) || sealed {
 		return
 	}
-	if status > 0 && status < 400 {
+	if status > 0 && status < 400 && identity.fault == nil {
 		return
 	}
 	if identity.workspaceID != "" && identity.fault == nil || bearer == "" || gateway == nil || !gateway.Enabled() {

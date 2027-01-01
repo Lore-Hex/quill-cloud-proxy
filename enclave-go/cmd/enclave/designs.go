@@ -165,7 +165,9 @@ func startDesignWorker(ctx context.Context, control *trustedrouter.Client, p *de
 			case <-timer.C:
 			}
 			claim, cancel := context.WithTimeout(ctx, 8*time.Second)
-			jobs, err := control.ClaimDesigns(claim)
+			var jobs []trustedrouter.DesignPurchase
+			err := panicguard.ErrInternal
+			panicguard.Step("design_claim", "", func() { jobs, err = control.ClaimDesigns(claim) })
 			cancel()
 			if err != nil {
 				fmt.Fprintln(os.Stderr, "enclave.design_claim_unavailable")

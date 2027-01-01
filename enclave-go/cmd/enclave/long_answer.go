@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/adapter"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/streamhttp"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 )
@@ -94,6 +95,7 @@ func limitAnswer(ctx context.Context, conn io.Writer, streamed bool) (context.Co
 		looked := make(chan struct{})
 		timer := time.AfterFunc(time.Until(watch.from), func() {
 			defer close(looked)
+			defer panicguard.Catch("answer_watch", "", nil)
 			watch.look()
 		})
 		end = func() {

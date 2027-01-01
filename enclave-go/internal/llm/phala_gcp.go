@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
 	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/upstreamcert"
@@ -187,7 +188,8 @@ func (c *phalaCache) refresh(ctx context.Context, start time.Time) (phalaBinding
 }
 
 func (c *phalaCache) get(ctx context.Context) (phalaBinding, error) {
-	flight := c.flight.DoChan(phalaEmbeddingModel, func() (any, error) {
+	flight := c.flight.DoChan(phalaEmbeddingModel, func() (binding any, failure error) {
+		defer panicguard.Catch("attestation", "", func(err error) { binding, failure = nil, err })
 		c.mu.Lock()
 		start := time.Now()
 		old, blocked := c.current, start.Before(c.retryAfter)

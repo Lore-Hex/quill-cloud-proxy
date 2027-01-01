@@ -368,10 +368,10 @@ func TestHandlerExitWithoutATerminalRefundsTheHoldOnce(t *testing.T) {
 			"POST /v1/chat/completions HTTP/1.1\r\nAuthorization: Bearer test-user-bearer\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s",
 			len(requestBody), requestBody,
 		), nil)}
-		if !recoverPanic(func() {
+		if recoverPanic(func() {
 			serveOne(context.Background(), conn, auth.New(nil), &fakeStreamingLLM{}, nil, nil, gateway, nil)
 		}) {
-			t.Fatal("the handler was expected to panic")
+			t.Fatal("the panic left its request") // also that of the answer which tells of it
 		}
 		ledger.wantCalls(t, 1, 0, 1)
 		if got := ledger.refundTypes(); got[0] != "gateway_exit_without_terminal" {

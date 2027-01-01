@@ -856,6 +856,14 @@ func serveOneRequest(
 			acceptLogged = true
 		}
 	}
+	// For a defect of the end of the request itself, below.
+	defer panicguard.Catch("request_end", requestLogID, func(err error) {
+		keepAlive = false
+		statsConn.DisableResponseReuse()
+		end := requestAuditIdentity{}
+		errors.As(err, &end.fault)
+		end.resolveFailure(ctx, trGateway, requestBearer, requestRoute, 0)
+	})
 	defer func() {
 		if keepAlive && !statsConn.ResponseReusable() {
 			keepAlive = false

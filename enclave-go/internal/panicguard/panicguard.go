@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path"
+	"reflect"
 	"runtime"
 	"strings"
 )
@@ -49,6 +50,12 @@ func Catch(where, requestLogID string, failed func(error)) {
 	report := describe(where, value)
 	write(os.Stderr, requestLogID, report)
 	if failed != nil {
+		// What is left to do can hit a defect of its own.
+		defer func() {
+			if again := recover(); again != nil {
+				write(os.Stderr, requestLogID, describe(where+" failure", again))
+			}
+		}()
 		failed(report)
 	}
 }
@@ -67,12 +74,28 @@ func write(w io.Writer, requestLogID string, report *Report) {
 // describe must run while the panic is being recovered: the frames of a panicking
 // goroutine are still there while its deferred functions run.
 func describe(where string, value any) *Report {
-	kind := fmt.Sprintf("%T", value)
-	var fault runtime.Error
-	if err, ok := value.(error); ok && errors.As(err, &fault) {
-		kind = fault.Error()
+	return &Report{Where: where, Kind: shorten(kindOf(value)), Frames: frames()}
+}
+
+// kindOf asks only the runtime's own errors for their text. The method of any other
+// type can quote a request, or panic itself.
+func kindOf(value any) string {
+	kind := reflect.TypeOf(value)
+	fault, ok := value.(runtime.Error)
+	if !ok {
+		return kind.String()
 	}
-	return &Report{Where: where, Kind: shorten(kind), Frames: frames()}
+	named := kind
+	if kind.Kind() == reflect.Pointer {
+		if reflect.ValueOf(value).IsNil() {
+			return kind.String()
+		}
+		named = kind.Elem()
+	}
+	if named.PkgPath() != "runtime" {
+		return kind.String()
+	}
+	return fault.Error()
 }
 
 func frames() []string {

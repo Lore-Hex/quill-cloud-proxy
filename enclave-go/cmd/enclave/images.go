@@ -231,6 +231,7 @@ func serveImages(
 	generationCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	pr, pw := io.Pipe()
+	defer pr.Close()
 	selectedRoute := newSelectedRouteTracker()
 	go invokeProviderStream(generationCtx, br, req, anthropicReq, pw, invokeOptions, true, authorization, selectedRoute, requestLogID, true, false)
 	result, collectErr := adapter.CollectAnthropicTextStrict(pr)

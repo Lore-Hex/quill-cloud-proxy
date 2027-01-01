@@ -1808,11 +1808,14 @@ func runFusionPanelObserved(
 		go func(i int, model string) {
 			defer wg.Done()
 			defer panicguard.Catch("fusion_panel", requestLogID, func(err error) {
-				successes[i], errs[i] = false, err
+				if successes[i] {
+					return // it had answered, and was charged for that
+				}
+				errs[i] = err
 				text := fmt.Sprintf("[panel member %d, model %s failed before producing an answer: %s]", i+1, model, err.Error())
 				panel[i] = fusionCallResult{Result: adapter.StreamResult{Text: text, FinishReason: "error"}, PublicText: text, Model: model}
-				refundUnclosedHold(ctx, trGateway, authorizations[i].authz, "fusion.panel", authorizations[i].started, requests[i].Metadata)
 			})
+			defer refundUnclosedHold(ctx, trGateway, authorizations[i].authz, "fusion.panel", authorizations[i].started, requests[i].Metadata)
 			emit(map[string]any{
 				"event": "panel.started",
 				"stage": "panel",
@@ -2232,6 +2235,7 @@ func runAuthorizedFusionCallAttempt(
 	authorization fusionCallAuthorization,
 ) (call fusionCallResult, callErr error) {
 	authz, options, requestStarted := authorization.authz, authorization.options, authorization.started
+	defer refundUnclosedHold(ctx, trGateway, authz, routeType, requestStarted, req.Metadata)
 	defer func() { call.ExcludeReasoning = req.ExcludeReasoning }()
 	if len(options) > 0 && options[0].Model != "" {
 		req.Model = options[0].Model
@@ -2256,6 +2260,7 @@ func runAuthorizedFusionCallAttempt(
 	}
 	overthinking := fusionOverthinkingConfig(req.Model, routeType, allowOverthinkingRescue, fusionIsSynthCodeSubrequest(req))
 	pr, pw := io.Pipe()
+	defer pr.Close() // a provider that still writes is let go, however this ends
 	selectedRoute := newSelectedRouteTracker()
 	// Preserve actual upstream attempts even on errors, so callers can aggregate
 	// refunded calls and retries. A rescue contributes its own counts as well.
@@ -3118,6 +3123,12 @@ func authorizeFusionCall(
 		// failures remain terminal.
 		return nil, nil, fusionClassifyAuthorizationError(err)
 	}
+	handedOver, started := false, time.Now()
+	defer func() {
+		if !handedOver {
+			refundUnclosedHold(ctx, trGateway, authz, routeType, started, req.Metadata)
+		}
+	}()
 	options, err := invokeOptionsForAuthorization(ctx, secretCache, authz)
 	if err != nil {
 		refundFusionCallAfter(ctx, trGateway, authz, 502, "byok_secret_error", 0.001, req.Metadata)
@@ -3134,6 +3145,7 @@ func authorizeFusionCall(
 		refundFusionCallAfter(ctx, trGateway, authz, 502, "decide_host_pin_violation", 0.001, req.Metadata)
 		return authz, nil, err
 	}
+	handedOver = true
 	return authz, options, nil
 }
 
