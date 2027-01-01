@@ -217,6 +217,15 @@ func PrepareChatRequest(provider, upstreamModel string, req *qtypes.OpenAIChatRe
 		}
 		payload = wire
 		path = "/responses"
+	} else if normalizeDirectProvider(provider) == "river" && upstreamID == riverBaseNative {
+		if options.wireModel != "" || !riverBaseInput(req, body) {
+			return PreparedChatRequest{}, invalidRiverBaseInput()
+		}
+		path = "/completions"
+		payload, err = riverBasePayload(reqBody)
+		if err != nil {
+			return PreparedChatRequest{}, err
+		}
 	} else if normalizeDirectProvider(provider) == "openai" {
 		if err := applyOpenAIChatReasoning(upstreamID, req, &reqBody); err != nil {
 			return PreparedChatRequest{}, err
