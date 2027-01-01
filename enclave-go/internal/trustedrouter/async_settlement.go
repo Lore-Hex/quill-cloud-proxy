@@ -58,6 +58,7 @@ type asyncSettlementRequest struct {
 	Raw      billingv1.RawUsage         `json:"raw_usage"`
 	Observed billingv1.Eligibility      `json:"observed"`
 	Terminal billingv1.TerminalEnvelope `json:"terminal"`
+	Activity *settleActivity            `json:"activity,omitempty"`
 }
 
 // asyncCohort is a route that AuthorizeWithRoute asks a ticket for. The router
@@ -203,7 +204,7 @@ func buildAsyncSettlement(a *asyncAuthorization, usage Usage) (asyncSettlementRe
 	if err := billingv1.ValidateEnvelope(a.snapshot, terminal); err != nil {
 		return body, err
 	}
-	return asyncSettlementRequest{a.raw, a.ticket, raw, observed, terminal}, nil
+	return asyncSettlementRequest{Snapshot: a.raw, Ticket: a.ticket, Raw: raw, Observed: observed, Terminal: terminal}, nil
 }
 
 func asyncLog(event, reason string) {
@@ -242,6 +243,9 @@ func (c *Client) tryAsyncSettlement(ctx context.Context, auth *Authorization, us
 			}
 			asyncLog("fallback", reason)
 			return nil, nil
+		}
+		if auth.SettlementActivity {
+			body.Activity = settleActivityOf(ctx, usage)
 		}
 		a.frozen, err = json.Marshal(body)
 		if err != nil {

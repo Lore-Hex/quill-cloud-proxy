@@ -1,0 +1,212 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"math"
+	"net"
+	"net/http"
+	"reflect"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/auth"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/billingv1"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/llm"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
+)
+
+// A settle with a ticket says of its request what the settle without one says,
+// where the request's authorization allows it. Where it doesn't, it says what it
+// used and nothing else, as before.
+func TestSettleWithATicketSaysWhoAsked(t *testing.T) {
+	for _, route := range []struct{ name, path, body string }{
+		{"chat.completions", "/v1/chat/completions", `{"model":"openai/billing-v1","stream":%t,"user":"user-7","metadata":%s,"messages":[{"role":"user","content":"private prompt"}]}`},
+		{"responses", "/v1/responses", `{"model":"openai/billing-v1","stream":%t,"user":"user-7","metadata":%s,"input":"private prompt"}`},
+		{"messages", "/v1/messages", `{"model":"openai/billing-v1","stream":%t,"metadata":%s,"max_tokens":32,"messages":[{"role":"user","content":"private prompt"}]}`},
+	} {
+		for _, stream := range []bool{false, true} {
+			for _, monitor := range []bool{false, true} {
+				if monitor && route.name == "messages" {
+					continue // whose metadata holds a user and nothing else
+				}
+				t.Run(fmt.Sprintf("%s/stream=%t/monitor=%t", route.name, stream, monitor), onTestClock(func(t *testing.T) {
+					metadata := `{}`
+					if monitor {
+						metadata = `{"trustedrouter_synthetic":"true"}`
+					}
+					call := activityCall{route: route.name, path: route.path, body: fmt.Sprintf(route.body, stream, metadata), stream: stream}
+					older, _ := call.settle(t, "")
+					plain, _ := call.settle(t, `null`)
+					with, id := call.settle(t, `true`)
+
+					want := map[string]any{
+						"v": 1.0, "app": "Example App", "finish_reason": "stop", "elapsed_ms": 1500.0,
+						"http_referer": "https://app.example/chat?of=1", "app_categories": []any{"cli-agent", "chat"}, "gateway_request_id": id,
+						"client": map[string]any{"v": 1.0, "source": "stainless", "sdk": "openai-python", "sdk_version": "1.2.3", "lang": "python", "os": "linux", "arch": "arm64", "attempt": 1.0},
+					}
+					if route.name != "messages" { // whose settle has never said these two
+						want["user"], want["session_id"] = "user-7", "session-7"
+					}
+					if stream {
+						want["first_token_ms"] = 300.0
+					}
+					if monitor {
+						want["synthetic"] = true
+					}
+					if got := with["activity"]; !reflect.DeepEqual(got, want) {
+						t.Fatalf("the settle says\n%v\nwant\n%v", got, want)
+					}
+					// The older wire says the same, each in its own words.
+					if older["user"] != want["user"] || older["session_id"] != want["session_id"] {
+						t.Errorf("the older wire has the user %v and the session %v", older["user"], older["session_id"])
+					}
+					for name, value := range want {
+						same := older[name]
+						switch name {
+						case "v":
+							continue
+						case "elapsed_ms", "first_token_ms":
+							seconds, _ := older[strings.TrimSuffix(name, "_ms")+"_seconds"].(float64)
+							same = math.Round(seconds * 1000)
+						case "synthetic":
+							tags, _ := older["metadata"].(map[string]any)
+							same = tags["trustedrouter_synthetic"] == "true"
+						case "gateway_request_id":
+							continue // each request has its own
+						}
+						if !reflect.DeepEqual(same, value) {
+							t.Errorf("the older wire's %s is %v, and this one's %v", name, same, value)
+						}
+					}
+					// And nothing else of the settle changes.
+					delete(with, "activity")
+					if len(with) != 5 || len(plain) != 5 {
+						t.Fatalf("the settle has %d members beside it, and had %d", len(with), len(plain))
+					}
+					with["settlement_ticket"], plain["settlement_ticket"] = nil, nil // which says when it was given
+					if !reflect.DeepEqual(with, plain) {
+						t.Fatalf("what it used is\n%v\nand was\n%v", with, plain)
+					}
+				}))
+			}
+		}
+	}
+}
+
+type activityCall struct {
+	route, path, body string
+	stream            bool
+}
+
+// inTime streams its first words after 300 milliseconds and its end 1200 later.
+type inTime struct{}
+
+func (inTime) InvokeStreaming(_ context.Context, _ *types.OpenAIChatRequest, _ *types.AnthropicMessagesRequest, out io.Writer, _ ...llm.InvokeOptions) error {
+	first, end, _ := strings.Cut(openAICacheWire, "event: message_delta")
+	time.Sleep(300 * time.Millisecond)
+	if _, err := io.WriteString(out, first); err != nil {
+		return err
+	}
+	time.Sleep(1200 * time.Millisecond)
+	_, err := io.WriteString(out, "event: message_delta"+end)
+	return err
+}
+
+// settle sends the request as a client does, and returns its settle and the
+// request id that the client reads. allowed is what authorize says of the
+// activity; without any it gives no ticket either.
+func (c activityCall) settle(t *testing.T, allowed string) (settled map[string]any, requestID string) {
+	t.Helper()
+	t.Setenv("QUILL_USAGE_HEARTBEAT", "off")
+	t.Setenv("QUILL_TERMINATE_AT_CAP", "off")
+	t.Setenv("TR_ASYNC_SETTLE_NEGOTIATE", "on")
+	resetProviderCircuitsForTest(t, time.Now)
+	raw, err := json.Marshal(asyncAuthorizeResponse(t, c.route, "openai", c.stream, false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var authorized struct {
+		Data map[string]json.RawMessage `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &authorized); err != nil {
+		t.Fatal(err)
+	}
+	if allowed == "" {
+		delete(authorized.Data, "settlement_ticket")
+	} else {
+		authorized.Data["settlement_activity"] = json.RawMessage(allowed)
+	}
+	var noted sync.Mutex
+	settles := 0
+	router := withoutNetwork(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		noted.Lock()
+		defer noted.Unlock()
+		switch r.URL.Path {
+		case "/internal/gateway/authorize":
+			_ = json.NewEncoder(w).Encode(authorized)
+		case "/internal/gateway/settle":
+			settles++
+			if strings.Contains(string(body), "private prompt") {
+				t.Errorf("the settle holds a word of the prompt: %s", body)
+			}
+			if err := json.Unmarshal(body, &settled); err != nil {
+				t.Error(err)
+			}
+			if allowed == "" {
+				_, _ = io.WriteString(w, `{"data":{"settled":true,"disposition":"finalized","cost_microdollars":347}}`)
+				return
+			}
+			var sent struct {
+				Terminal billingv1.TerminalEnvelope `json:"terminal"`
+			}
+			if err := json.Unmarshal(body, &sent); err != nil {
+				t.Error(err)
+			}
+			hash, err := billingv1.CanonicalHash(sent.Terminal)
+			if err != nil {
+				t.Error(err)
+			}
+			w.WriteHeader(202)
+			_, _ = fmt.Fprintf(w, `{"data":{"acceptance":{"status":"accepted","payload_hash":%q,"settlement_status":"pending"},"trusted_router_settlement":{"v":1,"settlement_id":"auth-v1.settle","settlement_status":"pending","cost_microdollars":%d,"status_url":"/v1/settlements/auth-v1.settle","poll_after_ms":1000}}}`, hash, sent.Terminal.ChargeMicro)
+		default:
+			t.Errorf("unexpected call to %s", r.URL.Path)
+			w.WriteHeader(500)
+		}
+	}))
+	served, client := net.Pipe()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		serveOne(t.Context(), served, auth.New(nil), inTime{}, nil, nil, trustedrouter.New("http://127.0.0.1:18080", "test", router), nil)
+	}()
+	if _, err := fmt.Fprintf(client, "POST %s HTTP/1.1\r\nHost: api.example\r\nConnection: close\r\nAuthorization: Bearer key\r\nContent-Type: application/json\r\n"+
+		"X-Title: Example App\r\nHTTP-Referer: https://app.example/chat?of=1\r\nX-OpenRouter-Categories: cli-agent, chat\r\nX-Session-Id: session-7\r\n"+
+		"User-Agent: OpenAI/Python 1.2.3\r\nX-Stainless-Lang: python\r\nX-Stainless-OS: Linux\r\nX-Stainless-Arch: arm64\r\nX-Stainless-Retry-Count: 1\r\n"+
+		"Content-Length: %d\r\n\r\n%s", c.path, len(c.body), c.body); err != nil {
+		t.Fatal(err)
+	}
+	response, err := http.ReadResponse(bufio.NewReader(client), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply, err := io.ReadAll(response.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = client.Close()
+	<-done
+	noted.Lock()
+	defer noted.Unlock()
+	if response.StatusCode != 200 || settles != 1 {
+		t.Fatalf("status %d, %d settles: %s", response.StatusCode, settles, reply)
+	}
+	return settled, response.Header.Get("X-Request-Id")
+}
