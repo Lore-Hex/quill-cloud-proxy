@@ -22,7 +22,7 @@
 # Build only the MIT client from pinned source, with our bounded control-plane patch.
 # ACR's dependency scanner requires legacy-compatible Dockerfile syntax.
 # All Go stages are native amd64; each helper verifies its archive before extraction.
-FROM mirror.gcr.io/library/golang:1.27.5-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f AS privatemode
+FROM mirror.gcr.io/library/golang:1.27.5-bookworm@sha256:d545147393d9f53226bb60624f0f53a6173493c9d3eb456ec800e15b9152036e AS privatemode
 ENV CGO_ENABLED=0 GOOS=linux GOARCH=amd64
 WORKDIR /src
 RUN curl --fail --show-error --silent --location --retry 3 --max-time 300 \
@@ -31,7 +31,7 @@ RUN curl --fail --show-error --silent --location --retry 3 --max-time 300 \
 COPY third_party/privatemode ./third_party/privatemode
 RUN bash third_party/privatemode/build.sh /tmp/privatemode-source.tar.gz /out/privatemode-proxy
 
-FROM mirror.gcr.io/library/golang:1.27.5-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f AS confai
+FROM mirror.gcr.io/library/golang:1.27.5-bookworm@sha256:d545147393d9f53226bb60624f0f53a6173493c9d3eb456ec800e15b9152036e AS confai
 ENV CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOTOOLCHAIN=local
 WORKDIR /src
 RUN curl --fail --show-error --silent --location --max-time 300 \
@@ -46,7 +46,7 @@ WORKDIR /src
 COPY maple-transport ./
 RUN sh build.sh
 
-FROM mirror.gcr.io/library/golang:1.26.12-bookworm@sha256:3b99e9aac875be108f84977411858dff8155b1ee26f154a4c025139f7b3353ff AS builder
+FROM mirror.gcr.io/library/golang:1.27.2-bookworm@sha256:5cf287a799e6b94384bad13d16b14904c531f51ba65792237e122ce42b392f61 AS builder
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
@@ -103,7 +103,7 @@ RUN mkdir -p /out/rootfs/tmp && chmod 1777 /out/rootfs/tmp
 # Separate Go 1.27.5 module (enclave-go/sidecar/go.mod) so its tinfoil-go v3
 # and sigstore/go-tuf/CT dep tree is never linked into /quill-enclave and the
 # main enclave keeps its Go 1.26.12 toolchain.
-FROM mirror.gcr.io/library/golang:1.27.5-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f AS sidecar
+FROM mirror.gcr.io/library/golang:1.27.5-bookworm@sha256:d545147393d9f53226bb60624f0f53a6173493c9d3eb456ec800e15b9152036e AS sidecar
 ENV CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOTOOLCHAIN=local
 WORKDIR /src
 COPY third_party/tinfoil-verifier ./third_party/tinfoil-verifier
