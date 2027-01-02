@@ -237,11 +237,14 @@ func TestAProvidersBatchOutlivesAPanicAnywhere(t *testing.T) {
 	}
 	wherever(t, func(t *testing.T, panics *oneCallPanics) {
 		authorizer := &fakeNativeAuthorizer{provider: "parasail"}
+		provider := &fakeNativeProvider{name: "parasail", results: []NativeProviderResult{answer(1), answer(0)}}
+		// Longer than the heartbeat waits.
+		provider.afterSubmit = func() { time.Sleep(90 * time.Second) }
 		service, err := New(Options{
 			Store: panickingStore{newMemoryObjectStore(), panics}, Protector: copyProtector{}, Keys: allowKeys{"sk-tr-owner": true},
 			Executor: panickingExecutor{panics, time.Second}, WorkerID: "worker", Concurrency: 2, PollInterval: 5 * time.Second, LeaseDuration: time.Minute,
 			NativeAuthorizer:      panickingAuthorizer{authorizer, panics},
-			NativeProviders:       []NativeProvider{&fakeNativeProvider{name: "parasail", results: []NativeProviderResult{answer(1), answer(0)}}},
+			NativeProviders:       []NativeProvider{provider},
 			NativeSubmitProviders: []string{"parasail"},
 		})
 		if err != nil {
@@ -358,6 +361,10 @@ func TestAPoolJobOutlivesAPanicAnywhere(t *testing.T) {
 				for _, settle := range book.settled {
 					said, _ := json.Marshal(settle)
 					delivered[string(said)] = true
+				}
+				// A request that failed under the grant is not sent to its provider again.
+				if panics.kind == "execute granted" && len(executor.calls) != 2 {
+					t.Errorf("%d requests were sent under the grant, want 2", len(executor.calls))
 				}
 				// A grant whose claim was not recorded lapses at the book: nothing ran under it.
 				if want := min(len(executor.calls), 1); len(delivered) != want {
