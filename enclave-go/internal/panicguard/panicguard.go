@@ -107,6 +107,17 @@ func CloseOnPanic(opened io.Closer) {
 	}
 }
 
+// Checked is what a dial returns of a connection that it has opened and now checks: the
+// connection, or the error of check. It closes the connection when check fails or panics.
+func Checked(opened net.Conn, check func() error) (net.Conn, error) {
+	defer CloseOnPanic(opened)
+	if err := check(); err != nil {
+		_ = opened.Close()
+		return nil, err
+	}
+	return opened, nil
+}
+
 func write(w io.Writer, requestLogID string, report *Report) {
 	fmt.Fprintf(w, "enclave.panic where=%q request_log_id=%q kind=%q stack=%q\n",
 		report.Where, requestLogID, report.Kind, strings.Join(report.Frames, " < "))

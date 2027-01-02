@@ -16,8 +16,10 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptrace"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
@@ -85,28 +87,104 @@ func TestDialTLSContextRecordsAndRemovesPeerLeaf(t *testing.T) {
 	}
 }
 
-// The checks of a handshake run where http.Transport dials: on a goroutine of its own.
-func TestAHandshakeThatPanicsHasFailed(t *testing.T) {
+// watchedContext counts the contexts that end before it does.
+type watchedContext struct {
+	context.Context
+	done  chan struct{}
+	ended int
+}
+
+func (w *watchedContext) Done() <-chan struct{} { return w.done }
+
+func (w *watchedContext) AfterFunc(func()) func() bool {
+	return func() bool { w.ended++; return true }
+}
+
+// The checks of a handshake run where http.Transport dials: on a goroutine of its own. One
+// that refuses or panics leaves neither the connection nor the time limit behind.
+func TestAHandshakeThatDoesNotPassIsOver(t *testing.T) {
 	certificate, leaf := newTestCertificate(t, 1)
 	roots := x509.NewCertPool()
 	roots.AddCert(leaf)
-	near, far := net.Pipe()
-	defer near.Close()
-	defer far.Close()
-	go func() {
-		_ = tls.Server(far, &tls.Config{Certificates: []tls.Certificate{certificate}, MinVersion: tls.VersionTLS13}).Handshake()
-	}()
-	conn, err := new(Registry).DialTLSContext(
-		func(context.Context, string, string) (net.Conn, error) { return near, nil },
-		&tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS13, VerifyConnection: func(tls.ConnectionState) error { panic("a defect") }},
-		time.Minute,
-	)(t.Context(), "tcp", "example.com:443")
-	if conn != nil || !errors.Is(err, panicguard.ErrInternal) {
-		t.Fatalf("conn=%v err=%v", conn, err)
+	refused := errors.New("refused")
+	for name, tc := range map[string]struct {
+		check func(tls.ConnectionState) error
+		want  error
+	}{
+		"refuses":          {func(tls.ConnectionState) error { return refused }, refused},
+		"panics":           {func(tls.ConnectionState) error { panic("a defect") }, panicguard.ErrInternal},
+		"refuses directly": {func(tls.ConnectionState) error { return refused }, refused},
+		"panics directly":  {func(tls.ConnectionState) error { panic("a defect") }, panicguard.ErrInternal},
+	} {
+		config := &tls.Config{RootCAs: roots, ServerName: "example.com", MinVersion: tls.VersionTLS13, VerifyConnection: tc.check}
+		open := func(near net.Conn) func(context.Context, string, string) (net.Conn, error) {
+			return new(Registry).DialTLSContext(func(context.Context, string, string) (net.Conn, error) { return near, nil }, config, time.Hour)
+		}
+		if strings.HasSuffix(name, "directly") {
+			open = func(near net.Conn) func(context.Context, string, string) (net.Conn, error) {
+				return panicguard.Dial(func(ctx context.Context, _, _ string) (net.Conn, error) {
+					conn, err := Handshake(ctx, near, config, time.Hour)
+					if err != nil {
+						return nil, err
+					}
+					return conn, nil
+				})
+			}
+		}
+		near, far := net.Pipe()
+		defer far.Close()
+		go func() {
+			_ = tls.Server(far, &tls.Config{Certificates: []tls.Certificate{certificate}, MinVersion: tls.VersionTLS13}).Handshake()
+		}()
+		ctx := &watchedContext{Context: context.Background(), done: make(chan struct{})}
+		conn, err := open(near)(ctx, "tcp", "example.com:443")
+		if conn != nil || !errors.Is(err, tc.want) {
+			t.Errorf("%s: conn=%v err=%v", name, conn, err)
+		}
+		if err := near.SetDeadline(time.Time{}); err != io.ErrClosedPipe {
+			t.Errorf("%s: the connection is still open: %v", name, err)
+		}
+		if ctx.ended != 1 {
+			t.Errorf("%s: %d time limits were given back, want 1", name, ctx.ended)
+		}
 	}
-	if _, err := near.Write([]byte("a")); err != io.ErrClosedPipe {
+}
+
+type panickingContext struct{ context.Context }
+
+func (panickingContext) Value(any) any { panic("a defect") }
+
+// What is read between the dial and the handshake can panic as well.
+func TestAPanicBeforeTheHandshakeClosesTheConnection(t *testing.T) {
+	near, far := net.Pipe()
+	defer far.Close()
+	conn, err := new(Registry).DialTLSContext(
+		func(context.Context, string, string) (net.Conn, error) { return near, nil }, nil, time.Hour,
+	)(panickingContext{context.Background()}, "tcp", "example.com:443")
+	if conn != nil || !errors.Is(err, panicguard.ErrInternal) {
+		t.Errorf("conn=%v err=%v", conn, err)
+	}
+	if err := near.SetDeadline(time.Time{}); err != io.ErrClosedPipe {
 		t.Errorf("the connection is still open: %v", err)
 	}
+}
+
+// A dial goes on after its request has ended, so only its own limit ends a handshake with a
+// peer that says nothing.
+func TestAHandshakeWithASilentPeerEnds(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		near, far := net.Pipe()
+		defer far.Close()
+		go func() { _, _ = io.Copy(io.Discard, far) }()
+		began := time.Now()
+		conn, err := Handshake(context.Background(), near, &tls.Config{ServerName: "example.com", MinVersion: tls.VersionTLS13}, 10*time.Second)
+		if conn != nil || !errors.Is(err, context.DeadlineExceeded) || time.Since(began) != 10*time.Second {
+			t.Errorf("conn=%v err=%v after %v", conn, err, time.Since(began))
+		}
+		if err := near.SetDeadline(time.Time{}); err != io.ErrClosedPipe {
+			t.Errorf("the connection is still open: %v", err)
+		}
+	})
 }
 
 func newTestCertificate(t *testing.T, serial int64) (tls.Certificate, *x509.Certificate) {

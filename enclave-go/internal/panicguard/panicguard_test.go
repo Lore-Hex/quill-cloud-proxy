@@ -186,9 +186,33 @@ func TestADialThatPanicsHasFailed(t *testing.T) {
 	}
 }
 
-type countedCloses int
+type countedCloses struct {
+	net.Conn
+	closes int
+}
 
-func (c *countedCloses) Close() error { *c++; return nil }
+func (c *countedCloses) Close() error { c.closes++; return nil }
+
+// A dial keeps what it has opened when its check passes, and closes it in any other case.
+func TestAConnectionIsKeptOnlyAfterItsCheck(t *testing.T) {
+	refused := errors.New("refused")
+	for name, tc := range map[string]struct {
+		check  func() error
+		kept   bool
+		err    error
+		closes int
+	}{
+		"passes": {func() error { return nil }, true, nil, 0},
+		"fails":  {func() error { return refused }, false, refused, 1},
+		"panics": {func() error { panic(private) }, false, ErrInternal, 1},
+	} {
+		opened := &countedCloses{}
+		conn, err := Dial(func(context.Context, string, string) (net.Conn, error) { return Checked(opened, tc.check) })(t.Context(), "tcp", "a.example:80")
+		if (conn == opened) != tc.kept || (conn == nil) == tc.kept || !errors.Is(err, tc.err) || opened.closes != tc.closes {
+			t.Errorf("%s: conn=%v err=%v, closed %d times", name, conn, err, opened.closes)
+		}
+	}
+}
 
 func at(values []int, i int) int { return values[i] }
 
@@ -199,12 +223,12 @@ func TestAPanicClosesWhatADialHasOpened(t *testing.T) {
 		defer CloseOnPanic(&panicked)
 		panic(private)
 	})(t.Context(), "tcp", "a.example:80")
-	if panicked != 1 || !errors.Is(err, ErrInternal) {
-		t.Errorf("closed %d times, err=%v", panicked, err)
+	if panicked.closes != 1 || !errors.Is(err, ErrInternal) {
+		t.Errorf("closed %d times, err=%v", panicked.closes, err)
 	}
 	func() { defer CloseOnPanic(&returned) }()
-	if returned != 0 {
-		t.Errorf("closed %d times without a panic", returned)
+	if returned.closes != 0 {
+		t.Errorf("closed %d times without a panic", returned.closes)
 	}
 	var report *Report
 	err = Try("test", "", func() error {
@@ -266,6 +290,7 @@ var unguardedStarts = map[string]struct {
 	"trustedrouter.Client.ConfigureSpeculation":     {1, "what it runs recovers by itself"},
 	"trustedrouter.markDialFailures":                {2, "returns what a guarded dial has left"},
 	"trustedrouter.newControlPlaneHTTPClient":       {1, "Go's own dialer"},
+	"upstreamcert.Handshake":                        {1, "makes the handshake for every dialer"},
 }
 
 // A panic that no one recovers ends the process, in which every other request and job

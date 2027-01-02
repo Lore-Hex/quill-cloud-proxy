@@ -6,26 +6,26 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/printer"
+	"go/token"
 	"io"
 	"net"
 	"net/http"
 	"slices"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
-	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/adapter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/auth"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/byokcache"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/llm"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/receipt"
-	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/shadowobserve"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/testutil/guardcheck"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
@@ -577,30 +577,59 @@ func TestASearchThatPanicsIsASearchThatFailed(t *testing.T) {
 	}
 }
 
-// A panic leaves no lock behind: neither one that every request takes, nor one that the
-// end of its own request waits for.
-func TestAPanicLeavesNoLock(t *testing.T) {
-	conn := &responseStatsConn{Conn: newScriptedConn("", nil), shadow: &shadowobserve.Execution{}} // but no shadowContent
-	stage := &stageDController{}
-	circuits := &providerCircuitRegistry{enabled: true, now: func() time.Time { panic(panicText) }}
-	for name, tc := range map[string]struct {
-		work func()
-		in   string // holds the lock
-		lock *sync.Mutex
-	}{
-		"writer":   {func() { _, _ = conn.Write([]byte("HTTP/1.1 200 OK\r\n\r\n")) }, ".wrote(", &conn.mu},
-		"usage":    {func() { stage.terminalUsage(adapter.StreamTerminal{}, "", "", "", nil, 0) }, ".metered(", &stage.mu}, // without a request
-		"circuits": {func() { circuits.FastFail("key", 0) }, ".rememberedWait(", &circuits.mu},
-	} {
-		var report *panicguard.Report
-		err := panicguard.Try("test", "", func() error { tc.work(); return nil })
-		if !errors.As(err, &report) || !strings.Contains(strings.Join(report.Frames, " "), tc.in) {
-			t.Errorf("%s: no panic in %s: %+v", name, tc.in, report)
+// Every request takes the lock of the circuits. A panic under it gives it back.
+func TestAPanicGivesTheLockOfTheCircuitsBack(t *testing.T) {
+	circuits := &providerCircuitRegistry{enabled: true}
+	held := false
+	circuits.now = func() time.Time {
+		if held = !circuits.mu.TryLock(); !held {
+			circuits.mu.Unlock()
 		}
-		if !tc.lock.TryLock() {
-			t.Errorf("%s: its lock is kept", name)
+		panic(panicText)
+	}
+	if !recoverPanic(func() { circuits.FastFail("key", 0) }) || !held {
+		t.Fatalf("no panic under the lock: held=%t", held)
+	}
+	if !circuits.mu.TryLock() {
+		t.Error("the lock is kept")
+	}
+}
+
+// The end of a request waits for these locks, and nothing that a test can hand in panics
+// under them. So each function has to take its lock first and leave it to a defer.
+func TestTheLocksOfARequestAreGivenBackByDefer(t *testing.T) {
+	want := map[string]string{"http_io.go": "wrote", "stage_d.go": "metered", "provider_circuit.go": "rememberedWait"}
+	for name, function := range want {
+		file, err := parser.ParseFile(token.NewFileSet(), name, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		found := false
+		for _, declaration := range file.Decls {
+			declared, ok := declaration.(*ast.FuncDecl)
+			if !ok || declared.Name.Name != function {
+				continue
+			}
+			found = true
+			takes, _ := declared.Body.List[0].(*ast.ExprStmt)
+			gives, _ := declared.Body.List[1].(*ast.DeferStmt)
+			if takes == nil || gives == nil || !strings.HasSuffix(source(t, takes.X), ".mu.Lock()") || source(t, gives.Call) != strings.TrimSuffix(source(t, takes.X), "Lock()")+"Unlock()" {
+				t.Errorf("%s does not begin with its lock and a defer that gives it back", function)
+			}
+		}
+		if !found {
+			t.Errorf("%s has no function %s", name, function)
 		}
 	}
+}
+
+func source(t *testing.T, node ast.Node) string {
+	t.Helper()
+	var text strings.Builder
+	if err := printer.Fprint(&text, token.NewFileSet(), node); err != nil {
+		t.Fatal(err)
+	}
+	return text.String()
 }
 
 // unguardedStarts are the goroutines and timers of this package that do no work for a

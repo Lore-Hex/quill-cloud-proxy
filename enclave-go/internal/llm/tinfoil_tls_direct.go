@@ -10,9 +10,10 @@ import (
 )
 
 func dialTinfoilTLS(ctx context.Context, network, addr string, cfg *tls.Config) (net.Conn, error) {
-	dialer := &tls.Dialer{
-		Config:    cfg,
-		NetDialer: &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second},
+	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	rawConn, err := dialer.DialContext(ctx, network, addr)
+	if err != nil {
+		return nil, err
 	}
-	return dialer.DialContext(ctx, network, addr)
+	return tinfoilHandshake(ctx, rawConn, cfg)
 }

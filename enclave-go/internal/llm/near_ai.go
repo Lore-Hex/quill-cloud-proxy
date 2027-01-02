@@ -24,6 +24,7 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
 	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/upstreamcert"
 )
 
 const (
@@ -402,24 +403,23 @@ func (c *nearAISingleConnection) dialTLS(ctx context.Context, network, address s
 	if err != nil {
 		return nil, err
 	}
-	defer panicguard.CloseOnPanic(raw)
-	tlsConn := tls.Client(raw, &tls.Config{
+	tlsConn, err := upstreamcert.Handshake(ctx, raw, &tls.Config{
 		MinVersion: tls.VersionTLS12,
 		ServerName: strings.TrimSuffix(c.expected, ":443"),
 		NextProtos: []string{"http/1.1"},
-	})
-	if err := tlsConn.HandshakeContext(ctx); err != nil {
-		_ = raw.Close()
+	}, 15*time.Second)
+	if err != nil {
 		return nil, err
 	}
-	state := tlsConn.ConnectionState()
-	if len(state.PeerCertificates) == 0 {
-		_ = tlsConn.Close()
-		return nil, errors.New("llm/near-ai: direct endpoint returned no TLS certificate")
-	}
-	digest := sha256.Sum256(state.PeerCertificates[0].RawSubjectPublicKeyInfo)
-	c.once.Do(func() { c.fingerprint <- hex.EncodeToString(digest[:]) })
-	return tlsConn, nil
+	return panicguard.Checked(tlsConn, func() error {
+		state := tlsConn.ConnectionState()
+		if len(state.PeerCertificates) == 0 {
+			return errors.New("llm/near-ai: direct endpoint returned no TLS certificate")
+		}
+		digest := sha256.Sum256(state.PeerCertificates[0].RawSubjectPublicKeyInfo)
+		c.once.Do(func() { c.fingerprint <- hex.EncodeToString(digest[:]) })
+		return nil
+	})
 }
 
 func nearAIAddressForAttempt(addresses []string, attempt int) (string, error) {
