@@ -1053,22 +1053,12 @@ func maybeServeFusion(
 	return true, nil
 }
 
+// validateGenericFusionConfig asks for the panel of a model that has none of its
+// own. A preset has named its panel by now. The models that judge the panel's
+// answers don't replace it: there has to be something to choose between.
 func validateGenericFusionConfig(config fusionConfig, model string) error {
-	if !isGenericFusionPrimitive(model) {
+	if !isGenericFusionPrimitive(model) || len(config.AnalysisModels) > 0 {
 		return nil
-	}
-	if len(config.AnalysisModels) > 0 || config.Preset != "" {
-		return nil
-	}
-	switch config.Mode {
-	case fusionModeSelector:
-		if len(config.SelectorModels) > 0 {
-			return nil
-		}
-	case fusionModeMapReduce:
-		if len(config.MapperModels) > 0 || len(config.ParallelModels) > 0 || len(config.ReducerModels) > 0 {
-			return nil
-		}
 	}
 	// Name the model the caller sent: a bare trustedrouter/selector request
 	// used to be told that trustedrouter/synth needed configuring.
@@ -1076,7 +1066,7 @@ func validateGenericFusionConfig(config fusionConfig, model string) error {
 	if config.Mode == fusionModeSelector {
 		return &adapter.AdapterError{
 			Status:  400,
-			Message: name + " requires selector_models, an explicit preset, or analysis_models",
+			Message: name + " requires analysis_models, the models to choose between, or an explicit preset",
 			Context: trustedRouterSelectorTool,
 		}
 	}
