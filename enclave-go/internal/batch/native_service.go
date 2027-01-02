@@ -1058,6 +1058,11 @@ func (s *Service) finishNativeResults(
 			}
 		}()
 	}
+	// However this ends, the workers have ended before the caller clears the input.
+	defer func() {
+		cancel()
+		workers.Wait()
+	}()
 	readErr := provider.Results(workCtx, state.Submission, func(providerResult NativeProviderResult) error {
 		index := providerResult.Index
 		if index < 0 || index >= job.RequestCounts.Total {

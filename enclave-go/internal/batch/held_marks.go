@@ -94,7 +94,14 @@ func newHeldMarks(store TimedStore, keyring HeldKeyring, permissions *heldPermis
 func (m *heldMarks) run(ctx context.Context) {
 	for {
 		began := time.Now()
-		panicguard.Step("held_marks", "", func() { m.pass(ctx, began.Add(heldMarkLookLimit)) })
+		ended := false
+		panicguard.Step("held_marks", "", func() {
+			m.pass(ctx, began.Add(heldMarkLookLimit))
+			ended = true
+		})
+		if !ended {
+			m.forgetOthers()
+		}
 		wait := heldMarkEvery - time.Since(began)
 		if wait < time.Second {
 			wait = time.Second
@@ -113,14 +120,20 @@ func (m *heldMarks) run(ctx context.Context) {
 func (m *heldMarks) pass(ctx context.Context, lookUntil time.Time) {
 	held, storeNow, ok := m.writeAll(ctx)
 	if !ok {
-		m.mu.Lock()
-		clear(m.others)
-		m.mu.Unlock()
+		m.forgetOthers()
 		return
 	}
 	lookCtx, cancel := context.WithDeadline(ctx, lookUntil)
 	defer cancel()
 	m.look(lookCtx, held, storeNow)
+}
+
+// forgetOthers drops what earlier looks showed of other holders: a pass that did not
+// get to its look says nothing of them.
+func (m *heldMarks) forgetOthers() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	clear(m.others)
 }
 
 // writeAll writes the mark of every epoch the keyring holds, all of them

@@ -8,6 +8,8 @@ import (
 	"io"
 	"os/exec"
 	"time"
+
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 )
 
 // The one-slot scheduler serializes checkout through Wait. A ready process
@@ -59,13 +61,18 @@ func (s *peanutScheduler) preload(spawn func() *unusedPeanut) {
 		spare := make(chan *unusedPeanut, 1)
 		var refill *time.Timer
 		go func() {
+			defer panicguard.Catch("peanut_input", "", func(err error) { sent <- err })
 			n, err := child.in.Write(input)
 			if n != len(input) && err == nil {
 				err = io.ErrShortWrite
 			}
 			err = errors.Join(err, child.in.Close())
 			if err == nil {
-				refill = time.AfterFunc(35*time.Millisecond, func() { spare <- spawn() })
+				refill = time.AfterFunc(35*time.Millisecond, func() {
+					var next *unusedPeanut
+					panicguard.Step("peanut_spare", "", func() { next = spawn() })
+					spare <- next
+				})
 			}
 			sent <- err
 		}()

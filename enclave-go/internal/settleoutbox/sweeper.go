@@ -275,7 +275,12 @@ func (s *Sweeper) Sweep(ctx context.Context) (Report, error) {
 		if ctx.Err() != nil {
 			return report, ctx.Err()
 		}
-		result, err := s.sweepObject(ctx, object)
+		// An entry that this code fails on stays, and the ones behind it get their turn.
+		result := objectResult{outcome: OutcomeSkipped}
+		err := panicguard.Try("settle_entry", "", func() (err error) {
+			result, err = s.sweepObject(ctx, object)
+			return err
+		})
 		if result.claimed {
 			report.Claimed++
 		}

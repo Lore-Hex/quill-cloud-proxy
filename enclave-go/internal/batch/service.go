@@ -1421,6 +1421,12 @@ func (s *Service) process(ctx context.Context, job job, generation int64) error 
 		wg.Wait()
 		close(completed)
 	}()
+	// However this ends, the workers have ended before the input is cleared.
+	defer func() {
+		stopWorkers()
+		for range completed {
+		}
+	}()
 
 	var processErr error
 	collect := func(item completedItem) {
@@ -1612,6 +1618,8 @@ func itemThatFailed(result Result, err error) Result {
 }
 
 func (s *Service) logItemEnd(batchID string, index, status, attempts int, outcome string, elapsed time.Duration, usage Usage) {
+	// The item's end stands, whatever becomes of its line.
+	defer panicguard.Catch("batch_log", "", nil)
 	s.logf(
 		"batch.item_end id=%q index=%d status=%d attempts=%d outcome=%q elapsed_ms=%d prompt_tokens=%d completion_tokens=%d cost_microdollars=%d is_byok=%t",
 		batchID,

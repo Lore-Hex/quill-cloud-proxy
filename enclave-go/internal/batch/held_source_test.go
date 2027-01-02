@@ -73,7 +73,7 @@ var heldAllowedImports = map[string]bool{
 	heldSendcheckPath: true,
 	// panicguard keeps a panic of one round from ending the process. It imports
 	// nothing of this module, and TestThePanicGuardIsOfTheStandardLibrary keeps it so.
-	// Of it the held files use Step and Catch alone (heldAllowedMembers).
+	// Of it the held files use Step, Try and Catch alone (heldAllowedMembers).
 	heldPanicsPath: true,
 }
 
@@ -85,6 +85,7 @@ var heldAllowedMembers = map[string]map[string]string{
 	},
 	heldPanicsPath: {
 		"Step":  "runs the function it is given; of a panic it writes to the log where it was, and not what its value says",
+		"Try":   "the same, with an error of a fixed text for the panic",
 		"Catch": "the same for the function that defers it",
 	},
 }

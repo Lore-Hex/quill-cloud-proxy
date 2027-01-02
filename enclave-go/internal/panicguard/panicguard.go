@@ -77,6 +77,13 @@ func Step(where, requestLogID string, step func()) {
 	step()
 }
 
+// Try makes one attempt of something that the caller can do without or make again, and
+// returns a panic as the attempt's error.
+func Try(where, requestLogID string, attempt func() error) (err error) {
+	defer Catch(where, requestLogID, func(failure error) { err = failure })
+	return attempt()
+}
+
 func write(w io.Writer, requestLogID string, report *Report) {
 	fmt.Fprintf(w, "enclave.panic where=%q request_log_id=%q kind=%q stack=%q\n",
 		report.Where, requestLogID, report.Kind, strings.Join(report.Frames, " < "))

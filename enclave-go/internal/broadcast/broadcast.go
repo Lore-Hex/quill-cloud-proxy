@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/byokcache"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 )
 
@@ -85,7 +86,9 @@ func DeliverContent(
 		if !destination.IncludeContent {
 			continue
 		}
-		if err := deliverOne(ctx, httpc, cache, destination, generation, input, output); err != nil {
+		if err := panicguard.Try("broadcast_content", "", func() error {
+			return deliverOne(ctx, httpc, cache, destination, generation, input, output)
+		}); err != nil {
 			// Keep the diagnostic metadata-only: no body, prompt, completion, or
 			// decrypted destination secret.
 			fmt.Fprintf(

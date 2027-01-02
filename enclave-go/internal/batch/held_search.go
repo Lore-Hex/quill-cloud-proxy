@@ -78,7 +78,14 @@ func (w *heldWalk) run(ctx context.Context, visit func(ctx context.Context, pref
 					// keep to its order. Nothing follows from it.
 					return
 				}
-				if ctx.Err() != nil || !visit(ctx, prefix, object) {
+				if ctx.Err() != nil {
+					return
+				}
+				// An object that this code fails on counts as finished: it is met
+				// again on the next round, and the ones behind it get their turn.
+				finished := true
+				panicguard.Step("held_visit", "", func() { finished = visit(ctx, prefix, object) })
+				if !finished {
 					return
 				}
 				w.done = object.Name

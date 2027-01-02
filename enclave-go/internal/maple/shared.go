@@ -170,6 +170,7 @@ func (a *sharedAdapter) launchChecked() (helper *sharedHelper, err error) {
 }
 
 func (a *sharedAdapter) startHelper() {
+	defer panicguard.Catch("maple_start", "", nil)
 	helper, err := a.launchChecked()
 	a.mu.Lock()
 	defer a.mu.Unlock()

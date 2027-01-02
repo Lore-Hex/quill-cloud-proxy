@@ -6,7 +6,6 @@ import (
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch/format3"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch/sealedfmt"
-	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 )
 
 // The look for sealed Pool jobs that are due (docs/design/sealed-pool-orders.md,
@@ -100,10 +99,7 @@ func (s *Service) lookForSealedPoolJobs(ctx context.Context, until time.Time, af
 		}
 		hadAllTheTime := afterPoll && !dealtWithOne
 		dealtWithOne = true
-		// As in scanAuctionObjects, a job that this code fails on is passed over.
-		dealtWith := true
-		panicguard.Step("sealed_pool_scan", "", func() { dealtWith = s.lookAtPoolJob(ctx, reads, look, object) })
-		return dealtWith && (hadAllTheTime || !over())
+		return s.lookAtPoolJob(ctx, reads, look, object) && (hadAllTheTime || !over())
 	})
 	if over() {
 		goesOn = true

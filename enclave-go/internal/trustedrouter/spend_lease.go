@@ -189,9 +189,12 @@ func bootRegistrationRetryPolicy() retryPolicy {
 // permanently disable registration after the attestation reminter recovers.
 func (c *Client) registerAttestedBoot(ctx context.Context, signer *receipt.Signer, source func() BootRegistrationEvidence, label string, policy retryPolicy) bool {
 	for attempt := 1; ctx.Err() == nil; attempt = min(attempt+1, 16) {
-		evidence := source()
 		reason := "attestation_unavailable"
 		var retryAfter time.Duration
+		var evidence BootRegistrationEvidence
+		if err := panicguard.Try("boot_evidence", "", func() error { evidence = source(); return nil }); err != nil {
+			reason = "attestation_failed"
+		}
 		if evidence.Attestation != "" && evidence.AttestationKind != "" {
 			payload := bootRegistrationRequest{
 				KID: signer.Kid(), ReceiptPublicKey: signer.JWK(),
@@ -203,7 +206,9 @@ func (c *Client) registerAttestedBoot(ctx context.Context, signer *receipt.Signe
 					Verified bool `json:"verified"`
 				} `json:"data"`
 			}
-			err := c.postJSONWithRetry(ctx, spendlease.RegisterPath, payload, &decoded, c.authorizeRetry)
+			err := panicguard.Try("boot_registration", "", func() error {
+				return c.postJSONWithRetry(ctx, spendlease.RegisterPath, payload, &decoded, c.authorizeRetry)
+			})
 			if ctx.Err() != nil {
 				return false
 			}

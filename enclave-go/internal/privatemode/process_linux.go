@@ -16,6 +16,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 )
 
 // Start is non-fatal to other providers. The returned client exists only once
@@ -155,6 +157,8 @@ func startProcessOnPortWith(ctx context.Context, expectedManifest []byte, port i
 	exited := make(chan struct{})
 	done := make(chan struct{})
 	go func() {
+		defer close(done)
+		defer panicguard.Catch("privatemode_proxy", "", nil)
 		_ = cmd.Wait()
 		close(exited)
 		client.Transport.(restrictedTransport).base.CloseIdleConnections()
@@ -162,7 +166,14 @@ func startProcessOnPortWith(ctx context.Context, expectedManifest []byte, port i
 		stopNetwork()
 		_ = os.RemoveAll(workspace)
 		fmt.Fprintf(os.Stderr, "privatemode.proxy_exit port=%d exit_code=%d\n", port, cmd.ProcessState.ExitCode())
-		close(done)
+	}()
+	// A proxy that is not handed over has ended, with its port free, before this returns.
+	ready := false
+	defer func() {
+		if !ready {
+			cancelChild()
+			<-done
+		}
 	}()
 	readyTick := spec.readyTick
 	if readyTick <= 0 {
@@ -175,15 +186,10 @@ func startProcessOnPortWith(ctx context.Context, expectedManifest []byte, port i
 	for {
 		select {
 		case <-ctx.Done():
-			cancelChild()
-			<-done
 			return nil, nil, nil, nil, ctx.Err()
 		case <-exited:
-			<-done
 			return nil, nil, nil, nil, errors.New("privatemode: proxy exited before ready")
 		case <-deadline.C:
-			cancelChild()
-			<-done
 			return nil, nil, nil, nil, errors.New("privatemode: proxy readiness timed out")
 		case <-tick.C:
 			probeCtx, cancel := context.WithTimeout(childCtx, time.Second)
@@ -197,7 +203,7 @@ func startProcessOnPortWith(ctx context.Context, expectedManifest []byte, port i
 			if resp.StatusCode != http.StatusNoContent {
 				continue
 			}
-			cleanup = false
+			ready, cleanup = true, false
 			fmt.Fprintf(os.Stderr, "privatemode.proxy_listening version=v1.64.0 port=%d manifest=%x\n", port, sha256.Sum256(expectedManifest))
 			return client, exited, done, cancelChild, nil
 		}

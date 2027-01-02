@@ -755,6 +755,12 @@ func (s *Service) runSealed(ctx context.Context, j job, op *storageOperation, ge
 		wg.Wait()
 		close(completed)
 	}()
+	// However this ends, the workers have ended before the input is cleared.
+	defer func() {
+		stopWorkers()
+		for range completed {
+		}
+	}()
 
 	var processErr error
 	collect := func(item completedItem) {

@@ -432,9 +432,9 @@ func (l *auctionJobLease) stillOwned(ctx context.Context, cancel context.CancelF
 // results that get ready meanwhile share the next one.
 func (l *auctionJobLease) pace(ctx context.Context) {
 	l.mu.Lock()
-	gap := auctionJobWriteGap - l.service.now().Sub(l.wroteAt)
+	wroteAt := l.wroteAt
 	l.mu.Unlock()
-	if gap > 0 {
+	if gap := auctionJobWriteGap - l.service.now().Sub(wroteAt); gap > 0 {
 		_ = l.service.auctionWait(ctx, min(gap, auctionJobWriteGap))
 	}
 }
@@ -775,9 +775,13 @@ func (s *Service) runAuctionReadyPass(ctx context.Context, tickStart time.Time, 
 }
 
 func (s *Service) listAuctionReadyOrders(ctx context.Context, afterOrderID string) ([]trustedrouter.AuctionReadyOrder, error) {
-	res, err := s.auction.Grants.AuctionOrdersReady(ctx, trustedrouter.AuctionOrdersReadyRequest{
-		Limit:        auctionReadyLimit,
-		AfterOrderID: afterOrderID,
+	var res *trustedrouter.AuctionOrdersReadyResult
+	err := panicguard.Try("auction_ready", "", func() (err error) {
+		res, err = s.auction.Grants.AuctionOrdersReady(ctx, trustedrouter.AuctionOrdersReadyRequest{
+			Limit:        auctionReadyLimit,
+			AfterOrderID: afterOrderID,
+		})
+		return err
 	})
 	if err != nil {
 		return nil, err
@@ -1602,6 +1606,14 @@ func (s *Service) runAuctionGrant(
 		close(completed)
 	}()
 
+	// However this ends, the workers have ended before the input is cleared, and none
+	// waits to hand over a result.
+	defer func() {
+		triggerStop()
+		for range completed {
+		}
+	}()
+
 	// A result counts once the job says so. Results that are ready at the
 	// same time are kept by one write of the job.
 	var fatalStoreErr error
@@ -1835,10 +1847,13 @@ func (s *Service) startGrantRenewer(
 			}
 			// The call itself may not outlast the moment the grant is given up.
 			callCtx, cancelCall := context.WithTimeout(waitCtx, giveUpAt.Sub(renewSentAt))
-			_, err := s.auction.Grants.AuctionGrantRenew(callCtx, trustedrouter.AuctionGrantRenewRequest{
-				GrantID:      grantID,
-				GatewayID:    auctionGatewayID(batchID),
-				LeaseSeconds: s.auction.GrantLeaseSeconds,
+			err := panicguard.Try("auction_renewal", "", func() error {
+				_, err := s.auction.Grants.AuctionGrantRenew(callCtx, trustedrouter.AuctionGrantRenewRequest{
+					GrantID:      grantID,
+					GatewayID:    auctionGatewayID(batchID),
+					LeaseSeconds: s.auction.GrantLeaseSeconds,
+				})
+				return err
 			})
 			cancelCall()
 			if err == nil {
@@ -2595,7 +2610,9 @@ func (s *Service) storeAuctionItemCheckpoint(
 		return auctionItemState{}, fmt.Errorf("%w: %w", errAuctionResultWrite, err)
 	}
 	state := auctionStateForCheckpoint(cp, run)
-	stateErr := s.storeAuctionItemStateCheckpoint(ctx, batchID, index, run, state)
+	stateErr := panicguard.Try("auction_state", "", func() error {
+		return s.storeAuctionItemStateCheckpoint(ctx, batchID, index, run, state)
+	})
 	return state, stateErr
 }
 
@@ -3575,7 +3592,12 @@ func (s *Service) runAuctionSpotFallback(
 	}()
 
 	// The loop takes every completed item until the workers are done, so a
-	// worker's send never waits for good.
+	// worker's send never waits for good. However this ends, so does this.
+	defer func() {
+		stopDispatch()
+		for range completed {
+		}
+	}()
 	var processErr error
 	for item := range completed {
 		lease.pace(leaseCtx)
