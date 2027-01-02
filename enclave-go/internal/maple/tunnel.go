@@ -6,6 +6,8 @@ import (
 	"net"
 	"net/http"
 	"time"
+
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 )
 
 const mapleFront = "enclave.trymaple.ai:443"
@@ -36,6 +38,9 @@ func startTunnel(ctx context.Context, dial func(uint32) (net.Conn, error)) (sett
 func tunnelHandler(ctx context.Context, dial func(uint32) (net.Conn, error)) http.Handler {
 	guard := sendGuardOf(ctx)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// net/http would log what a panic says. Once the helper has the connection, it
+		// is closed, and this writes nothing.
+		defer panicguard.Catch("maple_tunnel", "", func(error) { http.Error(w, "tunnel unavailable", http.StatusBadGateway) })
 		port, allowed := tunnelPorts[r.Host]
 		if !allowed || r.Method != http.MethodConnect || r.URL.Host != r.Host || r.RequestURI != r.Host {
 			http.Error(w, "destination denied", http.StatusForbidden)
@@ -95,17 +100,18 @@ func splice(conn net.Conn, in io.Reader, upstream net.Conn, out io.Writer) {
 	}
 	alive()
 	copyAll := func(side net.Conn, to io.Writer, from io.Reader) {
+		// Both: the other copy may be waiting for either.
+		defer upstream.Close()
+		defer conn.Close()
 		_, _ = io.Copy(pieceWriter{to, func() {
 			alive()
 			_ = side.SetWriteDeadline(time.Now().Add(tunnelStuck))
 		}}, onlyReader{from})
-		// Both: the other copy may be waiting for either.
-		_ = conn.Close()
-		_ = upstream.Close()
 	}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
+		defer panicguard.Catch("maple_tunnel", "", nil)
 		copyAll(upstream, out, in)
 	}()
 	copyAll(conn, conn, upstream)

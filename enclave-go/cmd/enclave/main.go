@@ -860,6 +860,9 @@ func serveOneRequest(
 	defer panicguard.Catch("request_end", requestLogID, func(err error) {
 		keepAlive = false
 		statsConn.DisableResponseReuse()
+		if strings.HasPrefix(requestRoute, batchRoute+"/") {
+			return // the control plane is not told of a sealed read, which names its batch
+		}
 		end := requestAuditIdentity{}
 		errors.As(err, &end.fault)
 		end.resolveFailure(ctx, trGateway, requestBearer, requestRoute, 0)
@@ -2589,7 +2592,7 @@ func serveStreaming(
 	}
 
 	chunkW := newChunkedWriter(conn)
-	defer chunkW.Close()
+	defer closeStream(chunkW)
 	keepaliveW, stopKeepalive := startSSEKeepalive(ctx, chunkW, sseKeepaliveEvery, func(err error) {
 		chunkW.Abort()
 		cancelProvider()
@@ -3336,7 +3339,7 @@ func serveMessages(
 		return
 	}
 	chunkW := newChunkedWriter(conn)
-	defer chunkW.Close()
+	defer closeStream(chunkW)
 	statsW := newStreamStatsWriter(chunkW)
 
 	settleStream := func(settleCtx context.Context, result adapter.StreamResult) (*trustedrouter.SettleResult, trustedrouter.Usage) {

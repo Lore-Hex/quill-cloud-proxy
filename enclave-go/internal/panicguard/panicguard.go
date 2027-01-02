@@ -95,6 +95,17 @@ func kindOf(value any) string {
 	if named.PkgPath() != "runtime" {
 		return kind.String()
 	}
+	return said(fault, kind.String())
+}
+
+// said is the text of fault, or instead: the zero value of an error has parts that its
+// method follows and that are not there.
+func said(fault runtime.Error, instead string) (text string) {
+	defer func() {
+		if recover() != nil {
+			text = instead
+		}
+	}()
 	return fault.Error()
 }
 

@@ -1478,6 +1478,19 @@ func (c *chunkedWriter) Abort() {
 	disableResponseReuse(c.w)
 }
 
+// closeStream is deferred to close the body of a stream. It leaves one that a panic
+// cuts off without its end, so that no client takes it for whole.
+func closeStream(stream io.Closer) {
+	value := recover()
+	if chunked, ok := stream.(*chunkedWriter); ok && value != nil {
+		chunked.Abort()
+	}
+	_ = stream.Close()
+	if value != nil {
+		panic(value)
+	}
+}
+
 // newRequestID returns "chatcmpl-<32 hex>" with no allocations beyond the buffer.
 func newRequestID() string {
 	var buf [16]byte

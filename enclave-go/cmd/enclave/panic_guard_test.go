@@ -16,12 +16,14 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/auth"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/byokcache"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/llm"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/receipt"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/websearch"
@@ -208,8 +210,11 @@ func TestAConnectionThatPanicsLeavesTheOthersAlone(t *testing.T) {
 	var connections atomic.Int32
 	go func() {
 		served <- serveWithDrain(ctx, listener, func(_ context.Context, conn net.Conn) {
-			if connections.Add(1) == 2 {
+			switch connections.Add(1) {
+			case 2:
 				panic(panicText)
+			case 3:
+				return
 			}
 			close(started)
 			<-release
@@ -226,6 +231,10 @@ func TestAConnectionThatPanicsLeavesTheOthersAlone(t *testing.T) {
 	if rest, err := io.ReadAll(open()); err != nil || len(rest) != 0 {
 		t.Fatalf("the connection that panicked answered %q (%v), want it closed", rest, err)
 	}
+	// The end of a connection is outside of every request.
+	closing := make(chan struct{})
+	listener.conns <- panicsInClose{newScriptedConn("", nil), closing}
+	<-closing
 	close(release)
 	if rest, err := io.ReadAll(first); err != nil || string(rest) != "done" {
 		t.Fatalf("the other connection answered %q (%v)", rest, err)
@@ -234,6 +243,16 @@ func TestAConnectionThatPanicsLeavesTheOthersAlone(t *testing.T) {
 	if err := <-served; err != nil {
 		t.Fatal(err)
 	}
+}
+
+type panicsInClose struct {
+	net.Conn
+	closing chan struct{}
+}
+
+func (c panicsInClose) Close() error {
+	defer close(c.closing)
+	panic(panicText)
 }
 
 // A panel goes on without the member that panicked, wherever that was, and every
@@ -288,6 +307,31 @@ func TestAPanelMemberThatPanicsIsAMemberThatFailed(t *testing.T) {
 			t.Fatal("a panel that could not be admitted ran")
 		}
 		ledger.wantCalls(t, 1, 0, 1)
+	})
+	t.Run("refund of an admission", func(t *testing.T) {
+		ledger := &holdLedger{}
+		var refunds atomic.Int32
+		plane := ledger.transport(t)
+		gateway := trustedrouter.New("https://trustedrouter.com", "internal-token", &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			switch r.URL.Path {
+			case "/internal/gateway/refund":
+				if refunds.Add(1) == 1 {
+					panic(panicText)
+				}
+			case "/internal/gateway/authorize":
+				raw, _ := io.ReadAll(r.Body)
+				if strings.Contains(string(raw), `"model/bad"`) {
+					return &http.Response{StatusCode: 402, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"error":{"message":"no credits","type":"insufficient_credits"}}`)), Request: r}, nil
+				}
+				r.Body = io.NopCloser(strings.NewReader(string(raw)))
+			}
+			return plane(r)
+		})})
+		three := fusionConfig{AnalysisModels: []string{"model/ok", "model/too", "model/bad"}}
+		if _, err := runFusionPanel(t.Context(), allModels(), request(), three, gateway, nil, "bearer", "panel", "rlog_panel"); err == nil {
+			t.Fatal("a panel that could not be admitted ran")
+		}
+		ledger.wantCalls(t, 2, 0, 1)
 	})
 }
 
@@ -350,6 +394,23 @@ func TestASettlementRetryThatPanicsIsRetried(t *testing.T) {
 	}
 }
 
+// While a settle waits for its retry nobody gives the hold back, even if the one that
+// panicked had not got to the router.
+func TestASettleThatPanicsKeepsItsHold(t *testing.T) {
+	queue, ledger := isolateSettlementRetries(t), &holdLedger{}
+	gateway := ledger.gateway(t)
+	authorization, err := gateway.AuthorizeWithRoute(t.Context(), "bearer", &types.OpenAIChatRequest{Model: "openai/gpt-4o-mini", Messages: []types.OpenAIChatMessage{{Role: "user", Content: "hi"}}}, "chat.completions")
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := queue.trackInflight(settlementRetryJob{authorization: authorization}, func() (*trustedrouter.SettleResult, error) { panic(panicText) })
+	if result != nil || err == nil {
+		t.Fatalf("result=%+v err=%v, want a failure", result, err)
+	}
+	refundUnclosedHold(t.Context(), gateway, authorization, "chat.completions", time.Now(), nil)
+	ledger.wantCalls(t, 1, 0, 0)
+}
+
 // The end of a request asks who sent it. A panic there is reported too.
 func TestThePanicOfARequestsEndIsReported(t *testing.T) {
 	ledger := &holdLedger{}
@@ -363,25 +424,66 @@ func TestThePanicOfARequestsEndIsReported(t *testing.T) {
 	}
 }
 
-// The status of an answer that has begun says 200, whatever ends it.
+// The status of an answer that has begun says 200, whatever ends it, so the client must
+// see that the end is missing.
 func TestAPanicInsideAnAnswerIsReported(t *testing.T) {
 	isolateSettlementRetries(t)
 	ledger := &holdLedger{}
 	conn := &panicsAfterHead{scriptedConn: newScriptedConn(wirePost("/v1/chat/completions",
 		`{"model":"openai/gpt-4o-mini","stream":true,"messages":[{"role":"user","content":"hi"}]}`), nil)}
 	serveOne(context.Background(), conn, auth.New(nil), &fakeStreamingLLM{}, nil, nil, ledger.gateway(t), nil)
-	if fault := ledger.fault(t); fault["where"] != "request" {
+	if fault := ledger.fault(t); fault["where"] != "request" || !strings.Contains(fmt.Sprint(fault["frames"]), "panic_guard_test.go:") {
 		t.Fatalf("the control plane was told %v", fault)
+	}
+	if answer := conn.writes.String(); !strings.HasPrefix(answer, "HTTP/1.1 200 ") || strings.HasSuffix(answer, "0\r\n\r\n") {
+		t.Fatalf("answer=%q, want it cut off", answer)
 	}
 }
 
+// A sealed read that panics after its head says no more to the control plane than one
+// that ends there. An ordinary read says where.
+func TestASealedReadThatPanicsAddsNoCall(t *testing.T) {
+	store := newRouteBatchStore()
+	service := serveRouteBatches(t, store)
+	job := plantSealedRouteJob(t, store, "owner-key", 1)
+	ordinary, apiErr := service.Create(t.Context(), "owner-key",
+		[]byte(`{"endpoint":"/v1/chat/completions","model":"test-model","requests":[{"custom_id":"one","body":{"messages":[{"role":"user","content":"hello"}]}}]}`))
+	if apiErr != nil {
+		t.Fatal(apiErr)
+	}
+	read := func(id, headers string) *holdLedger {
+		ledger := &holdLedger{}
+		conn := &panicsAfterHead{scriptedConn: newScriptedConn("GET /api/beta/batches/"+id+" HTTP/1.1\r\nAuthorization: Bearer owner-key\r\n"+headers+"\r\n", nil)}
+		serveOne(t.Context(), conn, auth.New(nil), &fakeStreamingLLM{}, nil, nil, ledger.gateway(t), nil)
+		if !conn.panicked || !strings.HasPrefix(conn.writes.String(), "HTTP/1.1 200 ") {
+			t.Fatalf("answer=%q, want one that panicked after its head", conn.writes.String())
+		}
+		return ledger
+	}
+	sealed := read(job.batch.ID, "TR-Sealed-Header: "+job.headers.Header+"\r\nTR-Sealed-Enc: "+job.headers.Enc+"\r\n")
+	if calls := sealed.validated(); calls != 0 {
+		t.Fatalf("%d calls for a sealed read, want none", calls)
+	}
+	read(ordinary.ID, "").fault(t)
+
+	// A read that failed is looked up once. If that panics it is not asked again.
+	refused := &holdLedger{}
+	conn := newScriptedConn("GET /api/beta/batches/"+ordinary.ID+" HTTP/1.1\r\nAuthorization: Bearer owner-key\r\nTR-Sealed-Enc: x\r\n\r\n", nil)
+	serveOne(t.Context(), conn, auth.New(nil), &fakeStreamingLLM{}, nil, nil, panickingGateway(t, refused, "/internal/gateway/validate", 1), nil)
+	if calls := refused.validated(); calls != 0 || !strings.HasPrefix(conn.writes.String(), "HTTP/1.1 404 ") {
+		t.Fatalf("%d more calls for a sealed read that failed, answer=%q", calls, conn.writes.String())
+	}
+}
+
+// panicsAfterHead panics in its second write, and then works.
 type panicsAfterHead struct {
 	*scriptedConn
-	wrote bool
+	wrote, panicked bool
 }
 
 func (c *panicsAfterHead) Write(p []byte) (int, error) {
-	if c.wrote {
+	if c.wrote && !c.panicked {
+		c.panicked = true
 		panic(panicText)
 	}
 	c.wrote = true
@@ -391,16 +493,46 @@ func (c *panicsAfterHead) Write(p []byte) (int, error) {
 // What runs beside the handler ends its stream as a failed write or heartbeat does.
 func TestWhatRunsBesideAStreamCatchesItsPanics(t *testing.T) {
 	t.Run("heartbeat", func(t *testing.T) {
-		canceled := false
+		signer, err := receipt.NewSigner()
+		if err != nil {
+			t.Fatal(err)
+		}
+		canceled, asked := false, false
+		gateway := trustedrouter.New("https://trustedrouter.com", "internal-token", &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			asked = r.URL.Path == trustedrouter.HeartbeatPath
+			panic(panicText)
+		})})
+		gateway.ConfigureStageDBoot(signer)
 		c := &stageDController{
 			auth: &trustedrouter.Authorization{AuthorizationID: "auth_1"}, cancel: func() { canceled = true },
-			gateway: panickingGateway(t, &holdLedger{}, trustedrouter.HeartbeatPath, 1), ctx: t.Context(), config: stageDConfig{heartbeatBudget: time.Minute},
+			gateway: gateway, ctx: t.Context(), config: stageDConfig{heartbeatBudget: time.Minute},
 		}
 		c.heartbeatIfIdle()
-		if !canceled || !c.heartbeatLost || !c.mu.TryLock() {
-			t.Fatalf("canceled=%t lost=%t, want the stream ended and the meter free", canceled, c.heartbeatLost)
+		if !asked || !canceled || !c.heartbeatLost || !c.mu.TryLock() {
+			t.Fatalf("asked=%t canceled=%t lost=%t, want the stream ended and the meter free", asked, canceled, c.heartbeatLost)
 		}
 	})
+	t.Run("disconnect", onTestClock(func(t *testing.T) {
+		old, questions := clientConnected, 0
+		defer func() { clientConnected = old }()
+		clientConnected = func(io.Writer) (bool, error) {
+			if questions++; questions == 2 {
+				panic(panicText)
+			}
+			return true, nil
+		}
+		gone := clientDisconnect(t.Context(), nil)
+		time.Sleep(time.Hour)
+		synctest.Wait()
+		select {
+		case <-gone:
+			t.Fatal("the client counts as gone")
+		default:
+		}
+		if questions != 2 {
+			t.Fatalf("asked %d times, want 2", questions)
+		}
+	}))
 	t.Run("keepalive", onTestClock(func(t *testing.T) {
 		failed := make(chan error, 1)
 		_, stop := startSSEKeepalive(t.Context(), &panicsOn{text: "keepalive"}, time.Second, func(err error) { failed <- err })
@@ -442,7 +574,6 @@ var unguardedStarts = map[string]struct {
 	starts int
 	why    string
 }{
-	"clientDisconnect":                      {1, "asks the socket whether the client is there"},
 	"cancelOnClientDisconnect":              {1, "waits"},
 	"answerContext":                         {1, "cancels"},
 	"serveWithDrainClock":                   {2, "wait"},

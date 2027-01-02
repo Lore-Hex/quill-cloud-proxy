@@ -78,7 +78,7 @@ func maybeServeChatWebSearch(
 		return true
 	}
 	chunked := newChunkedWriter(conn)
-	defer chunked.Close()
+	defer closeStream(chunked)
 	stream, endStream := streamWebSearch(ctx, chunked)
 	defer endStream()
 	emitter := newChatWebSearchEmitter(stream, requestID, requestedModel, req)

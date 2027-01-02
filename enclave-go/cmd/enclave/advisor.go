@@ -871,7 +871,7 @@ func serveAdvisorStreaming(
 		return
 	}
 	chunkW := newOrchestrationStream(ctx, conn, req, requestID)
-	defer chunkW.Close()
+	defer closeStream(chunkW)
 	statsW := newStreamStatsWriter(chunkW)
 	var streamW io.Writer = statsW
 	var observer func(stage string, index int, model string) adapter.StreamObserver

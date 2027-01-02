@@ -5,6 +5,8 @@ import (
 	"io"
 	"sync/atomic"
 	"time"
+
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 )
 
 // clientConnected reports whether the client at the other end of a connection
@@ -22,6 +24,8 @@ func clientDisconnect(ctx context.Context, conn io.Writer) <-chan struct{} {
 	}
 	disconnected := make(chan struct{})
 	go func() {
+		// Without an answer to the question the client counts as there.
+		defer panicguard.Catch("client_disconnect", "", nil)
 		ticker := time.NewTicker(clientCheckEvery)
 		defer ticker.Stop()
 		for {

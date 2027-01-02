@@ -1634,7 +1634,7 @@ func serveFusionStreaming(
 		return
 	}
 	chunkW := newOrchestrationStream(ctx, conn, req, requestID)
-	defer chunkW.Close()
+	defer closeStream(chunkW)
 	statsW := newStreamStatsWriter(chunkW)
 	_ = writeFusionStreamEvent(statsW, requestID, req.Model, created, map[string]any{
 		"event":              "synth.started",
@@ -1785,7 +1785,9 @@ func runFusionPanelObserved(
 			// authorizeFusionCall already refunds a hold if its post-authorization
 			// option validation fails. Only successful admissions remain ours.
 			if admissionErrors[i] == nil {
-				refundFusionCallAfter(ctx, trGateway, authorizations[i].authz, statusFromControlPlaneError(admissionErr), "fusion_panel_admission_failed", time.Since(authorizations[i].started).Seconds(), requests[i].Metadata)
+				panicguard.Step("fusion_admission", requestLogID, func() {
+					refundFusionCallAfter(ctx, trGateway, authorizations[i].authz, statusFromControlPlaneError(admissionErr), "fusion_panel_admission_failed", time.Since(authorizations[i].started).Seconds(), requests[i].Metadata)
+				})
 			}
 		}
 		return nil, admissionErr
@@ -2741,7 +2743,7 @@ func serveFusionFinalStreamingAttempt(
 	}
 
 	chunkW := newChunkedWriter(conn)
-	defer chunkW.Close()
+	defer closeStream(chunkW)
 	statsW := newStreamStatsWriter(chunkW)
 	reader := io.MultiReader(bytes.NewReader(first[:n]), pr)
 	result, err := adapter.TransformStreamCaptureControlled(reader, statsW, responseID, publicModel, chatIncludeUsage(req), nil, nil, adapter.WithReasoningVisibility(streamControl, req.ExcludeReasoning))

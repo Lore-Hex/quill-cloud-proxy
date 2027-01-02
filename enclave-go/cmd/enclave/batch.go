@@ -12,10 +12,13 @@ import (
 
 	batchapi "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch/sealedfmt"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 )
 
 var batchGateway *batchapi.Service
+
+const batchRoute = "/api/beta/batches"
 
 type batchRuntimeConfig struct {
 	Bucket      string
@@ -35,7 +38,7 @@ func maybeServeBatchRoute(
 	bearer string,
 	sealedRead batchapi.SealedReadHeaders,
 ) bool {
-	const base = "/api/beta/batches"
+	const base = batchRoute
 	if routePath != base && !strings.HasPrefix(routePath, base+"/") {
 		return false
 	}
@@ -70,7 +73,12 @@ func maybeServeBatchRoute(
 	// Either header selects only the sealed read path, even an empty or
 	// repeated field. Turning off creates leaves finished results readable.
 	if sealedRead != (batchapi.SealedReadHeaders{}) {
-		serveSealedRead(ctx, conn, bearer, sealedRead, id)
+		func() {
+			// Not left to the request's guard, which would have the control plane told of
+			// the panic, and so of the read.
+			defer panicguard.Catch("sealed_read", "", func(error) { answerPanic(conn, batchRoute) })
+			serveSealedRead(ctx, conn, bearer, sealedRead, id)
+		}()
 		return true
 	}
 	result, apiErr := batchGateway.PrepareGet(ctx, bearer, id)

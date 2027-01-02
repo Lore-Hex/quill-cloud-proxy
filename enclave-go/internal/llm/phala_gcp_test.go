@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
@@ -317,4 +318,23 @@ func TestPhalaLiveEmbedding(t *testing.T) {
 		t.Fatal("verified embedding unavailable")
 	}
 	t.Logf("signed exchange, dimensions=4096, prompt tokens=%d", v.Usage.PromptTokens)
+}
+
+// singleflight panics again in a goroutine of its own, which nobody could recover.
+func TestAPhalaVerifierThatPanicsIsAProofThatFailed(t *testing.T) {
+	session, verified := strings.Repeat("a", 64), false
+	cache := phalaCache{
+		call: func(_ context.Context, path, _ string, _ []byte, _ int64) ([]byte, string, error) {
+			if strings.HasPrefix(path, "/aci/sessions?") {
+				return []byte(`{"sessions":[{"session_id":"` + session + `"}]}`), "", nil
+			}
+			return []byte(`{}`), "", nil
+		},
+		verify: func(context.Context, []byte) ([]byte, error) { verified = true; panic("private-content") },
+	}
+	_, err := cache.get(t.Context())
+	var fault *panicguard.Report
+	if !verified || !errors.As(err, &fault) || strings.Contains(err.Error(), "private-content") {
+		t.Fatalf("verified=%t err=%v", verified, err)
+	}
 }

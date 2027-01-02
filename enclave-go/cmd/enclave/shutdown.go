@@ -182,6 +182,9 @@ func serveWithDrainClock(
 		handlers.Add(1)
 		go func() {
 			defer handlers.Done()
+			// A request catches its own. This one is for what runs between requests, and
+			// for the end of the connection.
+			defer panicguard.Catch("connection", "", nil)
 			defer func() {
 				drain.mu.Lock()
 				delete(drain.active, c)
@@ -189,8 +192,6 @@ func serveWithDrainClock(
 				_ = conn.SetWriteDeadline(time.Now())
 				_ = conn.Close()
 			}()
-			// A request catches its own. This one is for what runs between requests.
-			defer panicguard.Catch("connection", "", nil)
 			handle(context.WithValue(requestContext, drainConnectionKey{}, c), conn)
 		}()
 	}

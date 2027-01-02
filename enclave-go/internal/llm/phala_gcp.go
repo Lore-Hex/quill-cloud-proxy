@@ -33,6 +33,7 @@ type phalaBinding struct {
 	generation uint64
 }
 type phalaCache struct {
+	call       func(ctx context.Context, path, key string, body []byte, limit int64) ([]byte, string, error)
 	verify     func(context.Context, []byte) ([]byte, error)
 	mu         sync.Mutex
 	current    phalaBinding
@@ -41,7 +42,7 @@ type phalaCache struct {
 	flight     singleflight.Group
 }
 
-var phalaSessions = phalaCache{verify: runPhalaVerifier}
+var phalaSessions = phalaCache{call: phalaCall, verify: runPhalaVerifier}
 
 func (c *phalaCache) valid(p phalaBinding) bool {
 	c.mu.Lock()
@@ -140,11 +141,11 @@ func (c *phalaCache) refresh(ctx context.Context, start time.Time) (phalaBinding
 		return phalaBinding{}, errPhalaACI
 	}
 	challenge := hex.EncodeToString(nonce[:])
-	report, _, err := phalaCall(ctx, "/aci/attestation?nonce="+challenge, "", nil, 2<<20)
+	report, _, err := c.call(ctx, "/aci/attestation?nonce="+challenge, "", nil, 2<<20)
 	if err != nil {
 		return phalaBinding{}, phalaReport
 	}
-	list, _, err := phalaCall(ctx, "/aci/sessions?model=qwen%2Fqwen3-embedding-8b", "", nil, 256<<10)
+	list, _, err := c.call(ctx, "/aci/sessions?model=qwen%2Fqwen3-embedding-8b", "", nil, 256<<10)
 	var catalog struct {
 		Sessions []struct {
 			ID string `json:"session_id"`
@@ -157,7 +158,7 @@ func (c *phalaCache) refresh(ctx context.Context, start time.Time) (phalaBinding
 	if !confAIDigest(sid) {
 		return phalaBinding{}, phalaInventory
 	}
-	session, _, err := phalaCall(ctx, "/aci/sessions/"+sid, "", nil, 4<<20)
+	session, _, err := c.call(ctx, "/aci/sessions/"+sid, "", nil, 4<<20)
 	if err != nil {
 		return phalaBinding{}, phalaSession
 	}

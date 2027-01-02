@@ -385,7 +385,7 @@ func serveSubagentStreaming(
 		return
 	}
 	chunkW := newChunkedWriter(conn)
-	defer chunkW.Close()
+	defer closeStream(chunkW)
 	statsW := newStreamStatsWriter(chunkW)
 	emitter := newSubagentStreamEmitter(statsW, requestID, req.Model, created)
 	emitter.Event(map[string]any{

@@ -61,7 +61,7 @@ func (*rude) RuntimeError() {}
 
 func TestCatchQuotesNoValue(t *testing.T) {
 	for _, value := range []any{
-		claimed{}, &claimed{}, (*claimed)(nil), (*url.Error)(nil), (*rude)(nil), &rude{}, (*runtime.TypeAssertionError)(nil),
+		claimed{}, &claimed{}, (*claimed)(nil), (*url.Error)(nil), (*rude)(nil), &rude{}, (*runtime.TypeAssertionError)(nil), &runtime.TypeAssertionError{},
 		fmt.Errorf("%s: %w", private, claimed{}),
 		private, errors.New(private), fmt.Errorf("%s", private), struct{ S string }{private}} {
 		report := caught(t, func() { panic(value) })

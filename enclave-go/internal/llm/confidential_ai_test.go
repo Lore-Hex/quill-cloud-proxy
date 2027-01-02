@@ -101,13 +101,8 @@ func TestConfAIEndpointBoundary(t *testing.T) {
 
 // singleflight panics again in a goroutine of its own, which nobody could recover.
 func TestAVerifierThatPanicsIsAProofThatFailed(t *testing.T) {
-	panics := func() { panic("private-content") }
-	confAI := confAICache{verify: func(context.Context, string) ([]byte, error) { panics(); return nil, nil }}
+	confAI := confAICache{verify: func(context.Context, string) ([]byte, error) { panic("private-content") }}
 	if _, err := confAI.get(t.Context()); !errors.Is(err, errConfAI) {
-		t.Fatalf("err=%v", err)
-	}
-	phala := phalaCache{verify: func(context.Context, []byte) ([]byte, error) { panics(); return nil, nil }}
-	if _, err := phala.get(t.Context()); err == nil || strings.Contains(err.Error(), "private-content") {
 		t.Fatalf("err=%v", err)
 	}
 }

@@ -158,10 +158,13 @@ func (q *settlementRetryQueue) park(job settlementRetryJob, reason string) {
 // if the process exits before fn returns. A granted auction item settles in the
 // gateway and never at the router, so there is nothing of it to park.
 //
-// A panic of fn is a settle that failed: it may have been sent, so nobody gives its
-// hold back, and the caller has it retried.
+// A panic of fn is a settle that failed: the caller has it retried, so nobody may give
+// its hold back meanwhile, wherever fn was.
 func (q *settlementRetryQueue) trackInflight(job settlementRetryJob, fn func() (*trustedrouter.SettleResult, error)) (result *trustedrouter.SettleResult, err error) {
-	defer panicguard.Catch("settle", job.requestLogID, func(failure error) { result, err = nil, failure })
+	defer panicguard.Catch("settle", job.requestLogID, func(failure error) {
+		result, err = nil, failure
+		job.authorization.ClaimUnclosedHold()
+	})
 	if q == nil || q.outbox.Load() == nil || job.authorization.AuctionGranted() {
 		return fn()
 	}

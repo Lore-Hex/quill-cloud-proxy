@@ -12,6 +12,8 @@ import (
 	"os"
 	"sync"
 	"time"
+
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 )
 
 // Maple's front limits how many sessions an address may open, and a session
@@ -142,13 +144,27 @@ func (a *sharedAdapter) takeOrStart() (*sharedHelper, <-chan struct{}) {
 	return nil, a.starting
 }
 
-func (a *sharedAdapter) startHelper() {
-	helper, err := a.launch()
-	if err == nil {
-		if err = helper.check(); err != nil {
-			helper.stop()
+// launchChecked returns a helper that runs and answers.
+func (a *sharedAdapter) launchChecked() (helper *sharedHelper, err error) {
+	var launched *sharedHelper
+	defer panicguard.Catch("maple_start", "", func(failure error) {
+		helper, err = nil, failure
+		if launched != nil {
+			launched.stop()
 		}
+	})
+	if launched, err = a.launch(); err != nil {
+		return nil, err
 	}
+	if err = launched.check(); err != nil {
+		launched.stop()
+		return nil, err
+	}
+	return launched, nil
+}
+
+func (a *sharedAdapter) startHelper() {
+	helper, err := a.launchChecked()
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	close(a.starting)

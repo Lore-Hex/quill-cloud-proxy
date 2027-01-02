@@ -171,19 +171,13 @@ func (s *countingRouteStore) taken() []string {
 	return gets
 }
 
-// A GET of the batch route that carries the two sealed headers is the read
-// of a sealed job, whatever the create switch says: the route writes the
-// finished answers of a finished job, which the client's checks accept. A
-// read whose headers do not stand is the batch route's 404 before anything
-// is read, also under the id of an ordinary job that its owner reads
-// without them, and a read without them is today's read.
-func TestMaybeServeBatchRouteServesASealedRead(t *testing.T) {
+// serveRouteBatches has the batch route serve the jobs of store.
+func serveRouteBatches(t *testing.T, store batchapi.ObjectStore) *batchapi.Service {
+	t.Helper()
 	previous := batchGateway
 	t.Cleanup(func() { batchGateway = previous })
-	store := newRouteBatchStore()
-	counted := &countingRouteStore{routeBatchStore: store}
 	service, err := batchapi.New(batchapi.Options{
-		Store:        counted,
+		Store:        store,
 		Protector:    routeBatchProtector{},
 		Keys:         routeBatchKeys{},
 		Executor:     routeBatchExecutor{},
@@ -194,6 +188,19 @@ func TestMaybeServeBatchRouteServesASealedRead(t *testing.T) {
 		t.Fatal(err)
 	}
 	batchGateway = service
+	return service
+}
+
+// A GET of the batch route that carries the two sealed headers is the read
+// of a sealed job, whatever the create switch says: the route writes the
+// finished answers of a finished job, which the client's checks accept. A
+// read whose headers do not stand is the batch route's 404 before anything
+// is read, also under the id of an ordinary job that its owner reads
+// without them, and a read without them is today's read.
+func TestMaybeServeBatchRouteServesASealedRead(t *testing.T) {
+	store, counted := newRouteBatchStore(), &countingRouteStore{}
+	counted.routeBatchStore = store
+	service := serveRouteBatches(t, counted)
 	job := plantSealedRouteJob(t, store, "owner-key", 3)
 	path := "/api/beta/batches/" + job.batch.ID
 

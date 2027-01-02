@@ -250,10 +250,12 @@ func startIn(slots chan uint32, ctx context.Context, key, scope string, body []b
 	var waitErr error
 	wait := func() error {
 		once.Do(func() {
+			// Whatever the wait does, the slot is free after it.
+			defer func() { slots <- uid }()
+			defer func() { _ = p.stdout.Close() }()
+			defer cancel()
+			waitErr = panicguard.ErrInternal // what a wait that does not return leaves
 			waitErr = p.wait()
-			cancel()
-			_ = p.stdout.Close()
-			slots <- uid
 		})
 		return waitErr
 	}
@@ -304,12 +306,12 @@ func startIn(slots chan uint32, ctx context.Context, key, scope string, body []b
 	go func() {
 		defer close(done)
 		var err error
+		defer func() { _ = w.CloseWithError(err) }()
+		defer panicguard.Catch("maple_relay", "", func(failure error) { err = failure })
 		defer func() {
 			cancel()
 			_ = wait()
-			_ = w.CloseWithError(err)
 		}()
-		defer panicguard.Catch("maple_relay", "", func(failure error) { err = failure })
 		err = relay(reader, w, wait)
 	}()
 	return 200, &responseBody{PipeReader: r, cancel: cancel, done: done}, nil

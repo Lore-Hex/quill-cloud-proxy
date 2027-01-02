@@ -127,7 +127,7 @@ func serveSelectorStreaming(
 		return
 	}
 	chunkW := newOrchestrationStream(ctx, conn, req, requestID)
-	defer chunkW.Close()
+	defer closeStream(chunkW)
 	statsW := newStreamStatsWriter(chunkW)
 	_ = writeFusionStreamEvent(statsW, requestID, req.Model, created, map[string]any{
 		"event":              "selector.started",
@@ -380,7 +380,7 @@ func serveMapReduceStreaming(
 		return
 	}
 	chunkW := newOrchestrationStream(ctx, conn, req, requestID)
-	defer chunkW.Close()
+	defer closeStream(chunkW)
 	statsW := newStreamStatsWriter(chunkW)
 	_ = writeFusionStreamEvent(statsW, requestID, req.Model, created, map[string]any{
 		"event":     "mapreduce.started",

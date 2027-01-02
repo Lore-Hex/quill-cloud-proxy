@@ -270,7 +270,7 @@ func maybeServeResponsesWebSearch(
 		return true
 	}
 	chunked := newChunkedWriter(conn)
-	defer chunked.Close()
+	defer closeStream(chunked)
 	stream, endStream := streamWebSearch(ctx, chunked)
 	defer endStream()
 	emitter := newResponsesWebSearchEmitter(stream, responseID, requestedModel, req)

@@ -455,3 +455,29 @@ func TestRequestTime(t *testing.T) {
 		t.Fatalf("the helper ends a request after %s seconds, before the gateway: %v", match[1], err)
 	}
 }
+
+// A wait that panics has its request fail, and gives the slot back.
+func TestAnAdapterWhoseWaitPanicsFailsItsRequestOnly(t *testing.T) {
+	for name, output := range map[string]string{
+		"at the end":     "{\"status\":200}\ndata: {}\n\ndata: [DONE]\n\n",
+		"after a cutoff": "{\"status\":200}\ndata: {}\n\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			status, body, err := start(t.Context(), "synthetic-key", "scope", testBody(), func(context.Context, []byte, uint32) (process, error) {
+				return process{stdout: io.NopCloser(strings.NewReader(output)), wait: func() error { panic("private-content") }}, nil
+			})
+			if status != 200 || err != nil {
+				t.Fatalf("status=%d err=%v", status, err)
+			}
+			if answer, err := io.ReadAll(body); err == nil || strings.Contains(err.Error(), "private-content") || strings.Contains(string(answer), "[DONE]") {
+				t.Fatalf("answer=%q err=%v, want one that failed", answer, err)
+			}
+			if err := body.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if len(slots) != concurrency {
+				t.Fatalf("%d slots are free, want %d", len(slots), concurrency)
+			}
+		})
+	}
+}
