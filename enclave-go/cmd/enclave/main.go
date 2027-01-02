@@ -1890,8 +1890,11 @@ func serveOneRequest(
 		)
 		// Rejections cancel immediately; cleanup must not delay the response,
 		// refund, or replacement invocation. Accepted invocations also join in
-		// the serving handler; join's once guard shares the same cleanup cap.
+		// the serving handler; join's once guard shares the same cleanup cap. A
+		// handler aborts what it has served, so the abort here is for a panic
+		// before one has it: nobody reads from the invocation then.
 		defer speculative.join()
+		defer speculative.abort(io.ErrClosedPipe)
 		reserved, marked, reserveErr := trGateway.ReserveSpendLeaseAdmission(ctx, spendLeasePlan, spendLeaseReserveRequest)
 		if reserveErr != nil {
 			speculative.abort(reserveErr)

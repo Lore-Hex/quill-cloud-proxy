@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -786,4 +787,58 @@ func TestADeliveryOfAttemptsThatPanicsIsRepeated(t *testing.T) {
 			t.Fatalf("sent=%v delivered=%d", sent, s.delivered.Load())
 		}
 	})(t)
+}
+
+// A panic can come between the parts of any write. Whatever it cuts off, no other
+// answer follows on that connection: a client would read it as the rest of the first.
+func TestNoAnswerFollowsOneThatAPanicCutOff(t *testing.T) {
+	isolateSettlementRetries(t)
+	const ask, input = `"messages":[{"role":"user","content":"compare options"}]}`, `"input":"compare options"}`
+	for _, tt := range []struct{ name, path, body string }{
+		{"chat", "/v1/chat/completions", `{"stream":true,` + runModel + ask},
+		{"chat whole", "/v1/chat/completions", `{` + runModel + ask},
+		{"chat selector", "/v1/chat/completions", `{"stream":true,` + runSelector + ask},
+		{"messages", "/v1/messages", `{"stream":true,"max_tokens":9,` + runModel + ask},
+		{"responses", "/v1/responses", `{"stream":true,` + runModel + input},
+		{"responses selector", "/v1/responses", `{"stream":true,` + runSelector + input},
+		{"responses synth", "/v1/responses", `{"stream":true,` + runSynth + input},
+		{"responses mapreduce", "/v1/responses", `{"stream":true,` + runMapped + input},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			for at := int32(1); ; at++ {
+				var writes atomic.Int32
+				answers := runRequestsFor(t, func([]byte) error {
+					if writes.Add(1) == at {
+						panic(panicText)
+					}
+					return nil
+				}, &runPlane{}, &runProvider{}, tt.path, tt.body, tt.body)
+				wire := bufio.NewReader(strings.NewReader(answers))
+				for {
+					if _, err := wire.Peek(1); err != nil {
+						break
+					}
+					response, err := http.ReadResponse(wire, nil)
+					if err != nil {
+						break // cut off in its head, and nothing follows
+					}
+					body, err := io.ReadAll(response.Body)
+					if strings.Contains(string(body), "HTTP/1.1 ") {
+						t.Fatalf("write %d: an answer is inside another:\n%s", at, answers)
+					}
+					if rest, _ := io.ReadAll(wire); err != nil && len(rest) != 0 {
+						t.Fatalf("write %d: an answer that was cut off (%v) is followed by %q", at, err, rest)
+					} else {
+						wire = bufio.NewReader(strings.NewReader(string(rest)))
+					}
+				}
+				if writes.Load() < at {
+					if strings.Count(answers, "HTTP/1.1 200 ") != 2 {
+						t.Fatalf("without a panic:\n%s", answers)
+					}
+					return
+				}
+			}
+		})
+	}
 }

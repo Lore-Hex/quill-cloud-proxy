@@ -1376,6 +1376,8 @@ func statusText(status int) string {
 	}
 }
 
+var errChunkCutOff = errors.New("a chunk was cut off")
+
 // chunkedWriter wraps a net.Conn writer with HTTP/1.1 chunked transfer-encoding.
 type chunkedWriter struct {
 	w                    io.Writer
@@ -1402,8 +1404,10 @@ func (c *chunkedWriter) Write(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
-	if _, c.broken = fmt.Fprintf(c.w, "%x\r\n", len(p)); c.broken != nil {
-		return 0, c.broken
+	c.broken = errChunkCutOff // until all of it is out: a write can panic
+	if _, err := fmt.Fprintf(c.w, "%x\r\n", len(p)); err != nil {
+		c.broken = err
+		return 0, err
 	}
 	n, err := c.w.Write(p)
 	if err == nil && n != len(p) {

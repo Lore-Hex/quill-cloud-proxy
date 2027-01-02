@@ -42,27 +42,15 @@ type stageCMarkerlessLeaseHeader struct {
 	JWK       receipt.JWK `json:"jwk"`
 }
 
-func TestServeOneStageCUnmarkedReserveCancelsBeforeRedispatch(t *testing.T) {
-	onTestClock(testServeOneStageCUnmarkedReserveCancelsBeforeRedispatch)(t)
-}
-
-func testServeOneStageCUnmarkedReserveCancelsBeforeRedispatch(t *testing.T) {
-	provider := &stageCCancelClient{
-		started:             make(chan struct{}),
-		done:                make(chan struct{}),
-		speculativeResponse: strings.Replace(providerStreamTestResponse, `"text":"ok"`, `"text":"SPECULATIVE-MUST-NOT-RELAY"`, 1),
-		redispatchResponse:  providerStreamTestResponse,
-	}
+// stageCPrimedGateway admits a request locally: it has a lease, and asks reserve for
+// the hold while the provider is already at work.
+func stageCPrimedGateway(t *testing.T, reserve func(*http.Request) (*http.Response, error), settled func(authorization any)) *trustedrouter.Client {
+	t.Helper()
 	leaseToken, signer, verifier := stageCMarkerlessLease(t)
 	leaseResponse := stageCMarkerlessAuthorization("prime-authorization", stageCLocalEndpoint, "local-snapshot")
 	leaseResponse["spend_lease"] = map[string]any{"token": leaseToken, "lease_status": "active"}
-	unmarkedResponse := stageCMarkerlessAuthorization("reserved-authorization", stageCReservedEndpoint, "reserved-router")
-
 	var registerOnce sync.Once
 	registerSeen := make(chan struct{})
-	var reserveCalls atomic.Int32
-	var settleCalls atomic.Int32
-	var settledAuthorization atomic.Value
 	gateway := trustedrouter.New("https://trustedrouter.com", "internal-token", &http.Client{
 		Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
 			switch request.URL.Path {
@@ -74,27 +62,20 @@ func testServeOneStageCUnmarkedReserveCancelsBeforeRedispatch(t *testing.T) {
 				if err := json.NewDecoder(request.Body).Decode(&body); err != nil {
 					return nil, err
 				}
-				reserve, err := stageCMarkerlessReserveBody(body)
+				reserves, err := stageCMarkerlessReserveBody(body)
 				if err != nil {
 					return nil, err
 				}
-				if !reserve {
+				if !reserves {
 					return stageCMarkerlessHTTPResponse(request, map[string]any{"data": leaseResponse})
 				}
-				reserveCalls.Add(1)
-				select {
-				case <-provider.started:
-				case <-request.Context().Done():
-					return nil, request.Context().Err()
-				}
-				return stageCMarkerlessHTTPResponse(request, map[string]any{"data": unmarkedResponse})
+				return reserve(request)
 			case "/internal/gateway/settle":
 				var body map[string]any
 				if err := json.NewDecoder(request.Body).Decode(&body); err != nil {
 					return nil, err
 				}
-				settledAuthorization.Store(body["authorization_id"])
-				settleCalls.Add(1)
+				settled(body["authorization_id"])
 				return replayHTTPResponse(request, http.StatusOK, `{"data":{"settled":true,"generation_id":"gen-markerless","cost_microdollars":1,"model":"openai/gpt-4o-mini","provider":"reserved-router","region":"test"}}`), nil
 			default:
 				return replayHTTPResponse(request, http.StatusNotFound, `{"error":{"message":"not found"}}`), nil
@@ -108,12 +89,65 @@ func testServeOneStageCUnmarkedReserveCancelsBeforeRedispatch(t *testing.T) {
 	})
 	<-registerSeen
 	stageCPrimeMarkerlessLease(t, gateway)
+	return gateway
+}
 
-	rawRequest := fmt.Sprintf(
+func stageCRawRequest() string {
+	return fmt.Sprintf(
 		"POST /v1/chat/completions HTTP/1.1\r\nAuthorization: Bearer %s\r\nIdempotency-Key: markerless-public-request\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
 		stageCMarkerlessBearer, len(stageCMarkerlessRequestBody), stageCMarkerlessRequestBody,
 	)
-	conn := newScriptedConn(rawRequest, nil)
+}
+
+// The provider is at work before the hold is there. When the admission panics, nobody
+// will read from it, so its write must not wait for a reader.
+func TestAnAdmissionThatPanicsEndsItsProvider(t *testing.T) {
+	onTestClock(func(t *testing.T) {
+		provider := &stageCCancelClient{started: make(chan struct{}), done: make(chan struct{}), speculativeResponse: providerStreamTestResponse}
+		gateway := stageCPrimedGateway(t, func(*http.Request) (*http.Response, error) {
+			<-provider.started
+			panic("a defect")
+		}, func(any) { t.Error("nothing was served, and it was charged") })
+		conn := newScriptedConn(stageCRawRequest(), nil)
+		begun := time.Now()
+		serveOne(t.Context(), conn, auth.New(nil), provider, nil, nil, gateway, nil)
+		atOnce(t, begun, "the request ended")
+		<-provider.done
+		if response, body := readRawHTTPResponse(t, conn.writes.Bytes()); response.StatusCode != 500 {
+			t.Fatalf("status=%d body=%s, want 500", response.StatusCode, body)
+		}
+	})(t)
+}
+
+func TestServeOneStageCUnmarkedReserveCancelsBeforeRedispatch(t *testing.T) {
+	onTestClock(testServeOneStageCUnmarkedReserveCancelsBeforeRedispatch)(t)
+}
+
+func testServeOneStageCUnmarkedReserveCancelsBeforeRedispatch(t *testing.T) {
+	provider := &stageCCancelClient{
+		started:             make(chan struct{}),
+		done:                make(chan struct{}),
+		speculativeResponse: strings.Replace(providerStreamTestResponse, `"text":"ok"`, `"text":"SPECULATIVE-MUST-NOT-RELAY"`, 1),
+		redispatchResponse:  providerStreamTestResponse,
+	}
+	unmarkedResponse := stageCMarkerlessAuthorization("reserved-authorization", stageCReservedEndpoint, "reserved-router")
+	var reserveCalls atomic.Int32
+	var settleCalls atomic.Int32
+	var settledAuthorization atomic.Value
+	gateway := stageCPrimedGateway(t, func(request *http.Request) (*http.Response, error) {
+		reserveCalls.Add(1)
+		select {
+		case <-provider.started:
+		case <-request.Context().Done():
+			return nil, request.Context().Err()
+		}
+		return stageCMarkerlessHTTPResponse(request, map[string]any{"data": unmarkedResponse})
+	}, func(authorization any) {
+		settledAuthorization.Store(authorization)
+		settleCalls.Add(1)
+	})
+
+	conn := newScriptedConn(stageCRawRequest(), nil)
 	cleanupRelease, replacementStarted, returned := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	var releaseOnce sync.Once
 	release := func() { releaseOnce.Do(func() { close(cleanupRelease) }) }
