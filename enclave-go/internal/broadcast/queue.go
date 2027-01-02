@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/byokcache"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 )
 
@@ -157,15 +158,17 @@ func (q *Queue) run(ctx context.Context) {
 			q.mu.Lock()
 			q.queuedBytes -= queued.bytes
 			q.mu.Unlock()
-			DeliverContent(
-				ctx,
-				q.httpc,
-				queued.Cache,
-				queued.Destinations,
-				queued.Generation,
-				queued.Input,
-				queued.Output,
-			)
+			panicguard.Step("broadcast_content", "", func() {
+				DeliverContent(
+					ctx,
+					q.httpc,
+					queued.Cache,
+					queued.Destinations,
+					queued.Generation,
+					queued.Input,
+					queued.Output,
+				)
+			})
 		}
 	}
 }

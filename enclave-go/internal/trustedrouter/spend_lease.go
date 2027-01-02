@@ -10,6 +10,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/receipt"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/requesttiming"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/spendlease"
@@ -151,6 +152,7 @@ func (c *Client) StartStageDBootRegistration(ctx context.Context, signer *receip
 		return
 	}
 	go func() {
+		defer panicguard.Catch("boot_registration", "", nil)
 		if !c.registerAttestedBoot(ctx, signer, evidence, "stage_d", bootRegistrationRetryPolicy()) {
 			return
 		}
@@ -166,6 +168,7 @@ func (c *Client) StartSpendLeaseBootRegistration(ctx context.Context, signer *re
 		return
 	}
 	go func() {
+		defer panicguard.Catch("boot_registration", "", nil)
 		if !c.registerAttestedBoot(ctx, signer, evidence, "spendlease", bootRegistrationRetryPolicy()) {
 			return
 		}

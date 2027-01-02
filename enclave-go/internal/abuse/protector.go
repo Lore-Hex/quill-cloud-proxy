@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/authcache"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 )
 
@@ -245,6 +246,7 @@ func (p *Protector) StartStats(ctx context.Context, w io.Writer, interval time.D
 		interval = time.Minute
 	}
 	go func() {
+		defer panicguard.Catch("abuse_stats", "", nil)
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {

@@ -13,6 +13,7 @@ import (
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch/format3"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch/sealedfmt"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 )
 
@@ -713,6 +714,12 @@ func (s *Service) runSealed(ctx context.Context, j job, op *storageOperation, ge
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			defer panicguard.Catch("sealed_item", "", func(err error) {
+				select {
+				case completed <- completedItem{err: err}:
+				case <-workerCtx.Done():
+				}
+			})
 			for index := range work {
 				if s.draining() {
 					left.Store(true)

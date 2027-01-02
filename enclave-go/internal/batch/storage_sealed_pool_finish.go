@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch/sealedfmt"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 )
 
@@ -176,6 +177,7 @@ func (p *sealedPoolPass) cancelOrder(ctx context.Context, ending sealedPoolEndin
 	p.canceling.Add(1)
 	go func() {
 		defer p.canceling.Done()
+		defer panicguard.Catch("sealed_pool_cancel", "", nil)
 		answer, err := s.auction.Orders.AuctionOrderCancel(ctx, trustedrouter.AuctionOrderCancelRequest{
 			OrderID: m.Pool.OrderID, APIKeyLookupHash: m.Owner,
 		})
@@ -204,6 +206,7 @@ func (p *sealedPoolPass) storeErrorAnswers(ctx context.Context, pending []int, s
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
+			defer panicguard.Catch("sealed_pool_answers", "", func(err error) { cancel(err) })
 			for index := range indexes {
 				customID := input.Requests[index].CustomID
 				state, err := s.storeSealedPoolAnswerAgain(ctx, p.op, index, run, Result{

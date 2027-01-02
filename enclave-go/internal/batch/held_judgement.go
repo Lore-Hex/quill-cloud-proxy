@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch/format3"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 )
 
 // When an epoch counts as lost (design, "The rule"). An instance whose
@@ -210,7 +211,8 @@ func (j *heldJudge) startLocked(ctx context.Context, epoch format3.EpochID) *hel
 // make makes one judgement, keeps it and lets the callers who wait for it
 // go on.
 func (j *heldJudge) make(ctx context.Context, epoch format3.EpochID, flight *heldJudgementInFlight) {
-	verdict := j.judge(ctx, epoch)
+	verdict := heldNothing
+	panicguard.Step("held_judgement", "", func() { verdict = j.judge(ctx, epoch) })
 	j.mu.Lock()
 	j.keepLocked(epoch, verdict)
 	delete(j.making, epoch)

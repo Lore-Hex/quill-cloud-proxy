@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 )
 
@@ -166,6 +167,7 @@ func (s *Service) startAuctionPass(ctx context.Context, batchID string, fn func(
 			w.inFlightMu.Unlock()
 			w.wg.Done()
 		}()
+		defer panicguard.Catch("auction_job", "", nil)
 		fn(ctx)
 	}()
 	return auctionStartStarted
@@ -578,6 +580,7 @@ func (l *auctionJobLease) maintain(ctx context.Context, cancel context.CancelFun
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
+		defer panicguard.Catch("auction_lease", "", func(error) { cancel() })
 		wait := l.service.auctionLeaseWait
 		if wait == nil {
 			wait = auctionSleepDefault
@@ -631,7 +634,8 @@ func (s *Service) auctionWorkerLoop(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		wait := s.runAuctionTick(ctx)
+		wait := defaultAuctionQuietPollInterval
+		panicguard.Step("auction_tick", "", func() { wait = s.runAuctionTick(ctx) })
 		if err := s.auctionWait(ctx, wait); err != nil {
 			return
 		}
@@ -1475,6 +1479,13 @@ func (s *Service) runAuctionGrant(
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			defer panicguard.Catch("auction_item", "", func(err error) {
+				triggerStop()
+				select {
+				case completed <- itemCompletion{storeErr: err}:
+				case <-leaseCtx.Done():
+				}
+			})
 			for index := range work {
 				select {
 				case <-stopDispatch:
@@ -1785,6 +1796,7 @@ func (s *Service) startGrantRenewer(
 	}
 	go func() {
 		defer close(r.done)
+		defer panicguard.Catch("auction_grant", "", func(error) { r.markLost() })
 		wait := s.auctionRenewWait
 		if wait == nil {
 			wait = auctionSleepDefault
@@ -1906,7 +1918,12 @@ func (s *Service) executeAuctionGrantedItem(
 	bound trustedrouter.AuctionRequestBound,
 	grant trustedrouter.AuctionGrant,
 	renewer *auctionGrantRenewer,
-) auctionItemRunOutcome {
+) (ended auctionItemRunOutcome) {
+	// As when the gateway itself fails after the grant was taken: the request stays
+	// open, and nothing further starts under the grant.
+	defer panicguard.Catch("auction_item", "", func(error) {
+		ended = auctionItemRunOutcome{stopGrant: true}
+	})
 	started := s.now()
 	makeItemCtx := s.auctionItemContext
 	if makeItemCtx == nil {
@@ -2707,6 +2724,12 @@ func (s *Service) loadKeptAuctionItemStates(
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			defer panicguard.Catch("auction_load", "", func(err error) {
+				select {
+				case completed <- loadedItem{err: err}:
+				case <-workCtx.Done():
+				}
+			})
 			for index := range indexes {
 				run := runs[index]
 				stored, err := s.store.Get(workCtx, auctionItemStateName(batchID, index, run))
@@ -2868,7 +2891,10 @@ func (s *Service) scanAuctionObjects(ctx context.Context, objects []ObjectMeta, 
 		if ctx.Err() != nil || s.auctionWorker.isPoolFull() {
 			return false, false
 		}
-		if !s.scanAuctionObject(ctx, object) {
+		// A job that this code fails on is passed over: the others get their turn.
+		dealtWith := true
+		panicguard.Step("auction_scan", "", func() { dealtWith = s.scanAuctionObject(ctx, object) })
+		if !dealtWith {
 			return false, false
 		}
 		s.auctionWorker.scanAfterName = object.Name
@@ -3481,6 +3507,10 @@ func (s *Service) runAuctionSpotFallback(
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			defer panicguard.Catch("auction_item", "", func(err error) {
+				stopDispatch()
+				completed <- completedItem{err: err}
+			})
 			for index := range work {
 				if dispatchCtx.Err() != nil {
 					return
@@ -3624,9 +3654,10 @@ func (s *Service) executeAuctionSpotItem(
 	index int,
 	customID string,
 	body []byte,
-) Result {
+) (result Result) {
 	started := s.now()
-	result := Result{ID: resultID(aj.ID, customID), CustomID: customID}
+	result = Result{ID: resultID(aj.ID, customID), CustomID: customID}
+	defer panicguard.Catch("auction_item", "", func(err error) { result = itemThatFailed(result, err) })
 	idempotencyKey := fmt.Sprintf("tr-batch:%s:%d", aj.ID, index)
 	status, requestID, respBody, err := s.executor.Execute(ctx, apiKeyLookupHash, aj.Endpoint, body, idempotencyKey)
 	if err != nil {

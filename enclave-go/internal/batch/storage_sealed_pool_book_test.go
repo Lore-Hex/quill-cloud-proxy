@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 )
@@ -397,12 +398,14 @@ const (
 	stopsAfter  = "stops after"
 	isOvertaken = "is overtaken at"
 	isCutOff    = "reaches the hard end at"
+	panicsAt    = "panics at"
 )
 
 // stepper disturbs one step of a gateway: something that it asks the store, the
 // book or a provider for. A gateway that stops there gets no answer any more,
 // and its work's context has ended. The step itself was not done, or it was done
-// and its answer is lost. In the other two ways the gateway is held up, once it
+// and its answer is lost. One that panics there has not done the step either, and
+// what it does besides goes on. In the other two ways the gateway is held up, once it
 // has decided to take the step: another one takes the job over and finishes it,
 // or the job's hard end comes. Then the step is done, and the gateway goes on.
 type stepper struct {
@@ -568,6 +571,9 @@ func atEveryStep(t *testing.T, hows []string, looks int, build func(t *testing.T
 				defer cancel()
 				other := w.worker(t, "worker-after")
 				step := &stepper{at: at, how: how, stop: cancel, holdUp: func(ctx context.Context) {
+					if how == panicsAt {
+						panic("a defect")
+					}
 					if how == isCutOff {
 						// Until then the gateway keeps its lease and looks for
 						// a marker of the job, as its heartbeat does: the hard
@@ -595,7 +601,9 @@ func atEveryStep(t *testing.T, hows []string, looks int, build func(t *testing.T
 				}
 				var after []string
 				for range looks {
-					there, _ := w.look(ctx, first)
+					there := true
+					// As in startAuctionPass.
+					panicguard.Step("auction_job", "", func() { there, _ = w.look(ctx, first) })
 					if after, reached = step.reached(); !there || reached {
 						break
 					}
@@ -624,8 +632,8 @@ func atEveryStep(t *testing.T, hows []string, looks int, build func(t *testing.T
 }
 
 // stopAtEveryStep is atEveryStep with a gateway that stops at each step, before
-// it and after it, and with one that another one overtakes there.
+// it and after it, with one that another one overtakes there, and with one that panics.
 func stopAtEveryStep(t *testing.T, looks int, build func(t *testing.T) *sealedPoolWork, check func(t *testing.T, w *sealedPoolWork)) {
 	t.Helper()
-	atEveryStep(t, []string{stopsBefore, stopsAfter, isOvertaken}, looks, build, nil, check)
+	atEveryStep(t, []string{stopsBefore, stopsAfter, isOvertaken, panicsAt}, looks, build, nil, check)
 }

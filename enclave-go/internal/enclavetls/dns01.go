@@ -52,6 +52,8 @@ import (
 
 	"golang.org/x/crypto/acme"
 	"golang.org/x/crypto/acme/autocert"
+
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 )
 
 // DNS01Config carries everything the renewer needs at construction
@@ -157,13 +159,19 @@ func StartDNS01Renewer(ctx context.Context, cfg DNS01Config) {
 		// converts the short-fuse EAB into a durable CA account (shared via
 		// the account-key cache, so one success covers the whole fleet).
 		// Retried each tick until it succeeds; never blocks renewal.
-		registered := preRegisterFallbackCAs(ctx, cfg, false)
+		registered := false
+		check := func(failed string) {
+			panicguard.Step("dns01_accounts", "", func() { registered = preRegisterFallbackCAs(ctx, cfg, registered) })
+			panicguard.Step("dns01_renewal", "", func() {
+				if err := maybeRenewDNS01(ctx, cfg); err != nil {
+					fmt.Fprintf(maybeStderr, "dns01_renewer.%s err=%v\n", failed, err)
+				}
+			})
+		}
 
 		// One-shot check on startup so a deploy during an active
 		// outage doesn't have to wait one tick.
-		if err := maybeRenewDNS01(ctx, cfg); err != nil {
-			fmt.Fprintf(maybeStderr, "dns01_renewer.startup_check_failed err=%v\n", err)
-		}
+		check("startup_check_failed")
 		tick := time.NewTicker(cfg.CheckEvery)
 		defer tick.Stop()
 		for {
@@ -171,10 +179,7 @@ func StartDNS01Renewer(ctx context.Context, cfg DNS01Config) {
 			case <-ctx.Done():
 				return
 			case <-tick.C:
-				registered = preRegisterFallbackCAs(ctx, cfg, registered)
-				if err := maybeRenewDNS01(ctx, cfg); err != nil {
-					fmt.Fprintf(maybeStderr, "dns01_renewer.check_failed err=%v\n", err)
-				}
+				check("check_failed")
 			}
 		}
 	}()

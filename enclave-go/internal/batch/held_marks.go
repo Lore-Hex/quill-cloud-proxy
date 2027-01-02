@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch/format3"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 )
 
 // The holder marks (design, "When an epoch counts as lost"). Every five
@@ -93,7 +94,7 @@ func newHeldMarks(store TimedStore, keyring HeldKeyring, permissions *heldPermis
 func (m *heldMarks) run(ctx context.Context) {
 	for {
 		began := time.Now()
-		m.pass(ctx, began.Add(heldMarkLookLimit))
+		panicguard.Step("held_marks", "", func() { m.pass(ctx, began.Add(heldMarkLookLimit)) })
 		wait := heldMarkEvery - time.Since(began)
 		if wait < time.Second {
 			wait = time.Second
@@ -145,6 +146,7 @@ func (m *heldMarks) writeAll(ctx context.Context) ([]HeldEpoch, time.Time, bool)
 		go func(epoch HeldEpoch) {
 			defer writes.Done()
 			defer func() { <-slots }()
+			defer panicguard.Catch("held_marks", "", nil)
 			if _, sent, err := m.writeMark(epochsCtx, holderMarkName(epoch.ID, m.workerID)); err == nil {
 				m.permissions.acknowledged(epoch, sent)
 			} else {

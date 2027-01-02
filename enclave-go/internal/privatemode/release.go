@@ -21,6 +21,8 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 )
 
 const (
@@ -1466,13 +1468,15 @@ func (p *releasePoller) logRefusal(computedSHA string, err error) {
 
 func (p *releasePoller) run(ctx context.Context, updates chan acceptedRelease, checks chan sidecarCheckStatus) {
 	for {
-		rel, checkUpdate, err := p.pollOnceWithStatus(ctx)
-		if checkUpdate != nil && checks != nil {
-			sendCoalesced(ctx, checks, *checkUpdate)
-		}
-		if err == nil && rel != nil {
-			sendCoalesced(ctx, updates, *rel)
-		}
+		panicguard.Step("privatemode_release", "", func() {
+			rel, checkUpdate, err := p.pollOnceWithStatus(ctx)
+			if checkUpdate != nil && checks != nil {
+				sendCoalesced(ctx, checks, *checkUpdate)
+			}
+			if err == nil && rel != nil {
+				sendCoalesced(ctx, updates, *rel)
+			}
+		})
 		select {
 		case <-ctx.Done():
 			return

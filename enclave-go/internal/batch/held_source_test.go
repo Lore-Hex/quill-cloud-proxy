@@ -55,6 +55,7 @@ const (
 	heldFormat3Path   = "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch/format3"
 	heldSealedfmtPath = "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch/sealedfmt"
 	heldSendcheckPath = "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
+	heldPanicsPath    = "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 )
 
 // heldAllowedImports is every package a held file may import.
@@ -70,6 +71,10 @@ var heldAllowedImports = map[string]bool{
 	// caller made; sendcheck itself imports nothing of this module. Of it
 	// the held files use Check alone (heldAllowedMembers).
 	heldSendcheckPath: true,
+	// panicguard keeps a panic of one round from ending the process. It imports
+	// nothing of this module, and TestThePanicGuardIsOfTheStandardLibrary keeps it so.
+	// Of it the held files use Step and Catch alone (heldAllowedMembers).
+	heldPanicsPath: true,
 }
 
 // heldAllowedMembers is, for a package of which the held files may use some
@@ -77,6 +82,10 @@ var heldAllowedImports = map[string]bool{
 var heldAllowedMembers = map[string]map[string]string{
 	heldSendcheckPath: {
 		"Check": "asks the check that the caller's context carries, which the caller made; it sends nothing and sets nothing",
+	},
+	heldPanicsPath: {
+		"Step":  "runs the function it is given; of a panic it writes to the log where it was, and not what its value says",
+		"Catch": "the same for the function that defers it",
 	},
 }
 

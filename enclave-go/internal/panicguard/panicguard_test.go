@@ -4,7 +4,12 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"io/fs"
 	"net/url"
+	"path/filepath"
 	"regexp"
 	"runtime"
 	"strings"
@@ -122,4 +127,148 @@ func TestAFailureThatPanicsGoesNoFurther(t *testing.T) {
 	if !told {
 		t.Fatal("nobody was told of the first panic")
 	}
+}
+
+// Files that may name little else of this module import this package
+// (internal/batch/held_source_test.go).
+func TestThePanicGuardIsOfTheStandardLibrary(t *testing.T) {
+	files, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range files {
+		file, err := parser.ParseFile(token.NewFileSet(), name, nil, parser.ImportsOnly)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, spec := range file.Imports {
+			if strings.Contains(spec.Path.Value, ".") {
+				t.Errorf("%s imports %s", name, spec.Path.Value)
+			}
+		}
+	}
+}
+
+// unguardedStarts are the goroutines and timers of internal/ that may go without
+// panicguard.Catch: the function that starts them, how many, and why.
+var unguardedStarts = map[string]struct {
+	starts int
+	why    string
+}{
+	"batch.admitUntilStop":                  {1, "cancels or closes, and no more"},
+	"batch.loadKeptAuctionItemStates":       {2, "hands on numbers and waits for the workers"},
+	"batch.loadPresentItemStates":           {2, "hands on numbers and waits for the workers"},
+	"batch.passSealedPoolJob":               {1, "cancels or closes, and no more"},
+	"batch.process":                         {2, "hands on numbers and waits for the workers"},
+	"batch.runAuctionGrant":                 {2, "hands on numbers and waits for the workers"},
+	"batch.runAuctionSpotFallback":          {2, "hands on numbers and waits for the workers"},
+	"batch.runSealed":                       {2, "hands on numbers and waits for the workers"},
+	"batch.startLocked":                     {1, "what it runs defers its own"},
+	"batch.writeTogether":                   {1, "what it runs recovers by itself"},
+	"bootstrap.fetchAWSLegacy":              {1, "cancels or closes, and no more"},
+	"bootstrap/awssealed.recipientExchange": {1, "cancels or closes, and no more"},
+	"broadcast.Start":                       {1, "what it runs defers its own"},
+	"custody/cstoken.Key":                   {1, "what it runs recovers by itself"},
+	"custody/manager.Close":                 {1, "what it runs recovers by itself"},
+	"custody/manager.Run":                   {1, "what it runs recovers by itself"},
+	"custody/manager.tokensLoop":            {1, "what it runs recovers by itself"},
+	"custody/manager.wakeProofVerification": {1, "what it runs recovers by itself"},
+	"enclavetls.StartDNS01Renewer":          {1, "what it runs defers its own"},
+	"llm.RoundTrip":                         {1, "cancels or closes, and no more"},
+	"llm.invokePeanut":                      {1, "cancels or closes, and no more"},
+	"llm.prepare":                           {1, "what it runs defers its own"},
+	"llm.preload":                           {3, "writes to a helper, kills it or starts the next"},
+	"maple.startIn":                         {1, "cancels or closes, and no more"},
+	"maple.startShared":                     {1, "waits for a helper's end"},
+	"maple.startTunnel":                     {1, "serves HTTP, and each handler defers its own"},
+	"maple.takeOrStart":                     {1, "what it runs defers its own"},
+	"privatemode.SuperviseWithReleases":     {1, "what it runs defers its own"},
+	"privatemode.derivePollerContext":       {1, "cancels or closes, and no more"},
+	"privatemode.platformEnvironment":       {1, "serves HTTP, and each handler defers its own"},
+	"privatemode.roundTripTracked":          {1, "cancels or closes, and no more"},
+	"privatemode.startProcessOnPortWith":    {1, "waits for a helper's end"},
+	"settleoutbox.Copy":                     {1, "what it runs defers its own"},
+	"settleoutbox.Drop":                     {1, "what it runs defers its own"},
+	"settleoutbox.Flush":                    {1, "waits for the writer"},
+	"settleoutbox.Start":                    {2, "what it runs defers its own"},
+	"streamhttp.Do":                         {1, "cancels or closes, and no more"},
+	"trustedrouter.ConfigureSpeculation":    {1, "what it runs recovers by itself"},
+}
+
+// A panic that no one recovers ends the process, in which every other request and job
+// runs too. cmd/enclave has the same test for itself.
+func TestWhateverStartsInAPackageCatchesItsPanics(t *testing.T) {
+	starts := map[string][]string{}
+	err := filepath.WalkDir("..", func(name string, entry fs.DirEntry, err error) error {
+		if err == nil && entry.IsDir() && entry.Name() == "testdata" {
+			return filepath.SkipDir
+		}
+		if err != nil || entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			return err
+		}
+		set := token.NewFileSet()
+		file, err := parser.ParseFile(set, name, nil, 0)
+		if err != nil {
+			return err
+		}
+		for _, declaration := range file.Decls {
+			function, ok := declaration.(*ast.FuncDecl)
+			if !ok {
+				continue
+			}
+			ast.Inspect(function, func(node ast.Node) bool {
+				if work := started(node); work != nil && !catches(work) {
+					where := strings.TrimPrefix(filepath.ToSlash(filepath.Dir(name)), "../") + "." + function.Name.Name
+					starts[where] = append(starts[where], set.Position(node.Pos()).String())
+				}
+				return true
+			})
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for where, places := range starts {
+		if want := unguardedStarts[where].starts; len(places) != want {
+			t.Errorf("%s starts %d goroutines or timers without panicguard.Catch (%s), want %d: one panic there stops the gateway", where, len(places), strings.Join(places, ", "), want)
+		}
+	}
+	for where := range unguardedStarts {
+		if starts[where] == nil {
+			t.Errorf("%s starts nothing unguarded: take it off the list", where)
+		}
+	}
+}
+
+// started is what a go statement or a timer of node runs, and nil for another node.
+func started(node ast.Node) ast.Expr {
+	switch node := node.(type) {
+	case *ast.GoStmt:
+		return node.Call.Fun
+	case *ast.CallExpr:
+		if function, ok := node.Fun.(*ast.SelectorExpr); ok && function.Sel.Name == "AfterFunc" {
+			return node.Args[len(node.Args)-1]
+		}
+	}
+	return nil
+}
+
+func catches(work ast.Expr) bool {
+	literal, ok := work.(*ast.FuncLit)
+	if !ok {
+		return false
+	}
+	for _, statement := range literal.Body.List {
+		deferred, ok := statement.(*ast.DeferStmt)
+		if !ok {
+			continue
+		}
+		if function, ok := deferred.Call.Fun.(*ast.SelectorExpr); ok && function.Sel.Name == "Catch" {
+			if from, ok := function.X.(*ast.Ident); ok && from.Name == "panicguard" {
+				return true
+			}
+		}
+	}
+	return false
 }

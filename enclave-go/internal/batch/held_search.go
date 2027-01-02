@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch/format3"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 )
 
 // The two tasks that find what has to be given up (design, "Three tasks,
@@ -463,7 +464,7 @@ func (s *heldMarkerSearch) visit(ctx context.Context, _ string, object ObjectMet
 func heldRunEvery(ctx context.Context, run func(context.Context)) {
 	for {
 		began := time.Now()
-		run(ctx)
+		panicguard.Step("held_search", "", func() { run(ctx) })
 		wait := heldSearchEvery - time.Since(began)
 		if wait < time.Second {
 			wait = time.Second

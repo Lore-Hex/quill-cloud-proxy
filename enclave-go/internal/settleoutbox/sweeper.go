@@ -205,25 +205,29 @@ func (s *Sweeper) run(ctx context.Context) {
 			return
 		case <-ticker.C:
 		}
-		report, err := s.Sweep(ctx)
-		if report.SenderRefused {
-			// Outside the replay path. The fixed marker contains no request or
-			// account data; GCS finalization drives the independent alert.
-			attentionCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			if markerErr := s.signalSenderRefused(attentionCtx); markerErr != nil {
-				s.logf("settle_outbox.attention_marker_failed")
-			}
-			cancel()
+		panicguard.Step("settle_sweep", "", func() { s.sweepAndReport(ctx) })
+	}
+}
+
+func (s *Sweeper) sweepAndReport(ctx context.Context) {
+	report, err := s.Sweep(ctx)
+	if report.SenderRefused {
+		// Outside the replay path. The fixed marker contains no request or
+		// account data; GCS finalization drives the independent alert.
+		attentionCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		if markerErr := s.signalSenderRefused(attentionCtx); markerErr != nil {
+			s.logf("settle_outbox.attention_marker_failed")
 		}
-		if err != nil && !errors.Is(err, ErrSenderRefused) && ctx.Err() == nil {
-			s.logf("settle_outbox.sweep_failed owner=%q err=%q", s.owner, err.Error())
-		}
-		if report.Listed > 0 || report.OrphanLeases > 0 {
-			// The counter line the alert reads: a non-zero dead or
-			// quarantined count pages (infra/gcp/settle-outbox/main.tf).
-			s.logf("settle_outbox.sweep owner=%q pending=%d claimed=%d settled=%d dead=%d quarantined=%d retried=%d skipped=%d orphan_leases=%d",
-				s.owner, report.Listed, report.Claimed, report.Settled, report.Dead, report.Quarantined, report.Retried, report.Skipped, report.OrphanLeases)
-		}
+		cancel()
+	}
+	if err != nil && !errors.Is(err, ErrSenderRefused) && ctx.Err() == nil {
+		s.logf("settle_outbox.sweep_failed owner=%q err=%q", s.owner, err.Error())
+	}
+	if report.Listed > 0 || report.OrphanLeases > 0 {
+		// The counter line the alert reads: a non-zero dead or
+		// quarantined count pages (infra/gcp/settle-outbox/main.tf).
+		s.logf("settle_outbox.sweep owner=%q pending=%d claimed=%d settled=%d dead=%d quarantined=%d retried=%d skipped=%d orphan_leases=%d",
+			s.owner, report.Listed, report.Claimed, report.Settled, report.Dead, report.Quarantined, report.Retried, report.Skipped, report.OrphanLeases)
 	}
 }
 

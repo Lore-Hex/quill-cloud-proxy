@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 )
 
@@ -523,6 +524,15 @@ func (s *Service) prepareNative(
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
+			defer panicguard.Catch("batch_native", "", func(err error) {
+				errorMu.Lock()
+				defer errorMu.Unlock()
+				if firstError == nil {
+					// The hold can have been made, with no record of it: as when that
+					// record could not be stored, the next pass asks for it again.
+					firstError = errors.Join(errNativeAuthorizationCheckpoint, err)
+				}
+			})
 			for offset := range work {
 				errorMu.Lock()
 				stopped := firstError != nil
@@ -1019,6 +1029,7 @@ func (s *Service) finishNativeResults(
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
+			defer panicguard.Catch("batch_native", "", recordError)
 			for {
 				select {
 				case <-workCtx.Done():
