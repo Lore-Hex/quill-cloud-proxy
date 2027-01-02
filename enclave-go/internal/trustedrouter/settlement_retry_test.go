@@ -13,6 +13,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 )
 
 type settlementTransport func(*http.Request) (*http.Response, error)
@@ -180,5 +182,43 @@ func TestSettleHasItsOwnTotalBudget(t *testing.T) {
 	})})
 	if _, err := client.Settle(context.Background(), &Authorization{AuthorizationID: "auth_once"}, Usage{}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A panic below a settle leaves it as a cut connection does: it may have been sent, so
+// the same bytes go to the same authority again.
+func TestASettleThatPanicsIsSentAgainUnchanged(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var bodies []string
+		client := New("https://trustedrouter.com", "internal", &http.Client{Transport: settlementTransport(func(r *http.Request) (*http.Response, error) {
+			body, _ := io.ReadAll(r.Body)
+			bodies = append(bodies, r.URL.Host+string(body))
+			if len(bodies) == 1 {
+				panic("a defect")
+			}
+			return settlementResponse(200), nil
+		})})
+		result, err := client.Settle(t.Context(), &Authorization{AuthorizationID: "auth_once", Model: "model"}, Usage{RequestID: "request_once", InputTokens: 3, OutputTokens: 4})
+		if err != nil || result == nil || result.GenerationID != "gen_once" || len(bodies) != 2 || bodies[0] != bodies[1] {
+			t.Fatalf("result=%+v err=%v sent=%v", result, err, bodies)
+		}
+	})
+}
+
+// A refund that panics has failed. Any other call leaves its panic to the request that
+// makes it, where it is reported.
+func TestOnlyBillingCallsKeepTheirPanics(t *testing.T) {
+	client := New("https://trustedrouter.com", "internal", &http.Client{Transport: settlementTransport(func(*http.Request) (*http.Response, error) { panic("a defect") })})
+	for path, kept := range map[string]bool{settlePath: true, refundPath: true, "/internal/gateway/authorize": false, "/internal/gateway/validate": false} {
+		t.Run(path, func(t *testing.T) {
+			defer func() {
+				if value := recover(); (value == nil) != kept {
+					t.Fatalf("panic=%v, want it kept: %t", value, kept)
+				}
+			}()
+			if _, err := client.postJSONBytesWithBootAuthAtEndpoint(t.Context(), path, []byte("{}"), nil, 0, ""); !panicguard.Is(err) {
+				t.Fatalf("err=%v", err)
+			}
+		})
 	}
 }

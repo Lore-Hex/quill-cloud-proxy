@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"regexp"
 	"strconv"
@@ -18,6 +19,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/streamhttp"
 )
 
@@ -481,3 +483,48 @@ func TestAnAdapterWhoseWaitPanicsFailsItsRequestOnly(t *testing.T) {
 		})
 	}
 }
+
+// A panic before the answer begins ends the request, with its slot and its share of the
+// shared helper given back.
+func TestAStartThatPanicsGivesEverythingBack(t *testing.T) {
+	panics := func(what func()) {
+		t.Helper()
+		defer func() {
+			if recover() == nil {
+				t.Error("it did not panic")
+			}
+		}()
+		what()
+	}
+	checked := sendcheck.With(t.Context(), func() error { panic("private-content") })
+	panics(func() { _, _, _ = start(checked, "synthetic-key", "scope", testBody(), noOther(t)) })
+	panics(func() {
+		_, _, _ = start(t.Context(), "synthetic-key", "scope", testBody(), func(context.Context, []byte, uint32) (process, error) { panic("private-content") })
+	})
+	waits := 0
+	panics(func() {
+		_, _, _ = start(t.Context(), "synthetic-key", "scope", testBody(), func(context.Context, []byte, uint32) (process, error) {
+			return process{stdout: panickingReader{}, wait: func() error { waits++; return nil }}, nil
+		})
+	})
+	if waits != 1 {
+		t.Errorf("waited %d times for the helper, want once", waits)
+	}
+	h := &helpers{answer: says(sharedStream + "\x04")}
+	a := &sharedAdapter{launch: h.launch}
+	if status, _, err := ask(t, a, "scope"); status != 200 || err != nil {
+		t.Fatalf("status=%d err=%v", status, err)
+	}
+	a.current.dial = func(context.Context) (net.Conn, error) { panic("private-content") }
+	panics(func() { _, _, _ = a.start(t.Context(), "synthetic-key", "scope", testBody(), noOther(t)) })
+	if a.current.requests != 0 {
+		t.Errorf("%d requests use the shared helper, want none", a.current.requests)
+	}
+	h.end()
+	slotsFree(t)
+}
+
+type panickingReader struct{}
+
+func (panickingReader) Read([]byte) (int, error) { panic("private-content") }
+func (panickingReader) Close() error             { return nil }

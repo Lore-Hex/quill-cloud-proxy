@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 )
 
@@ -421,9 +422,7 @@ func (s *Sweeper) sweepObject(ctx context.Context, meta batch.ObjectMeta) (objec
 		return s.file(ctx, meta.Name, stored, held, QuarantinePrefix+rest, OutcomeQuarantined)
 	}
 
-	replayCtx, cancel := context.WithTimeout(ctx, s.replayTimeout)
-	result, replayErr := s.replay.PostFrozenTerminal(replayCtx, object.Terminal())
-	cancel()
+	result, replayErr := s.replayOnce(ctx, object.Terminal())
 	verdict := classify(replayErr)
 	s.logf("settle_outbox.sweep_replay owner=%q object=%q auth_id=%q kind=%q kid=%q attempt=%d outcome=%q reason=%q status=%d type=%q disposition=%q already_settled=%t",
 		s.owner, meta.Name, object.AuthorizationID, object.Kind, object.BootKID, held.attempts,
@@ -439,6 +438,14 @@ func (s *Sweeper) sweepObject(ctx context.Context, meta batch.ObjectMeta) (objec
 		s.releaseLease(ctx, held)
 		return objectResult{outcome: OutcomeRetry, claimed: true, senderRefused: verdict.senderRefused, status: verdict.status, errorType: verdict.errorType}, nil
 	}
+}
+
+// replayOnce sends one terminal. One that panics failed, and its lease is given back.
+func (s *Sweeper) replayOnce(ctx context.Context, terminal trustedrouter.FrozenTerminal) (result *trustedrouter.SettleResult, err error) {
+	defer panicguard.Catch("settle_replay", "", func(failure error) { result, err = nil, failure })
+	ctx, cancel := context.WithTimeout(ctx, s.replayTimeout)
+	defer cancel()
+	return s.replay.PostFrozenTerminal(ctx, terminal)
 }
 
 // claim takes the lease for rest. ok is false when a sibling holds it, the

@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/upstreamerror"
@@ -141,11 +142,16 @@ func (s *peanutScheduler) prepare(ctx context.Context, policy string, input []by
 	default:
 		return next, func() {}
 	}
+	kept := false
+	defer func() {
+		if !kept {
+			<-peanutSlot
+		}
+	}()
 	if repeat {
 		s.policy = ""
 	} else {
 		if !s.idle() {
-			<-peanutSlot
 			return next, func() {}
 		}
 		// Consume before start, even on failure. Rotating keys or changing
@@ -154,14 +160,15 @@ func (s *peanutScheduler) prepare(ctx context.Context, policy string, input []by
 	}
 	job, err := s.start(ctx, input)
 	if err != nil {
-		<-peanutSlot
 		return next, func() {}
 	}
+	kept = true
 	// No goroutine drains stdout until a fresh authorization, route, circuit
 	// and credential check all pass. Until then output stays in the OS pipe.
 	pending := &peanutPending{request: r, input: input, job: job}
 	s.pending = pending
 	discard := func() {
+		defer panicguard.Catch("preview_discard", "", nil)
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		if s.pending == pending {
@@ -173,12 +180,12 @@ func (s *peanutScheduler) prepare(ctx context.Context, policy string, input []by
 }
 
 func (s *peanutScheduler) discardLocked() {
+	defer func() { <-peanutSlot }()
 	r := s.pending
 	s.pending = nil
 	r.timer.Stop()
 	r.job.cancel()
 	_ = r.job.wait()
-	<-peanutSlot
 }
 
 // Only invokePeanut, after exact authorized dispatch, can take the reader.
@@ -211,9 +218,13 @@ func (s *peanutScheduler) claim(ctx context.Context, input []byte) (*peanutProce
 	default:
 		return nil, &upstreamerror.Error{Status: 429, Body: "Local inference is busy"}
 	}
+	kept := false
+	defer func() {
+		if !kept {
+			<-peanutSlot
+		}
+	}()
 	job, err := s.start(ctx, input)
-	if err != nil {
-		<-peanutSlot
-	}
+	kept = err == nil
 	return job, err
 }

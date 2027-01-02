@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/spendlease"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 )
@@ -253,10 +254,12 @@ func NewWriter(store ObjectStore, signer spendlease.DigestSigner, logf func(stri
 }
 
 // Write parks one entry now. A 412 from the store means the object exists.
-func (w *Writer) Write(ctx context.Context, entry Entry) (Result, error) {
+func (w *Writer) Write(ctx context.Context, entry Entry) (result Result, err error) {
 	if w == nil || w.store == nil {
 		return Result{}, errors.New("settleoutbox: no store")
 	}
+	// A write that panics is one that failed: it is tried again.
+	defer panicguard.Catch("settle_outbox", "", func(failure error) { err = failure })
 	name, data, err := Encode(entry, w.signer, w.now())
 	if err != nil {
 		return Result{}, err
@@ -347,7 +350,7 @@ func (w *Writer) run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case entry := <-w.queue:
-			w.writeWithRetry(ctx, entry)
+			panicguard.Step("settle_outbox", "", func() { w.writeWithRetry(ctx, entry) })
 			w.pendingMu.Lock()
 			w.pending--
 			w.drained.Broadcast()

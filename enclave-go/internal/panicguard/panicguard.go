@@ -34,6 +34,12 @@ type Report struct {
 
 func (*Report) Error() string { return ErrInternal.Error() }
 
+// Is reports whether err is that of work which ended in a panic.
+func Is(err error) bool {
+	var report *Report
+	return errors.As(err, &report)
+}
+
 // Catch ends the panic of the function that defers it, writes where it was to the
 // log, and calls failed, when given, with a *Report: it leaves what a failure of that
 // work leaves.
@@ -43,7 +49,12 @@ func (*Report) Error() string { return ErrInternal.Error() }
 // request defers its own. The defers registered after this one have run by then, so a
 // hold that they give back is given back.
 func Catch(where, requestLogID string, failed func(error)) {
-	value := recover()
+	Recovered(where, requestLogID, recover(), failed)
+}
+
+// Recovered is Catch for a deferred function that has to call recover itself. It does
+// nothing when value is nil, and must run before that function returns.
+func Recovered(where, requestLogID string, value any, failed func(error)) {
 	if value == nil {
 		return
 	}

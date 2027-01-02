@@ -474,9 +474,13 @@ func TestSweepRetriesUnderABackoffBoundedByTheLease(t *testing.T) {
 	clock := &fakeClock{now: time.Unix(1_700_000_200, 0)}
 	_, rest := park(t, store, settleTerminal(bodyFor("auth_retry")), testSigner(t))
 	var fail atomic.Bool
+	var calls atomic.Int32
 	fail.Store(true)
 	replay := &recordingReplayer{answer: func(trustedrouter.FrozenTerminal) (*trustedrouter.SettleResult, error) {
 		if fail.Load() {
+			if calls.Add(1) == 2 {
+				panic("a defect") // it failed, and the lease is given back
+			}
 			return nil, controlPlaneStatus(502)
 		}
 		return &trustedrouter.SettleResult{Settled: true}, nil

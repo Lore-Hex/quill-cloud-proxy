@@ -893,10 +893,15 @@ func TestServeStreamingStageDClassifiesReapedSnapshotAsSettleLostAndCompletes(t 
 }
 
 func TestServeStreamingStageDSettleTimeoutLooksUpDispositionThenTerminates(t *testing.T) {
-	onTestClock(testServeStreamingStageDSettleTimeoutLooksUpDispositionThenTerminates)(t)
+	for _, panics := range []bool{false, true} {
+		t.Run(fmt.Sprintf("panics=%t", panics), onTestClock(func(t *testing.T) {
+			testServeStreamingStageDSettleTimeoutLooksUpDispositionThenTerminates(t, panics)
+		}))
+	}
 }
 
-func testServeStreamingStageDSettleTimeoutLooksUpDispositionThenTerminates(t *testing.T) {
+// The answer ends, and the settle goes to its retry, also when the lookup panics.
+func testServeStreamingStageDSettleTimeoutLooksUpDispositionThenTerminates(t *testing.T, panics bool) {
 	originalQueue := settlementRetries
 	defer func() { settlementRetries = originalQueue }()
 	settlementRetries = &settlementRetryQueue{jobs: make(chan settlementRetryJob, 1)}
@@ -915,6 +920,9 @@ func testServeStreamingStageDSettleTimeoutLooksUpDispositionThenTerminates(t *te
 		case strings.HasSuffix(request.URL.Path, "/disposition"):
 			lookup.Store(true)
 			settled.Store(true)
+			if panics {
+				panic("a defect")
+			}
 			return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(bytes.NewReader(enclaveStageDFixture(t, "disposition_lookup_response.json"))), Request: request}, nil
 		default:
 			return nil, errors.New("unexpected path: " + request.URL.Path)
@@ -931,6 +939,9 @@ func testServeStreamingStageDSettleTimeoutLooksUpDispositionThenTerminates(t *te
 		time.Now(), nil, "chat.completions", "stage-d-timeout", "model")
 	if !lookup.Load() || !strings.Contains(conn.String(), "data: [DONE]") {
 		t.Fatalf("lookup=%t body=%s", lookup.Load(), conn.String())
+	}
+	if len(settlementRetries.jobs) != 1 {
+		t.Fatalf("%d settlements wait for a retry, want one", len(settlementRetries.jobs))
 	}
 }
 

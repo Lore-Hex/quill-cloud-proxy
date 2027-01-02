@@ -80,13 +80,19 @@ func (a *sharedAdapter) start(ctx context.Context, key, scope string, body []byt
 		}
 		return start(ctx, key, scope, body, alone)
 	}
+	answered := false
+	defer func() {
+		if !answered {
+			a.release(helper)
+		}
+	}()
 	began := time.Now()
 	status, answer, err := startIn(sharedSlots, ctx, key, scope, body, helper.open)
 	a.note(helper, began, err, ctx.Err() != nil)
 	if err != nil {
-		a.release(helper)
 		return 0, nil, err
 	}
+	answered = true
 	return status, &sharedAnswer{ReadCloser: answer, release: sync.OnceFunc(func() { a.release(helper) })}, nil
 }
 
@@ -245,7 +251,10 @@ func (h *sharedHelper) open(ctx context.Context, input []byte, _ uint32) (proces
 	if err != nil {
 		return process{}, errors.New("maple: shared adapter unreachable")
 	}
-	cut := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	cut := context.AfterFunc(ctx, func() {
+		defer panicguard.Catch("maple_shared", "", nil)
+		_ = conn.Close()
+	})
 	_ = conn.SetWriteDeadline(time.Now().Add(sharedInputTime))
 	size := binary.BigEndian.AppendUint32(nil, uint32(len(input))) // #nosec G115 -- at most requestLimit
 	if _, err = conn.Write(size); err == nil && len(input) > 0 {

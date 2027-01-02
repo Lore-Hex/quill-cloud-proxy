@@ -2741,13 +2741,16 @@ func serveStreaming(
 				}
 				if settleErr != nil {
 					if stageDTimeout(settleErr) {
-						lookupCtx, lookupCancel := context.WithTimeout(settlementContext, stageDConfig.settleBeforeTerminal)
-						disposition, lookupErr := trGateway.Disposition(lookupCtx, authorization)
-						lookupCancel()
-						if lookupErr == nil && disposition != nil && disposition.Disposition == trustedrouter.DispositionReapedSnapshot {
-							settlement = &trustedrouter.SettleResult{Disposition: disposition.Disposition}
-							logStageDSettleLost(authorization, settlement, "disposition_lookup")
-						}
+						// Whatever it finds, the settle goes to its retry below.
+						panicguard.Step("disposition_lookup", requestLogID, func() {
+							lookupCtx, lookupCancel := context.WithTimeout(settlementContext, stageDConfig.settleBeforeTerminal)
+							defer lookupCancel()
+							disposition, lookupErr := trGateway.Disposition(lookupCtx, authorization)
+							if lookupErr == nil && disposition != nil && disposition.Disposition == trustedrouter.DispositionReapedSnapshot {
+								settlement = &trustedrouter.SettleResult{Disposition: disposition.Disposition}
+								logStageDSettleLost(authorization, settlement, "disposition_lookup")
+							}
+						})
 					}
 					fmt.Fprintf(os.Stderr, "enclave.stream_settle_failed request_log_id=%q request_id=%q model=%q route_type=%q err=%v\n", requestLogID, requestID, req.Model, routeType, settleFailureText(ctx, authorization, settleErr))
 					settlementRetries.Enqueue(settlementRetryJob{

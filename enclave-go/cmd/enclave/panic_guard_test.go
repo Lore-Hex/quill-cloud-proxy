@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -40,17 +41,21 @@ func wirePost(path, body string) string {
 // in the goroutine that makes them, as often as allowed by times.
 func panickingGateway(t *testing.T, ledger *holdLedger, path string, times int32) *trustedrouter.Client {
 	t.Helper()
-	plane := ledger.transport(t)
+	return panicsAt(t, ledger.transport(t), path, times)
+}
+
+func panicsAt(t *testing.T, plane http.RoundTripper, path string, times int32) *trustedrouter.Client {
+	t.Helper()
 	var left atomic.Int32
 	left.Store(times)
-	return trustedrouter.New("https://trustedrouter.com", "internal-token", &http.Client{
+	return trustedrouter.New("https://trustedrouter.com", "internal-token", routerPaths(t, &http.Client{
 		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 			if r.URL.Path == path && left.Add(-1) >= 0 {
 				panic(panicText)
 			}
-			return plane(r)
+			return plane.RoundTrip(r)
 		}),
-	})
+	}))
 }
 
 // A panic before the hold exists: the client gets a 500 in the words of its route,
@@ -275,12 +280,12 @@ func TestAPanelMemberThatPanicsIsAMemberThatFailed(t *testing.T) {
 		ledger := &holdLedger{}
 		queue := isolateSettlementRetries(t)
 		panel, err := runFusionPanel(t.Context(), allModels(), request(), config, panickingGateway(t, ledger, "/internal/gateway/settle", 1), nil, "bearer", "panel", "rlog_panel")
-		if err != nil || len(panel) != 2 {
-			t.Fatalf("panel=%+v err=%v", panel, err)
+		if err != nil || len(panel) != 2 || panel[0].Result.Text != "Hello world" || panel[1].Result.Text != "Hello world" {
+			t.Fatalf("panel=%+v err=%v, want both answers", panel, err)
 		}
-		ledger.wantCalls(t, 2, 1, 0)
-		if len(queue.jobs) != 1 {
-			t.Fatalf("%d settlements wait for a retry, want the one that panicked", len(queue.jobs))
+		ledger.wantCalls(t, 2, 2, 0)
+		if len(queue.jobs) != 0 {
+			t.Fatalf("%d settlements wait for a retry, want none: it was sent again at once", len(queue.jobs))
 		}
 	})
 	t.Run("event", func(t *testing.T) {
@@ -375,10 +380,14 @@ func TestAnAuthorizedCallThatPanicsGivesItsHoldBack(t *testing.T) {
 
 // A settle that panicked may have been sent: it is asked again, not given up.
 func TestASettlementRetryThatPanicsIsRetried(t *testing.T) {
+	onTestClock(testASettlementRetryThatPanicsIsRetried)(t)
+}
+
+func testASettlementRetryThatPanicsIsRetried(t *testing.T) {
 	queue := isolateSettlementRetries(t)
 	queue.maxAttempts = 3
 	ledger := &holdLedger{}
-	gateway := panickingGateway(t, ledger, "/internal/gateway/settle", 2)
+	gateway := panickingGateway(t, ledger, "/internal/gateway/settle", 2*3) // each sends it three times
 	if status, body := postChat(t, gateway, &fakeStreamingLLM{}, `{"model":"openai/gpt-4o-mini","stream":true,"messages":[{"role":"user","content":"hi"}]}`); status != 200 {
 		t.Fatalf("status=%d body=%s", status, body)
 	}
@@ -674,4 +683,107 @@ func TestWhateverARequestStartsCatchesItsPanics(t *testing.T) {
 			t.Errorf("%s starts nothing unguarded: take it off the list", name)
 		}
 	}
+}
+
+// A charge goes with an answer. The settle of an answer that panics on its way is sent
+// again, and the client gets what it pays for.
+func TestTheSettleOfADecisionThatPanicsIsSentAgain(t *testing.T) {
+	onTestClock(func(t *testing.T) {
+		queue, ledger := isolateSettlementRetries(t), &holdLedger{}
+		plane := ledger.transport(t)
+		backend := &usageScriptedLLM{replies: []string{goodNative, goodNative}, inputTokens: 400}
+		status, raw := rawDecide(t.Context(), backend, panicsAt(t, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			response, err := plane(r)
+			if err == nil && r.URL.Path == "/internal/gateway/authorize" {
+				response.Body = io.NopCloser(strings.NewReader(`{"data":{"authorization_id":"auth_1","workspace_id":"ws_1","api_key_hash":"key_1","model":"openai/gpt-oss-20b","endpoint_id":"e@p/prepaid","provider":"deepinfra","upstream_model":"gpt-oss-20b","usage_type":"Credits","limit_usage_type":"Credits","route_candidates":[]}}`))
+			}
+			return response, err
+		}), "/internal/gateway/settle", 1), nativeBody)
+		if status != 200 || backend.calls != 1 || len(queue.jobs) != 0 {
+			t.Fatalf("status=%d provider calls=%d waiting=%d\n%s", status, backend.calls, len(queue.jobs), raw)
+		}
+		ledger.wantCalls(t, 1, 1, 0)
+	})(t)
+}
+
+// panicsAfterItsUsage is an adapter with a defect that shows once the provider has said
+// what the answer uses.
+type panicsAfterItsUsage struct{}
+
+func (panicsAfterItsUsage) InvokeStreaming(_ context.Context, _ *types.OpenAIChatRequest, _ *types.AnthropicMessagesRequest, out io.Writer, _ ...llm.InvokeOptions) error {
+	_, _ = io.WriteString(out, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":9,\"output_tokens\":1}}}\n\n"+
+		"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"half\"}}\n\n")
+	panic(panicText)
+}
+
+// An orchestration pays for the tokens of a provider that broke off. It does not when
+// this code did: nobody got the answer.
+func TestAnAnswerLostToAPanicIsNotCharged(t *testing.T) {
+	for _, route := range []string{"fusion.final", "fusion.panel", "advisor.final", "chat.completions"} {
+		t.Run(route, func(t *testing.T) {
+			queue, ledger := isolateSettlementRetries(t), &holdLedger{}
+			request := &types.OpenAIChatRequest{Model: "model/one", Messages: []types.OpenAIChatMessage{{Role: "user", Content: "hello"}}}
+			if call, err := runFusionCall(t.Context(), panicsAfterItsUsage{}, request, ledger.gateway(t), nil, "bearer", route, "key", "rlog_lost", nil, false); err == nil {
+				t.Fatalf("call=%+v, want a failure", call)
+			}
+			ledger.wantCalls(t, 1, 0, 1)
+			if len(queue.jobs) != 0 {
+				t.Fatalf("%d settlements wait", len(queue.jobs))
+			}
+		})
+	}
+}
+
+type panicsOnceOnMarshal struct{ done atomic.Bool }
+
+func (p *panicsOnceOnMarshal) MarshalJSON() ([]byte, error) {
+	if !p.done.Swap(true) {
+		panic(panicText)
+	}
+	return []byte("1"), nil
+}
+
+// A refund that panics, before it is sent or on its way, is asked again like one that
+// failed.
+func TestARefundThatPanicsIsAskedAgain(t *testing.T) {
+	for name, metadata := range map[string]map[string]any{"on its way": nil, "before": {"defect": &panicsOnceOnMarshal{}}} {
+		t.Run(name, func(t *testing.T) {
+			queue, ledger := isolateSettlementRetries(t), &holdLedger{}
+			gateway := ledger.gateway(t)
+			if metadata == nil {
+				gateway = panickingGateway(t, ledger, "/internal/gateway/refund", 1)
+			}
+			authorization := &trustedrouter.Authorization{AuthorizationID: "auth_1", Model: "model/one"}
+			if result := refundFailedStream(t.Context(), gateway, authorization, "rlog_00112233445566778899aabbccddeeff", 503, "heartbeat_unavailable", 1, metadata); result != nil {
+				t.Fatalf("result=%+v, want none", result)
+			}
+			if len(queue.jobs) != 1 {
+				t.Fatalf("%d refunds wait, want one", len(queue.jobs))
+			}
+			queue.process(t.Context(), <-queue.jobs)
+			ledger.wantCalls(t, 0, 0, 1)
+		})
+	}
+}
+
+func TestADeliveryOfAttemptsThatPanicsIsRepeated(t *testing.T) {
+	onTestClock(func(t *testing.T) {
+		s := &attemptStream{source: attemptDigest("source"), queue: make(chan trustedrouter.GrowthFrame, 1)}
+		closing := make(chan struct{})
+		s.queue <- trustedrouter.GrowthFrame{Attempt: "id", At: time.Now().UnixMilli()}
+		var sent []string
+		s.run(t.Context(), func(_ context.Context, frames []trustedrouter.GrowthFrame, _ *trustedrouter.GrowthDelivery) error {
+			for _, frame := range frames {
+				sent = append(sent, frame.Attempt)
+				if len(sent) == 1 {
+					close(closing)
+					panic(panicText)
+				}
+			}
+			return nil
+		}, closing)
+		if !slices.Equal(sent, []string{"id", "id"}) || s.delivered.Load() != 1 {
+			t.Fatalf("sent=%v delivered=%d", sent, s.delivered.Load())
+		}
+	})(t)
 }

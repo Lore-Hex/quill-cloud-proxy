@@ -2319,6 +2319,9 @@ func runAuthorizedFusionCallAttempt(
 	// (their deadlines cancel mid-stream). Other routes on this path, e.g. native
 	// decide, deliberately refund a transport error.
 	partialBillable := strings.HasPrefix(routeType, "fusion.") || strings.HasPrefix(routeType, "advisor.")
+	if panicguard.Is(providerErr) {
+		partialBillable = false // the provider did its part, and the fault is ours
+	}
 	// Anthropic's input_tokens excludes cached input, so cache reads/writes are
 	// metered work too.
 	meteredPartial := result.Usage != nil && (result.Usage.InputTokens > 0 || result.Usage.OutputTokens > 0 ||

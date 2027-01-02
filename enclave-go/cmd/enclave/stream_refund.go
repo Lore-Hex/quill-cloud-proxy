@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 )
 
@@ -16,7 +17,11 @@ func refundFailedStream(ctx context.Context, gateway *trustedrouter.Client, auth
 		return nil
 	}
 	ctx = trustedrouter.WithRequestLogID(ctx, requestLogID)
-	result, err := gateway.RefundDetailed(ctx, auth, status, reason, elapsed, metadata)
+	result, err := func() (result *trustedrouter.SettleResult, err error) {
+		// A refund that panicked may not have been sent, so it is asked again.
+		defer panicguard.Catch("refund", requestLogID, func(failure error) { result, err = nil, failure })
+		return gateway.RefundDetailed(ctx, auth, status, reason, elapsed, metadata)
+	}()
 	if stageDDispositionLost(result) {
 		fmt.Fprintf(os.Stderr, "enclave.stage_d_refund_lost request_log_id=%q auth_id=%q disposition=%q\n", requestLogID, authorizationID(auth), result.Disposition)
 	}

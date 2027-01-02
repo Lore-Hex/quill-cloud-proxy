@@ -231,16 +231,21 @@ func startIn(slots chan uint32, ctx context.Context, key, scope string, body []b
 		return 0, nil, ErrCapacityExhausted
 	}
 	ctx, cancel := context.WithTimeout(ctx, streamhttp.Total(ctx, requestBudget))
+	// Until there is a helper to wait for, only the slot has to be given back.
+	wait := sync.OnceValue(func() error { slots <- uid; return nil })
+	relayed := false // the relay has the rest to do
+	defer func() {
+		if !relayed {
+			cancel()
+			_ = wait()
+		}
+	}()
 	ctx, guard := withSendGuard(ctx, cancel)
 	if err := sendcheck.Check(ctx); err != nil {
-		cancel()
-		slots <- uid
 		return 0, nil, err
 	}
 	p, err := launch(ctx, input, uid)
 	if err != nil {
-		cancel()
-		slots <- uid
 		if refusal := guard.answer(false); refusal != nil {
 			return 0, nil, refusal
 		}
@@ -248,7 +253,7 @@ func startIn(slots chan uint32, ctx context.Context, key, scope string, body []b
 	}
 	var once sync.Once
 	var waitErr error
-	wait := func() error {
+	wait = func() error {
 		once.Do(func() {
 			// Whatever the wait does, the slot is free after it.
 			defer func() { slots <- uid }()
@@ -276,13 +281,9 @@ func startIn(slots chan uint32, ctx context.Context, key, scope string, body []b
 	parsed := err == nil && len(statusLine) <= 64 && json.Unmarshal(statusLine, &header) == nil
 	begun := parsed && (header.Status == 200 || header.Status >= 400 && header.Status <= 599)
 	if err := guard.answer(begun); err != nil {
-		cancel()
-		_ = wait()
 		return 0, nil, err
 	}
 	if !begun {
-		cancel()
-		_ = wait()
 		if failure, known := adapterFailures[header.Error]; parsed && header.Status == 0 && known {
 			return 0, nil, failure
 		}
@@ -293,8 +294,6 @@ func startIn(slots chan uint32, ctx context.Context, key, scope string, body []b
 	}
 	if header.Status != 200 {
 		if err := finishProcess(reader, wait); err != nil {
-			cancel()
-			_ = wait()
 			return 0, nil, err
 		}
 		// The body of an error status is Maple's error code when the helper
@@ -303,6 +302,7 @@ func startIn(slots chan uint32, ctx context.Context, key, scope string, body []b
 	}
 	r, w := io.Pipe()
 	done := make(chan struct{})
+	relayed = true
 	go func() {
 		defer close(done)
 		var err error

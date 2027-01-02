@@ -1900,7 +1900,8 @@ func (c *Client) postToControlPlaneWithBootAuth(
 	body []byte,
 	pinnedEndpoint int,
 	bootAuthHeader string,
-) (*http.Response, int, error) {
+) (response *http.Response, selected int, err error) {
+	defer catchBilling(ctx, path, func(failure error) { response, selected, err = nil, pinnedEndpoint, failure })
 	if auctionGrantRunFromContext(ctx) != nil {
 		return nil, -1, auctionGrantControlPlaneForbiddenError(path)
 	}
@@ -2040,7 +2041,8 @@ func (c *Client) postJSONBytesWithBootAuthAtEndpoint(
 	out any,
 	pinnedEndpoint int,
 	bootAuthHeader string,
-) (int, error) {
+) (selected int, err error) {
+	defer catchBilling(ctx, path, func(failure error) { selected, err = pinnedEndpoint, failure })
 	var sampleAt time.Time
 	if path == spendlease.AuthorizePath && bootAuthHeader != "" && !sealedRequest(ctx, nil) && c.peanutTime.due() {
 		sampleAt = time.Now()

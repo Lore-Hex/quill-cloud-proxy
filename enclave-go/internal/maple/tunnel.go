@@ -70,7 +70,11 @@ func tunnelHandler(ctx context.Context, dial func(uint32) (net.Conn, error)) htt
 			return
 		}
 		defer conn.Close()
-		stop := context.AfterFunc(ctx, func() { _ = conn.Close(); _ = upstream.Close() })
+		stop := context.AfterFunc(ctx, func() {
+			defer panicguard.Catch("maple_tunnel", "", nil)
+			defer upstream.Close()
+			_ = conn.Close()
+		})
 		defer stop()
 		if _, err := buffered.WriteString("HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
 			return

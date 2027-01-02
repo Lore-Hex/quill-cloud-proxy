@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 	tr "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 )
 
@@ -49,6 +50,14 @@ func recordGrowthAttempt(ctx context.Context, stage, method, route, id string, i
 	}
 }
 
+// deliverAttempts is one delivery. One that panics failed, so its frames are sent again.
+func deliverAttempts(ctx context.Context, sink attemptSink, frames []tr.GrowthFrame, report *tr.GrowthDelivery) (err error) {
+	defer panicguard.Catch("attempts", "", func(failure error) { err = failure })
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	return sink(ctx, frames, report)
+}
+
 // One off-path worker; retries retain event IDs. Never hold a response or
 // allocate an unbounded backlog when the receiver cannot acknowledge.
 func (s *attemptStream) run(ctx context.Context, sink attemptSink, closing <-chan struct{}) {
@@ -81,9 +90,7 @@ func (s *attemptStream) run(ctx context.Context, sink attemptSink, closing <-cha
 			report = &tr.GrowthDelivery{Source: s.source, Observed: s.observed.Load(), Delivered: s.delivered.Load(), Lost: s.lost.Load()}
 		}
 		if len(pending) != 0 || report != nil {
-			call, cancel := context.WithTimeout(ctx, 2*time.Second)
-			err := sink(call, pending, report)
-			cancel()
+			err := deliverAttempts(ctx, sink, pending, report)
 			if err == nil {
 				hadFrames := len(pending) != 0
 				if report != nil {

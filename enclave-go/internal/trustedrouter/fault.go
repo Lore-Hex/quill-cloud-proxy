@@ -29,3 +29,13 @@ func addFault(ctx context.Context, body map[string]any) {
 		body["gateway_fault"] = fault
 	}
 }
+
+// catchBilling ends the panic of a settle or a refund on its way. It may have been
+// sent, so it fails as on a connection that was cut: whoever sent it sends the same
+// bytes again. Any other call leaves its panic to the request it is made for.
+func catchBilling(ctx context.Context, path string, failed func(error)) {
+	if path != settlePath && path != refundPath {
+		return
+	}
+	panicguard.Recovered("billing", requestLogIDFromContext(ctx), recover(), failed)
+}

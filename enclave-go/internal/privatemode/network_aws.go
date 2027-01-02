@@ -13,6 +13,8 @@ import (
 
 	"github.com/mdlayher/vsock"
 	"golang.org/x/sys/unix"
+
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 )
 
 // Keep these verification/data tunnels aligned with deploy-aws-nitro.sh.
@@ -33,6 +35,9 @@ func platformEnvironment(ctx context.Context) ([]string, func(), error) {
 		return nil, nil, err
 	}
 	srv := &http.Server{ReadHeaderTimeout: 5 * time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// net/http would log what a panic says. Once the proxy has the connection, it is
+		// closed, and this writes nothing.
+		defer panicguard.Catch("privatemode_tunnel", "", func(error) { http.Error(w, "tunnel unavailable", http.StatusBadGateway) })
 		port, ok := tunnels[strings.ToLower(r.Host)]
 		if !ok || r.Method != http.MethodConnect {
 			http.Error(w, "destination denied", http.StatusForbidden)
@@ -55,10 +60,19 @@ func platformEnvironment(ctx context.Context) ([]string, func(), error) {
 		if err := buffered.Flush(); err != nil {
 			return
 		}
-		stop := context.AfterFunc(ctx, func() { _ = conn.Close(); _ = upstream.Close() })
+		stop := context.AfterFunc(ctx, func() {
+			defer panicguard.Catch("privatemode_tunnel", "", nil)
+			defer upstream.Close()
+			_ = conn.Close()
+		})
 		defer stop()
 		done := make(chan struct{})
-		go func() { _, _ = io.Copy(upstream, buffered); _ = upstream.Close(); close(done) }()
+		go func() {
+			defer close(done)
+			defer panicguard.Catch("privatemode_tunnel", "", nil)
+			defer upstream.Close()
+			_, _ = io.Copy(upstream, buffered)
+		}()
 		_, _ = io.Copy(conn, upstream)
 		_ = conn.Close()
 		<-done

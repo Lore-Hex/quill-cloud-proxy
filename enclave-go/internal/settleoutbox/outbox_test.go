@@ -286,6 +286,9 @@ func TestQueuedWritesRetryTransientErrorsThenLand(t *testing.T) {
 	t.Parallel()
 	store := newMemoryStore()
 	store.fail = func(_ string, attempt int) error {
+		if attempt == 2 {
+			panic("a defect")
+		}
 		if attempt < 3 {
 			return errors.New("gcs put status 503")
 		}
