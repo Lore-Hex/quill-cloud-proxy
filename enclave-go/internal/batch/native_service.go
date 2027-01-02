@@ -718,7 +718,9 @@ func (s *Service) ensureNativeSubmitted(
 		}
 		// Persist intent before the provider create call. A crash after the
 		// provider accepts the request must recover by token rather than submit
-		// duplicate work and retain a second copy of every prompt.
+		// duplicate work and retain a second copy of every prompt. Where it is not
+		// known to be stored, nothing was submitted: the caller goes on from before.
+		prepared := state
 		state.SubmitAttempts++
 		state.SubmitUncertain = true
 		state.SubmitUncertainAt = s.now().Unix()
@@ -726,7 +728,7 @@ func (s *Service) ensureNativeSubmitted(
 		var err error
 		generation, err = s.saveNativeState(ctx, job.ID, state, generation)
 		if err != nil {
-			return state, generation, err
+			return prepared, generation, err
 		}
 		submission, err := provider.Submit(
 			ctx,

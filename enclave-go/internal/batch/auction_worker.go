@@ -3451,7 +3451,9 @@ func (s *Service) giveUpAuctionBatch(
 			continue
 		}
 		undecided, err := s.trySettleAuctionGrant(leaseCtx, cancelLease, lease, aj, entry)
-		if undecided && leaseCtx.Err() == nil {
+		// After a panic the grant stays to be settled, as after a stop of this instance:
+		// the book may have answered.
+		if undecided && leaseCtx.Err() == nil && !panicguard.Is(err) {
 			err = lease.update(leaseCtx, func(meta *auctionJob) {
 				meta.Grants = setAuctionJobGrantState(meta.Grants, entry.ID, auctionGrantStateUnresolved, entry.Settle)
 			})

@@ -82,7 +82,7 @@ func catches(work ast.Expr) bool {
 	}
 	for _, statement := range literal.Body.List {
 		if deferred, ok := statement.(*ast.DeferStmt); ok && isCatch(deferred.Call) {
-			return true
+			return cannotPanic(statement)
 		}
 		if !cannotPanic(statement) {
 			return false
