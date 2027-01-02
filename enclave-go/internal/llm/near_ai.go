@@ -403,11 +403,16 @@ func (c *nearAISingleConnection) dialTLS(ctx context.Context, network, address s
 	if err != nil {
 		return nil, err
 	}
+	return c.handshake(ctx, raw)
+}
+
+// handshake also hands on the fingerprint of the certificate, for the attestation.
+func (c *nearAISingleConnection) handshake(ctx context.Context, raw net.Conn) (net.Conn, error) {
 	tlsConn, err := upstreamcert.Handshake(ctx, raw, &tls.Config{
 		MinVersion: tls.VersionTLS12,
 		ServerName: strings.TrimSuffix(c.expected, ":443"),
 		NextProtos: []string{"http/1.1"},
-	}, 15*time.Second)
+	}, handshakeLimit)
 	if err != nil {
 		return nil, err
 	}

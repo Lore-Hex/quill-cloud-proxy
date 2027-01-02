@@ -1894,10 +1894,14 @@ func pinnedTLSDialWith(expectedFP string, strict bool, dial func(context.Context
 	}
 }
 
-// tinfoilHandshake is the handshake of a pinned connection, on every platform. The limit
-// of the transport does not reach a dialer that makes it itself.
+// handshakeLimit ends the handshake with a provider that says nothing, in the dialers that
+// make it themselves. It is longer than a request waits for a provider that has another one
+// behind it, so that wait still ends first, and a slow handshake still succeeds.
+const handshakeLimit = 30 * time.Second
+
+// tinfoilHandshake is the handshake of a pinned connection, on every platform.
 func tinfoilHandshake(ctx context.Context, opened net.Conn, cfg *tls.Config) (net.Conn, error) {
-	conn, err := upstreamcert.Handshake(ctx, opened, cfg, 10*time.Second)
+	conn, err := upstreamcert.Handshake(ctx, opened, cfg, handshakeLimit)
 	if err != nil {
 		return nil, err
 	}

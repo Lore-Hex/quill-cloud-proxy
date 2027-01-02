@@ -596,29 +596,39 @@ func TestAPanicGivesTheLockOfTheCircuitsBack(t *testing.T) {
 }
 
 // The end of a request waits for these locks, and nothing that a test can hand in panics
-// under them. So each function has to take its lock first and leave it to a defer.
+// under them. So a defer that gives the lock back has to follow each of them directly.
 func TestTheLocksOfARequestAreGivenBackByDefer(t *testing.T) {
-	want := map[string]string{"http_io.go": "wrote", "stage_d.go": "metered", "provider_circuit.go": "rememberedWait"}
-	for name, function := range want {
+	for name, function := range map[string]string{"http_io.go": "wrote", "stage_d.go": "metered", "provider_circuit.go": "rememberedWait"} {
 		file, err := parser.ParseFile(token.NewFileSet(), name, nil, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
-		found := false
+		locks := 0
 		for _, declaration := range file.Decls {
 			declared, ok := declaration.(*ast.FuncDecl)
 			if !ok || declared.Name.Name != function {
 				continue
 			}
-			found = true
-			takes, _ := declared.Body.List[0].(*ast.ExprStmt)
-			gives, _ := declared.Body.List[1].(*ast.DeferStmt)
-			if takes == nil || gives == nil || !strings.HasSuffix(source(t, takes.X), ".mu.Lock()") || source(t, gives.Call) != strings.TrimSuffix(source(t, takes.X), "Lock()")+"Unlock()" {
-				t.Errorf("%s does not begin with its lock and a defer that gives it back", function)
-			}
+			ast.Inspect(declared, func(node ast.Node) bool {
+				block, ok := node.(*ast.BlockStmt)
+				if !ok {
+					return true
+				}
+				for i, statement := range block.List {
+					of, takes := strings.CutSuffix(source(t, statement), ".Lock()")
+					if !takes {
+						continue
+					}
+					locks++
+					if i+1 == len(block.List) || source(t, block.List[i+1]) != "defer "+of+".Unlock()" {
+						t.Errorf("%s does not give %s back by a defer", function, of)
+					}
+				}
+				return true
+			})
 		}
-		if !found {
-			t.Errorf("%s has no function %s", name, function)
+		if locks == 0 {
+			t.Errorf("%s of %s takes no lock", function, name)
 		}
 	}
 }
