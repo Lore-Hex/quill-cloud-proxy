@@ -125,14 +125,15 @@ func TestTheReceiptTimeKeysLeaveASilentServer(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		began := time.Now()
 		response, err := transport.RoundTrip(request)
 		if err == nil {
 			_ = response.Body.Close()
 		}
-		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Errorf("err=%v", err)
+		if !errors.Is(err, context.DeadlineExceeded) || time.Since(began) != 5*time.Second {
+			t.Errorf("err=%v after %v", err, time.Since(began))
 		}
-		time.Sleep(10 * time.Second)
+		time.Sleep(5*time.Second + time.Millisecond) // until just after the limit of the handshake
 		if near.SetDeadline(time.Time{}) != io.ErrClosedPipe {
 			t.Error("the connection is still open after its request")
 		}
