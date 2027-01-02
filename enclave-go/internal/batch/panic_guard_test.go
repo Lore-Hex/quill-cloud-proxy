@@ -259,6 +259,8 @@ func startUntil(t *testing.T, service *Service, panics *oneCallPanics, over func
 	}
 	panics.arm(false)
 	stop()
+	// A failure can still be on its way.
+	time.Sleep(time.Second)
 	synctest.Wait()
 }
 
@@ -829,7 +831,7 @@ func TestAJobWhoseIntentWasNotKeptIsSubmitted(t *testing.T) {
 			quiet, protector := &oneCallPanics{calls: map[string]int{}, ran: map[string]int{}}, &sealsOnce{panics: panics}
 			service, id, authorizer, accepted := providersBatch(t, quiet, protector, providerAnswer(1), providerAnswer(0))
 			everyItemEnded(t, service, quiet, []string{id}, 2)
-			if !protector.failed || len(accepted) != 1 || len(authorizer.settled) != 2 || quiet.runs() != 0 {
+			if !protector.failed || len(accepted) != 1 || accepted[nativeSubmissionToken(id)] != 1 || len(authorizer.settled) != 2 || quiet.runs() != 0 {
 				t.Errorf("failed: %t, submitted %v, settled %v, ran %v", protector.failed, accepted, authorizer.settled, quiet.ran)
 			}
 		})
@@ -901,6 +903,15 @@ func TestTheCustodyTasksOutliveAPanic(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			f := newMarksFixture(heldTestEpoch)
 			f.store.plant(holderMarkName(heldTestEpoch, judgeOtherWorker), time.Minute)
+			passes := 0
+			f.store.afterPut = func(name string) error {
+				if name == clockMarkName(marksTestWorker) {
+					if passes++; passes == 2 {
+						panic("a defect")
+					}
+				}
+				return nil
+			}
 			ctx, stop := context.WithTimeout(t.Context(), 2*heldMarkEvery)
 			defer stop()
 			go f.marks.run(ctx)
@@ -908,8 +919,7 @@ func TestTheCustodyTasksOutliveAPanic(t *testing.T) {
 			if !f.marks.otherHolderSeen(heldTestEpoch) {
 				t.Error("the other holder was not seen")
 			}
-			// The next pass does not get to the end.
-			f.marks.keyring = nil
+			// The next pass does not get to its look.
 			time.Sleep(heldMarkEvery)
 			synctest.Wait()
 			if f.marks.otherHolderSeen(heldTestEpoch) {
