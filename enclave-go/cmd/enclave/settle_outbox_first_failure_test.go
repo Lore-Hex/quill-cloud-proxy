@@ -695,17 +695,12 @@ func TestASettleThatPanicsIsNoLongerUnderWay(t *testing.T) {
 	q.SetOutbox(settleoutbox.NewWriter(newTimedOutboxStore(time.Now), nil, nil))
 	gateway := inMemoryGateway(func(*http.Request) (*http.Response, error) { return nil, errors.New("no router") })
 	underWay := -1
-	func() {
-		defer func() {
-			if got := recover(); got != "settle" {
-				t.Fatalf("recovered %v, want settle", got)
-			}
-		}()
-		_, _ = q.trackInflight(inMemorySettleJob(gateway, "auth_panic"), func() (*trustedrouter.SettleResult, error) {
-			underWay = len(inflightSnapshot(q))
-			panic("settle")
-		})
-	}()
+	if result, err := q.trackInflight(inMemorySettleJob(gateway, "auth_panic"), func() (*trustedrouter.SettleResult, error) {
+		underWay = len(inflightSnapshot(q))
+		panic("settle")
+	}); err == nil || result != nil {
+		t.Fatalf("result=%v err=%v, want a settle that failed", result, err)
+	}
 	if left := len(inflightSnapshot(q)); underWay != 1 || left != 0 {
 		t.Fatalf("under way during = %d, after = %d, want 1, 0", underWay, left)
 	}

@@ -344,19 +344,29 @@ func TestAuthorizeTimingUsesActualFailoverHost(t *testing.T) {
 	}
 }
 
+type callsOnMarshal func()
+
+func (f callsOnMarshal) MarshalJSON() ([]byte, error) { f(); return []byte("{}"), nil }
+
+// A settle that panics before anything is sent leaves the panic to its caller. One
+// that panics on its way is TestASettleThatPanicsIsSentAgainUnchanged.
 func TestSettleTimingPanicIsFailed(t *testing.T) {
 	now := time.Unix(1000, 0)
 	phases := requesttiming.New(now, func() time.Time { return now })
 	ctx := requesttiming.WithTimer(t.Context(), phases)
 	sentinel := &struct{}{}
 	client := New("https://trustedrouter.com", "internal", &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		t.Error("a settle was sent")
+		return nil, io.EOF
+	})})
+	metadata := map[string]any{"defect": callsOnMarshal(func() {
 		now = now.Add(7 * time.Millisecond)
 		panic(sentinel)
-	})})
+	})}
 	var recovered any
 	func() {
 		defer func() { recovered = recover() }()
-		_, _ = client.Settle(ctx, &Authorization{AuthorizationID: "auth-panic"}, Usage{})
+		_, _ = client.Settle(ctx, &Authorization{AuthorizationID: "auth-panic"}, Usage{Metadata: metadata})
 	}()
 	if recovered != sentinel {
 		t.Fatalf("panic was swallowed or changed: %v", recovered)

@@ -17,6 +17,7 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/adapter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/llm"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/maple"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/requesttiming"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/shadowobserve"
@@ -193,6 +194,12 @@ func invokeProviderStream(
 		selectedRoute.SetFailure(err)
 		_ = pw.CloseWithError(err)
 	}
+	// Every caller runs this in a goroutine of its own and waits for the pipe.
+	var held *providerCircuitTicket
+	defer panicguard.Catch("provider", requestLogID, func(err error) {
+		providerCircuits.Release(held) // a defect here says nothing about the provider
+		finishFailure(err)
+	})
 	// Check the original requested ID before the candidate loop rewrites it.
 	for _, o := range options {
 		if trustedrouter.LocalEndpoint(req.Model) != "" || trustedrouter.LocalRoute(o.Model, o.UpstreamModel, o.EndpointID) {
@@ -240,6 +247,7 @@ func invokeProviderStream(
 		// provider; the next candidate takes over as if this one failed fast.
 		// So is Maple, for an item of a batch that goes on without a turn there.
 		circuitTicket, wait, admitted, turnErr := admitCandidate(ctx, option, options[i+1:], tenant)
+		held = circuitTicket
 		if errors.Is(turnErr, maple.ErrCapacityExhausted) {
 			selectedRoute.RecordCircuitSkip(option, turnErr)
 			continue

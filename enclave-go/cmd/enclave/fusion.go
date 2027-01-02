@@ -18,6 +18,7 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/adapter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/byokcache"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/llm"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/streamhttp"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
@@ -1623,7 +1624,7 @@ func serveFusionStreaming(
 		return
 	}
 	chunkW := newOrchestrationStream(ctx, conn, req, requestID)
-	defer chunkW.Close()
+	defer closeStream(chunkW)
 	statsW := newStreamStatsWriter(chunkW)
 	_ = writeFusionStreamEvent(statsW, requestID, req.Model, created, map[string]any{
 		"event":              "synth.started",
@@ -1756,6 +1757,7 @@ func runFusionPanelObserved(
 		admission.Add(1)
 		go func(i int) {
 			defer admission.Done()
+			defer panicguard.Catch("fusion_admission", requestLogID, func(err error) { admissionErrors[i] = err })
 			authorizations[i].started = time.Now()
 			authorizations[i].authz, authorizations[i].options, admissionErrors[i] = authorizeFusionCall(ctx, requests[i], trGateway, secretCache, bearer, "fusion.panel", fmt.Sprintf("%s:panel:%d", requestID, i))
 		}(i)
@@ -1773,7 +1775,9 @@ func runFusionPanelObserved(
 			// authorizeFusionCall already refunds a hold if its post-authorization
 			// option validation fails. Only successful admissions remain ours.
 			if admissionErrors[i] == nil {
-				refundFusionCallAfter(ctx, trGateway, authorizations[i].authz, statusFromControlPlaneError(admissionErr), "fusion_panel_admission_failed", time.Since(authorizations[i].started).Seconds(), requests[i].Metadata)
+				panicguard.Step("fusion_admission", requestLogID, func() {
+					refundFusionCallAfter(ctx, trGateway, authorizations[i].authz, statusFromControlPlaneError(admissionErr), "fusion_panel_admission_failed", time.Since(authorizations[i].started).Seconds(), requests[i].Metadata)
+				})
 			}
 		}
 		return nil, admissionErr
@@ -1795,6 +1799,15 @@ func runFusionPanelObserved(
 		wg.Add(1)
 		go func(i int, model string) {
 			defer wg.Done()
+			defer panicguard.Catch("fusion_panel", requestLogID, func(err error) {
+				if successes[i] {
+					return // it had answered, and was charged for that
+				}
+				errs[i] = err
+				text := fmt.Sprintf("[panel member %d, model %s failed before producing an answer: %s]", i+1, model, err.Error())
+				panel[i] = fusionCallResult{Result: adapter.StreamResult{Text: text, FinishReason: "error"}, PublicText: text, Model: model}
+			})
+			defer refundUnclosedHold(ctx, trGateway, authorizations[i].authz, "fusion.panel", authorizations[i].started, requests[i].Metadata)
 			emit(map[string]any{
 				"event": "panel.started",
 				"stage": "panel",
@@ -2214,6 +2227,7 @@ func runAuthorizedFusionCallAttempt(
 	authorization fusionCallAuthorization,
 ) (call fusionCallResult, callErr error) {
 	authz, options, requestStarted := authorization.authz, authorization.options, authorization.started
+	defer refundUnclosedHold(ctx, trGateway, authz, routeType, requestStarted, req.Metadata)
 	defer func() { call.ExcludeReasoning = req.ExcludeReasoning }()
 	if len(options) > 0 && options[0].Model != "" {
 		req.Model = options[0].Model
@@ -2238,6 +2252,7 @@ func runAuthorizedFusionCallAttempt(
 	}
 	overthinking := fusionOverthinkingConfig(req.Model, routeType, allowOverthinkingRescue, fusionIsSynthCodeSubrequest(req))
 	pr, pw := io.Pipe()
+	defer pr.Close() // a provider that still writes is let go, however this ends
 	selectedRoute := newSelectedRouteTracker()
 	// Preserve actual upstream attempts even on errors, so callers can aggregate
 	// refunded calls and retries. A rescue contributes its own counts as well.
@@ -2304,6 +2319,9 @@ func runAuthorizedFusionCallAttempt(
 	// (their deadlines cancel mid-stream). Other routes on this path, e.g. native
 	// decide, deliberately refund a transport error.
 	partialBillable := strings.HasPrefix(routeType, "fusion.") || strings.HasPrefix(routeType, "advisor.")
+	if panicguard.Is(providerErr) {
+		partialBillable = false // the provider did its part, and the fault is ours
+	}
 	// Anthropic's input_tokens excludes cached input, so cache reads/writes are
 	// metered work too.
 	meteredPartial := result.Usage != nil && (result.Usage.InputTokens > 0 || result.Usage.OutputTokens > 0 ||
@@ -2718,7 +2736,7 @@ func serveFusionFinalStreamingAttempt(
 	}
 
 	chunkW := newChunkedWriter(conn)
-	defer chunkW.Close()
+	defer closeStream(chunkW)
 	statsW := newStreamStatsWriter(chunkW)
 	reader := io.MultiReader(bytes.NewReader(first[:n]), pr)
 	result, err := adapter.TransformStreamCaptureControlled(reader, statsW, responseID, publicModel, chatIncludeUsage(req), nil, nil, adapter.WithReasoningVisibility(streamControl, req.ExcludeReasoning))
@@ -3100,6 +3118,12 @@ func authorizeFusionCall(
 		// failures remain terminal.
 		return nil, nil, fusionClassifyAuthorizationError(err)
 	}
+	handedOver, started := false, time.Now()
+	defer func() {
+		if !handedOver {
+			refundUnclosedHold(ctx, trGateway, authz, routeType, started, req.Metadata)
+		}
+	}()
 	options, err := invokeOptionsForAuthorization(ctx, secretCache, authz)
 	if err != nil {
 		refundFusionCallAfter(ctx, trGateway, authz, 502, "byok_secret_error", 0.001, req.Metadata)
@@ -3116,6 +3140,7 @@ func authorizeFusionCall(
 		refundFusionCallAfter(ctx, trGateway, authz, 502, "decide_host_pin_violation", 0.001, req.Metadata)
 		return authz, nil, err
 	}
+	handedOver = true
 	return authz, options, nil
 }
 

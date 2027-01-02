@@ -15,6 +15,7 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/adapter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/byokcache"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/llm"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 )
@@ -748,6 +749,7 @@ func serveAdvisorNonStreaming(
 		writeFusionError(ctx, conn, trGateway, advisorRequestError(ctx, err))
 		return
 	}
+	defer refundUnclosedHold(ctx, trGateway, partnerAuth, parasailLiberty20TopLevelRoute, requestStarted, req.Metadata)
 	final, workerAttempts, advisorAttempts, adviceCalls, budgetExhausted, err := runAdvisor(ctx, br, req, config, trGateway, secretCache, bearer, requestID, requestLogID, originalInput, nil, 0, nil)
 	err = advisorRequestError(ctx, err)
 	if err != nil {
@@ -856,6 +858,7 @@ func serveAdvisorStreaming(
 		writeFusionError(ctx, conn, trGateway, advisorRequestError(ctx, err))
 		return
 	}
+	defer refundUnclosedHold(ctx, trGateway, partnerAuth, parasailLiberty20TopLevelRoute, requestStarted, req.Metadata)
 	if err := writeResponseHead(conn, 200, "text/event-stream"); err != nil {
 		refundPartnerTopLevel(
 			ctx,
@@ -868,7 +871,7 @@ func serveAdvisorStreaming(
 		return
 	}
 	chunkW := newOrchestrationStream(ctx, conn, req, requestID)
-	defer chunkW.Close()
+	defer closeStream(chunkW)
 	statsW := newStreamStatsWriter(chunkW)
 	var streamW io.Writer = statsW
 	var observer func(stage string, index int, model string) adapter.StreamObserver
@@ -1245,6 +1248,13 @@ func runAdvisorAdvice(
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			defer panicguard.Catch("advisor", requestLogID, func(err error) {
+				// What it had answered by then was charged for.
+				results[i].Index, results[i].Model = i, advisorModel
+				if len(results[i].Attempts) == 0 {
+					results[i].Err = err
+				}
+			})
 			emitter.Event(map[string]any{
 				"event": "advisor.started",
 				"stage": "advisor",

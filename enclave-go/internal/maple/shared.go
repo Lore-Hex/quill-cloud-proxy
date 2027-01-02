@@ -12,6 +12,8 @@ import (
 	"os"
 	"sync"
 	"time"
+
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 )
 
 // Maple's front limits how many sessions an address may open, and a session
@@ -78,13 +80,19 @@ func (a *sharedAdapter) start(ctx context.Context, key, scope string, body []byt
 		}
 		return start(ctx, key, scope, body, alone)
 	}
+	answered := false
+	defer func() {
+		if !answered {
+			a.release(helper)
+		}
+	}()
 	began := time.Now()
 	status, answer, err := startIn(sharedSlots, ctx, key, scope, body, helper.open)
 	a.note(helper, began, err, ctx.Err() != nil)
 	if err != nil {
-		a.release(helper)
 		return 0, nil, err
 	}
+	answered = true
 	return status, &sharedAnswer{ReadCloser: answer, release: sync.OnceFunc(func() { a.release(helper) })}, nil
 }
 
@@ -142,13 +150,27 @@ func (a *sharedAdapter) takeOrStart() (*sharedHelper, <-chan struct{}) {
 	return nil, a.starting
 }
 
-func (a *sharedAdapter) startHelper() {
-	helper, err := a.launch()
-	if err == nil {
-		if err = helper.check(); err != nil {
-			helper.stop()
+// launchChecked returns a helper that runs and answers.
+func (a *sharedAdapter) launchChecked() (helper *sharedHelper, err error) {
+	var launched *sharedHelper
+	defer panicguard.Catch("maple_start", "", func(failure error) {
+		helper, err = nil, failure
+		if launched != nil {
+			launched.stop()
 		}
+	})
+	if launched, err = a.launch(); err != nil {
+		return nil, err
 	}
+	if err = launched.check(); err != nil {
+		launched.stop()
+		return nil, err
+	}
+	return launched, nil
+}
+
+func (a *sharedAdapter) startHelper() {
+	helper, err := a.launchChecked()
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	close(a.starting)
@@ -229,7 +251,10 @@ func (h *sharedHelper) open(ctx context.Context, input []byte, _ uint32) (proces
 	if err != nil {
 		return process{}, errors.New("maple: shared adapter unreachable")
 	}
-	cut := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	cut := context.AfterFunc(ctx, func() {
+		defer panicguard.Catch("maple_shared", "", nil)
+		_ = conn.Close()
+	})
 	_ = conn.SetWriteDeadline(time.Now().Add(sharedInputTime))
 	size := binary.BigEndian.AppendUint32(nil, uint32(len(input))) // #nosec G115 -- at most requestLimit
 	if _, err = conn.Write(size); err == nil && len(input) > 0 {

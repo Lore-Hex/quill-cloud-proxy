@@ -52,7 +52,16 @@ func routerPaths(t testing.TB, client *http.Client) *http.Client {
 		plain := r.Clone(r.Context())
 		plain.URL.Path = path
 		plain.Body = io.NopCloser(bytes.NewReader(body))
+		returned := false
+		defer func() {
+			if !returned { // it panicked, which is a failed attempt too
+				mu.Lock()
+				failed[key] = (before + 1) % attempts
+				mu.Unlock()
+			}
+		}()
 		response, err := next.RoundTrip(plain)
+		returned = true
 		before++
 		if before == attempts || errors.Is(err, context.DeadlineExceeded) || err == nil && response.StatusCode < http.StatusInternalServerError {
 			before = 0

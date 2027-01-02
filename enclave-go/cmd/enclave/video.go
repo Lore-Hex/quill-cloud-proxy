@@ -19,6 +19,7 @@ import (
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/asyncjob"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/llm"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/video"
@@ -95,7 +96,8 @@ func (s *videoService) Start(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case <-timer.C:
-				jobs, err := s.drain(ctx)
+				jobs, err := 0, panicguard.ErrInternal
+				panicguard.Step("video_poll", "", func() { jobs, err = s.drain(ctx) })
 				timer.Reset(state.nextDelay(s.workerID, jobs, err))
 			}
 		}

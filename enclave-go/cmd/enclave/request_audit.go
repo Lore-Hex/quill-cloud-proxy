@@ -6,6 +6,7 @@ import (
 	"io"
 	"time"
 
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/requesttiming"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 )
@@ -25,6 +26,7 @@ type requestAuditIdentity struct {
 	rejectionParameter      string
 	rejectionValuePreview   string
 	rejectionValueTruncated bool
+	fault                   *panicguard.Report // where this request's handler panicked
 }
 
 func (identity *requestAuditIdentity) bindBearer(bearer string) {
@@ -62,16 +64,21 @@ func (identity *requestAuditIdentity) resolveFailure(
 	if _, _, sealed := trustedrouter.SealedItem(ctx); trustedrouter.HasAuctionGrant(ctx) || sealed {
 		return
 	}
-	if status > 0 && status < 400 {
+	if status > 0 && status < 400 && identity.fault == nil {
 		return
 	}
-	if identity.workspaceID != "" || bearer == "" || gateway == nil || !gateway.Enabled() {
+	if identity.workspaceID != "" && identity.fault == nil || bearer == "" || gateway == nil || !gateway.Enabled() {
 		return
 	}
 	lookupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), errorIdentityLookupTimeout)
 	defer cancel()
 	lookupCtx = trustedrouter.WithContractRejection(lookupCtx, identity.rejectionStatus, identity.rejectionParameter, identity.rejectionValuePreview, identity.rejectionValueTruncated)
+	// What this process writes to its log cannot be read from a confidential machine.
+	lookupCtx = trustedrouter.WithFault(lookupCtx, identity.fault)
 	verified, err := gateway.ValidateKeyInfo(lookupCtx, bearer, route)
+	if identity.workspaceID != "" {
+		return // the authorization has named the owner
+	}
 	if err != nil || verified == nil || verified.WorkspaceID == "" {
 		identity.attribution = "unresolved"
 		return

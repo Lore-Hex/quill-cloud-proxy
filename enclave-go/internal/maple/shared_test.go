@@ -598,3 +598,33 @@ func TestSharedPace(t *testing.T) {
 		}
 	})
 }
+
+// A start that panics is one that failed: nobody waits for it, the request has its own
+// helper, and the next start is not before its time.
+func TestASharedStartThatPanicsIsAStartThatFailed(t *testing.T) {
+	for _, at := range []string{"launch", "check"} {
+		t.Run(at, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				launched, stopped := 0, 0
+				a := &sharedAdapter{launch: func() (*sharedHelper, error) {
+					launched++
+					if at == "launch" {
+						panic("private-content")
+					}
+					return &sharedHelper{
+						dial: func(context.Context) (net.Conn, error) { panic("private-content") },
+						stop: func() { stopped++ },
+					}, nil
+				}}
+				for range 2 {
+					if helper, err := a.take(t.Context()); helper != nil || err != nil {
+						t.Fatalf("take = %v, %v, want none", helper, err)
+					}
+				}
+				if launched != 1 || at == "check" && stopped != 1 || a.starting != nil {
+					t.Fatalf("launched %d times, stopped %d, still starting=%v", launched, stopped, a.starting)
+				}
+			})
+		})
+	}
+}

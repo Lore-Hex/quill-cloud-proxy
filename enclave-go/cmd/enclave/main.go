@@ -45,6 +45,7 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/imagegen"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/llm"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/maple"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/pqtransport"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/privatemode"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/proxyproto"
@@ -855,6 +856,17 @@ func serveOneRequest(
 			acceptLogged = true
 		}
 	}
+	// For a defect of the end of the request itself, below.
+	defer panicguard.Catch("request_end", requestLogID, func(err error) {
+		keepAlive = false
+		statsConn.DisableResponseReuse()
+		if strings.HasPrefix(requestRoute, batchRoute+"/") {
+			return // the control plane is not told of a sealed read, which names its batch
+		}
+		end := requestAuditIdentity{}
+		errors.As(err, &end.fault)
+		end.resolveFailure(ctx, trGateway, requestBearer, requestRoute, 0)
+	})
 	defer func() {
 		if keepAlive && !statsConn.ResponseReusable() {
 			keepAlive = false
@@ -886,6 +898,14 @@ func serveOneRequest(
 			phases.Snapshot(),
 		)
 	}()
+	// Registered after the end of the request above, so that it runs before it: the
+	// end then records the 500 that the client got.
+	defer panicguard.Catch("request", requestLogID, func(err error) {
+		keepAlive = false
+		billingSuppressed = false
+		errors.As(err, &requestIdentity.fault)
+		answerPanic(statsConn, requestRoute)
+	})
 
 	method, path, bearer, idempotencyKey, attribution, sealedRead, body, err := readRequestWithSealedRead(
 		requestReader,
@@ -1870,8 +1890,11 @@ func serveOneRequest(
 		)
 		// Rejections cancel immediately; cleanup must not delay the response,
 		// refund, or replacement invocation. Accepted invocations also join in
-		// the serving handler; join's once guard shares the same cleanup cap.
+		// the serving handler; join's once guard shares the same cleanup cap. A
+		// handler aborts what it has served, so the abort here is for a panic
+		// before one has it: nobody reads from the invocation then.
 		defer speculative.join()
+		defer speculative.abort(io.ErrClosedPipe)
 		reserved, marked, reserveErr := trGateway.ReserveSpendLeaseAdmission(ctx, spendLeasePlan, spendLeaseReserveRequest)
 		if reserveErr != nil {
 			speculative.abort(reserveErr)
@@ -2572,7 +2595,7 @@ func serveStreaming(
 	}
 
 	chunkW := newChunkedWriter(conn)
-	defer chunkW.Close()
+	defer closeStream(chunkW)
 	keepaliveW, stopKeepalive := startSSEKeepalive(ctx, chunkW, sseKeepaliveEvery, func(err error) {
 		chunkW.Abort()
 		cancelProvider()
@@ -2721,13 +2744,16 @@ func serveStreaming(
 				}
 				if settleErr != nil {
 					if stageDTimeout(settleErr) {
-						lookupCtx, lookupCancel := context.WithTimeout(settlementContext, stageDConfig.settleBeforeTerminal)
-						disposition, lookupErr := trGateway.Disposition(lookupCtx, authorization)
-						lookupCancel()
-						if lookupErr == nil && disposition != nil && disposition.Disposition == trustedrouter.DispositionReapedSnapshot {
-							settlement = &trustedrouter.SettleResult{Disposition: disposition.Disposition}
-							logStageDSettleLost(authorization, settlement, "disposition_lookup")
-						}
+						// Whatever it finds, the settle goes to its retry below.
+						panicguard.Step("disposition_lookup", requestLogID, func() {
+							lookupCtx, lookupCancel := context.WithTimeout(settlementContext, stageDConfig.settleBeforeTerminal)
+							defer lookupCancel()
+							disposition, lookupErr := trGateway.Disposition(lookupCtx, authorization)
+							if lookupErr == nil && disposition != nil && disposition.Disposition == trustedrouter.DispositionReapedSnapshot {
+								settlement = &trustedrouter.SettleResult{Disposition: disposition.Disposition}
+								logStageDSettleLost(authorization, settlement, "disposition_lookup")
+							}
+						})
 					}
 					fmt.Fprintf(os.Stderr, "enclave.stream_settle_failed request_log_id=%q request_id=%q model=%q route_type=%q err=%v\n", requestLogID, requestID, req.Model, routeType, settleFailureText(ctx, authorization, settleErr))
 					settlementRetries.Enqueue(settlementRetryJob{
@@ -3319,7 +3345,7 @@ func serveMessages(
 		return
 	}
 	chunkW := newChunkedWriter(conn)
-	defer chunkW.Close()
+	defer closeStream(chunkW)
 	statsW := newStreamStatsWriter(chunkW)
 
 	settleStream := func(settleCtx context.Context, result adapter.StreamResult) (*trustedrouter.SettleResult, trustedrouter.Usage) {

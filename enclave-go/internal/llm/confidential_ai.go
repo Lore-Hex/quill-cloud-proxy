@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
 	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/upstreamcert"
@@ -117,7 +118,8 @@ type confAICache struct {
 }
 
 func (c *confAICache) get(ctx context.Context) (confAIProof, error) {
-	result := c.flight.DoChan(confAIHost, func() (any, error) {
+	result := c.flight.DoChan(confAIHost, func() (proof any, failure error) {
+		defer panicguard.Catch("attestation", "", func(error) { proof, failure = nil, errConfAI })
 		c.mu.Lock()
 		start := time.Now()
 		last, blocked := c.last, start.Before(c.backoff)

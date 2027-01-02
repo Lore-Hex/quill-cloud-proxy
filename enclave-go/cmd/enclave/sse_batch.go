@@ -6,6 +6,8 @@ import (
 	"io"
 	"sync"
 	"time"
+
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 )
 
 // sseBatchWriter coalesces only the narrow OpenAI chat.completion.chunk shape
@@ -218,6 +220,7 @@ func (w *sseBatchWriter) resetTimerLocked() {
 	w.timer = time.AfterFunc(w.interval, func() {
 		w.mu.Lock()
 		defer w.mu.Unlock()
+		defer panicguard.Catch("sse_flush", "", func(err error) { w.err = err })
 		if w.closed {
 			return
 		}

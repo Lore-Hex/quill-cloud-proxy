@@ -528,6 +528,7 @@ func serveHostedDecide(
 			return
 		}
 	}
+	defer refundUnclosedHold(ctx, trGateway, authorization, decideRouteType, requestStarted, nil)
 	refund := func(status int, errorType string) {
 		if !trEnabled {
 			return

@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/streamhttp"
 )
@@ -230,16 +231,21 @@ func startIn(slots chan uint32, ctx context.Context, key, scope string, body []b
 		return 0, nil, ErrCapacityExhausted
 	}
 	ctx, cancel := context.WithTimeout(ctx, streamhttp.Total(ctx, requestBudget))
+	// Until there is a helper to wait for, only the slot has to be given back.
+	wait := sync.OnceValue(func() error { slots <- uid; return nil })
+	relayed := false // the relay has the rest to do
+	defer func() {
+		if !relayed {
+			cancel()
+			_ = wait()
+		}
+	}()
 	ctx, guard := withSendGuard(ctx, cancel)
 	if err := sendcheck.Check(ctx); err != nil {
-		cancel()
-		slots <- uid
 		return 0, nil, err
 	}
 	p, err := launch(ctx, input, uid)
 	if err != nil {
-		cancel()
-		slots <- uid
 		if refusal := guard.answer(false); refusal != nil {
 			return 0, nil, refusal
 		}
@@ -247,12 +253,14 @@ func startIn(slots chan uint32, ctx context.Context, key, scope string, body []b
 	}
 	var once sync.Once
 	var waitErr error
-	wait := func() error {
+	wait = func() error {
 		once.Do(func() {
+			// Whatever the wait does, the slot is free after it.
+			defer func() { slots <- uid }()
+			defer func() { _ = p.stdout.Close() }()
+			defer cancel()
+			waitErr = panicguard.ErrInternal // what a wait that does not return leaves
 			waitErr = p.wait()
-			cancel()
-			_ = p.stdout.Close()
-			slots <- uid
 		})
 		return waitErr
 	}
@@ -273,13 +281,9 @@ func startIn(slots chan uint32, ctx context.Context, key, scope string, body []b
 	parsed := err == nil && len(statusLine) <= 64 && json.Unmarshal(statusLine, &header) == nil
 	begun := parsed && (header.Status == 200 || header.Status >= 400 && header.Status <= 599)
 	if err := guard.answer(begun); err != nil {
-		cancel()
-		_ = wait()
 		return 0, nil, err
 	}
 	if !begun {
-		cancel()
-		_ = wait()
 		if failure, known := adapterFailures[header.Error]; parsed && header.Status == 0 && known {
 			return 0, nil, failure
 		}
@@ -290,8 +294,6 @@ func startIn(slots chan uint32, ctx context.Context, key, scope string, body []b
 	}
 	if header.Status != 200 {
 		if err := finishProcess(reader, wait); err != nil {
-			cancel()
-			_ = wait()
 			return 0, nil, err
 		}
 		// The body of an error status is Maple's error code when the helper
@@ -300,12 +302,17 @@ func startIn(slots chan uint32, ctx context.Context, key, scope string, body []b
 	}
 	r, w := io.Pipe()
 	done := make(chan struct{})
+	relayed = true
 	go func() {
 		defer close(done)
-		err := relay(reader, w, wait)
-		cancel()
-		_ = wait()
-		_ = w.CloseWithError(err)
+		var err error
+		defer func() { _ = w.CloseWithError(err) }()
+		defer panicguard.Catch("maple_relay", "", func(failure error) { err = failure })
+		defer func() {
+			cancel()
+			_ = wait()
+		}()
+		err = relay(reader, w, wait)
 	}()
 	return 200, &responseBody{PipeReader: r, cancel: cancel, done: done}, nil
 }

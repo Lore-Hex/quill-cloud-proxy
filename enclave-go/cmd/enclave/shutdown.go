@@ -10,6 +10,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 )
 
 // Leave time for forced cancellation and the settlement queue before the host
@@ -180,6 +182,9 @@ func serveWithDrainClock(
 		handlers.Add(1)
 		go func() {
 			defer handlers.Done()
+			// A request catches its own. This one is for what runs between requests, and
+			// for the end of the connection.
+			defer panicguard.Catch("connection", "", nil)
 			defer func() {
 				drain.mu.Lock()
 				delete(drain.active, c)

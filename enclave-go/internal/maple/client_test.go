@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"regexp"
 	"strconv"
@@ -18,6 +19,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/streamhttp"
 )
 
@@ -455,3 +457,74 @@ func TestRequestTime(t *testing.T) {
 		t.Fatalf("the helper ends a request after %s seconds, before the gateway: %v", match[1], err)
 	}
 }
+
+// A wait that panics has its request fail, and gives the slot back.
+func TestAnAdapterWhoseWaitPanicsFailsItsRequestOnly(t *testing.T) {
+	for name, output := range map[string]string{
+		"at the end":     "{\"status\":200}\ndata: {}\n\ndata: [DONE]\n\n",
+		"after a cutoff": "{\"status\":200}\ndata: {}\n\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			status, body, err := start(t.Context(), "synthetic-key", "scope", testBody(), func(context.Context, []byte, uint32) (process, error) {
+				return process{stdout: io.NopCloser(strings.NewReader(output)), wait: func() error { panic("private-content") }}, nil
+			})
+			if status != 200 || err != nil {
+				t.Fatalf("status=%d err=%v", status, err)
+			}
+			if answer, err := io.ReadAll(body); err == nil || strings.Contains(err.Error(), "private-content") || strings.Contains(string(answer), "[DONE]") {
+				t.Fatalf("answer=%q err=%v, want one that failed", answer, err)
+			}
+			if err := body.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if len(slots) != concurrency {
+				t.Fatalf("%d slots are free, want %d", len(slots), concurrency)
+			}
+		})
+	}
+}
+
+// A panic before the answer begins ends the request, with its slot and its share of the
+// shared helper given back.
+func TestAStartThatPanicsGivesEverythingBack(t *testing.T) {
+	panics := func(what func()) {
+		t.Helper()
+		defer func() {
+			if recover() == nil {
+				t.Error("it did not panic")
+			}
+		}()
+		what()
+	}
+	checked := sendcheck.With(t.Context(), func() error { panic("private-content") })
+	panics(func() { _, _, _ = start(checked, "synthetic-key", "scope", testBody(), noOther(t)) })
+	panics(func() {
+		_, _, _ = start(t.Context(), "synthetic-key", "scope", testBody(), func(context.Context, []byte, uint32) (process, error) { panic("private-content") })
+	})
+	waits := 0
+	panics(func() {
+		_, _, _ = start(t.Context(), "synthetic-key", "scope", testBody(), func(context.Context, []byte, uint32) (process, error) {
+			return process{stdout: panickingReader{}, wait: func() error { waits++; return nil }}, nil
+		})
+	})
+	if waits != 1 {
+		t.Errorf("waited %d times for the helper, want once", waits)
+	}
+	h := &helpers{answer: says(sharedStream + "\x04")}
+	a := &sharedAdapter{launch: h.launch}
+	if status, _, err := ask(t, a, "scope"); status != 200 || err != nil {
+		t.Fatalf("status=%d err=%v", status, err)
+	}
+	a.current.dial = func(context.Context) (net.Conn, error) { panic("private-content") }
+	panics(func() { _, _, _ = a.start(t.Context(), "synthetic-key", "scope", testBody(), noOther(t)) })
+	if a.current.requests != 0 {
+		t.Errorf("%d requests use the shared helper, want none", a.current.requests)
+	}
+	h.end()
+	slotsFree(t)
+}
+
+type panickingReader struct{}
+
+func (panickingReader) Read([]byte) (int, error) { panic("private-content") }
+func (panickingReader) Close() error             { return nil }

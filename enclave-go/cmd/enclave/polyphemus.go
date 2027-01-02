@@ -386,6 +386,9 @@ func preparePolyphemus(ctx context.Context, req *types.OpenAIChatRequest, gatewa
 	if auth.IdempotentReplay && !auth.OwnReplay() {
 		return ctx, polyphemusError(409, "Polyphemus request already admitted; use a new idempotency key for a new request")
 	}
+	if live, ok := gateway.(*trustedrouter.Client); ok {
+		defer refundUnclosedHold(ctx, live, auth, polyphemusSelectRoute, time.Now(), req.Metadata)
+	}
 	// An admission replayed to this request's own retry (OwnReplay) is this
 	// request's hold and the selector has not run for it: carry on.
 	if auth.Model != polyphemusModel || auth.Provider != "telluvian" || !strings.EqualFold(auth.UsageType, "credits") {

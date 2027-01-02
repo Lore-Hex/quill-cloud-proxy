@@ -265,3 +265,39 @@ func testLocalOverlap(t *testing.T, cpu, other *peanutScheduler) {
 	}
 	discard()
 }
+
+// There is one slot for local work. A start or an end that panics gives it back.
+func TestLocalWorkThatPanicsGivesTheSlotBack(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := func(context.Context, []byte) (*peanutProcess, error) { panic("a defect") }
+		scheduler := func() *peanutScheduler {
+			return &peanutScheduler{previewBudget: &previewBudget{}, idle: func() bool { return true }, start: func(ctx context.Context, input []byte) (*peanutProcess, error) { return start(ctx, input) }}
+		}
+		panics := func(work func()) {
+			t.Helper()
+			defer func() {
+				if recover() == nil || len(peanutSlot) != 0 {
+					t.Errorf("%d slots are taken, want none after a panic", len(peanutSlot))
+				}
+			}()
+			work()
+		}
+		panics(func() { scheduler().prepare(t.Context(), "policy", nil, true) })
+		panics(func() { _, _ = scheduler().claim(t.Context(), nil) })
+		start = func(ctx context.Context, _ []byte) (*peanutProcess, error) {
+			ctx, cancel := context.WithCancel(ctx)
+			return &peanutProcess{ctx: ctx, cancel: cancel, wait: func() error { panic("a defect") }}, nil
+		}
+		s := scheduler()
+		s.prepare(t.Context(), "policy", nil, true)
+		if len(peanutSlot) != 1 {
+			t.Fatal("no preview was started")
+		}
+		time.Sleep(time.Second) // past the timer that discards it
+		synctest.Wait()
+		if len(peanutSlot) != 0 || s.pending != nil || !s.mu.TryLock() {
+			t.Fatal("the preview that could not be reaped keeps the slot")
+		}
+		s.mu.Unlock()
+	})
+}

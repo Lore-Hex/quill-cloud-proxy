@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
 	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 	"io"
@@ -368,6 +369,10 @@ func (p *OpenAIFileBatchProvider) uploadInput(
 	contentType := multipartWriter.FormDataContentType()
 	writeDone := make(chan error, 1)
 	go func() {
+		defer panicguard.Catch("batch_upload", "", func(err error) {
+			_ = writer.CloseWithError(err)
+			writeDone <- err
+		})
 		err := writeOpenAIBatchMultipart(
 			multipartWriter, p.name, token, endpoint, upstreamModel, requests,
 		)

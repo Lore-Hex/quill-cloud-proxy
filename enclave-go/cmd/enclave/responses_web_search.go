@@ -16,6 +16,7 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/adapter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/byokcache"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/llm"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/websearch"
@@ -269,7 +270,7 @@ func maybeServeResponsesWebSearch(
 		return true
 	}
 	chunked := newChunkedWriter(conn)
-	defer chunked.Close()
+	defer closeStream(chunked)
 	stream, endStream := streamWebSearch(ctx, chunked)
 	defer endStream()
 	emitter := newResponsesWebSearchEmitter(stream, responseID, requestedModel, req)
@@ -511,6 +512,15 @@ func runPlannedWebSearch(
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			failed := func(err error) {
+				errMu.Lock()
+				defer errMu.Unlock()
+				if firstErr == nil {
+					firstErr = err
+					cancelSearch()
+				}
+			}
+			defer panicguard.Catch("web_search", trustedrouter.RequestLogIDFromContext(ctx), failed)
 			options := searchOptions
 			if config.MaxTotalResults > 0 {
 				perCall := config.MaxTotalResults / len(queries)
@@ -521,12 +531,7 @@ func runPlannedWebSearch(
 			}
 			result, searchErr := searcher.Search(searchCtx, query.Query, options)
 			if searchErr != nil {
-				errMu.Lock()
-				if firstErr == nil {
-					firstErr = searchErr
-					cancelSearch()
-				}
-				errMu.Unlock()
+				failed(searchErr)
 				return
 			}
 			searchResults[index] = result

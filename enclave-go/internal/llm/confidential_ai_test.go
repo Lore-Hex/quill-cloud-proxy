@@ -99,6 +99,14 @@ func TestConfAIEndpointBoundary(t *testing.T) {
 	}
 }
 
+// singleflight panics again in a goroutine of its own, which nobody could recover.
+func TestAVerifierThatPanicsIsAProofThatFailed(t *testing.T) {
+	confAI := confAICache{verify: func(context.Context, string) ([]byte, error) { panic("private-content") }}
+	if _, err := confAI.get(t.Context()); !errors.Is(err, errConfAI) {
+		t.Fatalf("err=%v", err)
+	}
+}
+
 func TestConfAICache(t *testing.T) {
 	var calls atomic.Int32
 	p := confAITestProof()

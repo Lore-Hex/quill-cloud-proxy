@@ -17,6 +17,7 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/design"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/directproviders"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/llm"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 )
 
@@ -164,14 +165,18 @@ func startDesignWorker(ctx context.Context, control *trustedrouter.Client, p *de
 			case <-timer.C:
 			}
 			claim, cancel := context.WithTimeout(ctx, 8*time.Second)
-			jobs, err := control.ClaimDesigns(claim)
+			var jobs []trustedrouter.DesignPurchase
+			err := panicguard.ErrInternal
+			panicguard.Step("design_claim", "", func() { jobs, err = control.ClaimDesigns(claim) })
 			cancel()
 			if err != nil {
 				fmt.Fprintln(os.Stderr, "enclave.design_claim_unavailable")
 			}
 			for i := range jobs {
 				work, stop := context.WithTimeout(ctx, 40*time.Second)
-				if advanceDesign(work, control, p, &jobs[i]) != nil {
+				err := panicguard.ErrInternal
+				panicguard.Step("design_poll", "", func() { err = advanceDesign(work, control, p, &jobs[i]) })
+				if err != nil {
 					fmt.Fprintf(os.Stderr, "enclave.design_reconcile_pending id=%s\n", jobs[i].ID)
 				}
 				stop()

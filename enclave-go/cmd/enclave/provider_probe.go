@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/llm"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/privatemode"
 )
 
@@ -201,6 +202,7 @@ func (r *privatemodeProbeRunner) trigger() {
 func (r *privatemodeProbeRunner) launchProbe(probeCtx context.Context, cancel context.CancelFunc, gen uint64) {
 	go func() {
 		defer cancel()
+		defer panicguard.Catch("provider_probe", "", nil)
 		r.probeFn(probeCtx, r.apiKey, func(result llm.PrivatemodeProbeResult) {
 			if r.state.recordProbe(gen, result) {
 				_ = json.NewEncoder(os.Stderr).Encode(result)

@@ -655,10 +655,10 @@ func TestAuctionGrantT7UnclosedHoldGuardClosesRunWithZeroControlPlaneCalls(t *te
 			"POST /v1/chat/completions HTTP/1.1\r\nAuthorization: Bearer %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s",
 			batchInternalBearer, len(reqBody), reqBody,
 		), nil)}
-		if !recoverPanic(func() {
+		if recoverPanic(func() {
 			serveOne(ctx, conn, auth.New(nil), &fakeStreamingLLM{}, nil, nil, gateway, nil)
 		}) {
-			t.Fatal("expected handler to panic after authorize")
+			t.Fatal("the panic left its request") // also that of the answer which tells of it
 		}
 		outcome := run.Outcome()
 		if !outcome.Authorized || outcome.Settled || !outcome.Failed ||

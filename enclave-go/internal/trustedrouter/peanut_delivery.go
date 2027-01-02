@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/spendlease"
 )
 
@@ -43,6 +44,7 @@ func (a *Authorization) StartPeanutPayment() func() *Authorization {
 	d.once.Do(func() {
 		go func() {
 			defer close(d.done)
+			defer panicguard.Catch("payment", "", nil)
 			d.paid = d.reserve()
 		}()
 	})

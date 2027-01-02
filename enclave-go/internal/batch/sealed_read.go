@@ -281,14 +281,20 @@ func (s *Service) ReadSealed(ctx context.Context, bearer string, headers SealedR
 	if !s.work.enter() {
 		return nil, stoppedAPIError()
 	}
+	handedOver := false
+	defer func() {
+		if !handedOver {
+			s.work.leave()
+		}
+	}()
 	read, apiErr := s.readSealed(ctx, bearer, headers, id)
 	if apiErr != nil {
-		s.work.leave()
 		return nil, apiErr
 	}
 	// The read keeps its admission until it is released, as a prepared read
 	// does: a read made before Stop goes on to its end, and Stop waits for it.
 	read.release = sync.OnceFunc(s.work.leave)
+	handedOver = true
 	return read, nil
 }
 

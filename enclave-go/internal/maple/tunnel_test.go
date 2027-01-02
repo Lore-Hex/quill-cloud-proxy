@@ -9,6 +9,9 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
+
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 )
 
 func TestTunnelRejectsEveryOtherDestination(t *testing.T) {
@@ -77,3 +80,50 @@ func testTunnel(t *testing.T, host string, want uint32) {
 		t.Fatal("cancelled tunnel remained open")
 	}
 }
+
+// The tunnel copies and asks in goroutines of its own: a defect there ends the one
+// connection, on both sides.
+func TestATunnelThatPanicsEndsItsConnectionOnly(t *testing.T) {
+	for _, side := range []string{"to the front", "to the helper"} {
+		t.Run(side, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				helper, conn := net.Pipe()
+				upstream, front := net.Pipe()
+				ended := make(chan struct{})
+				go func() {
+					defer close(ended)
+					defer panicguard.Catch("handler", "", nil)
+					if side == "to the front" {
+						splice(conn, conn, upstream, panickingWriter{})
+					} else {
+						splice(panickingConn{conn}, conn, upstream, upstream)
+					}
+				}()
+				if side == "to the front" {
+					_, _ = helper.Write([]byte("a piece"))
+				} else {
+					_, _ = front.Write([]byte("a piece"))
+				}
+				<-ended
+				for name, end := range map[string]net.Conn{"helper": helper, "front": front} {
+					if _, err := end.Read(make([]byte, 1)); err != io.EOF {
+						t.Errorf("the %s's connection: %v, want it closed", name, err)
+					}
+				}
+			})
+		})
+	}
+	w := httptest.NewRecorder()
+	tunnelHandler(t.Context(), func(uint32) (net.Conn, error) { panic("private-content") }).ServeHTTP(w, httptest.NewRequest(http.MethodConnect, mapleFront, nil))
+	if w.Code != http.StatusBadGateway || strings.Contains(w.Body.String(), "private-content") {
+		t.Fatalf("status=%d body=%q, want no tunnel", w.Code, w.Body)
+	}
+}
+
+type panickingWriter struct{}
+
+func (panickingWriter) Write([]byte) (int, error) { panic("private-content") }
+
+type panickingConn struct{ net.Conn }
+
+func (panickingConn) Write([]byte) (int, error) { panic("private-content") }

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/llm"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 )
 
 const (
@@ -104,9 +105,12 @@ func (c *DecartVideoClient) QueueResolved(
 
 	reader, writer := io.Pipe()
 	multipartWriter := multipart.NewWriter(writer)
-	go writeDecartVideoMultipart(
-		writer, multipartWriter, videoBody, videoType, request, referenceType, referenceBytes,
-	)
+	go func() {
+		defer panicguard.Catch("video_upload", "", func(err error) { _ = writer.CloseWithError(err) })
+		writeDecartVideoMultipart(
+			writer, multipartWriter, videoBody, videoType, request, referenceType, referenceBytes,
+		)
+	}()
 	endpoint := c.baseURL + "/v1/jobs/" + url.PathEscape(request.Model.ReferenceProviderModel)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, reader)
 	if err != nil {

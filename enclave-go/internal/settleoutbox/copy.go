@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 )
 
@@ -96,6 +97,7 @@ func (c *Copy) write(entry Entry) {
 	defer func() { <-w.copying }()
 	defer close(c.done)
 	defer c.drop()
+	defer panicguard.Catch("settle_copy", "", nil)
 	select {
 	case w.slot <- struct{}{}:
 		defer func() { <-w.slot }()
@@ -142,6 +144,7 @@ func (c *Copy) write(entry Entry) {
 // remove deletes the copy, if the store has it. One that it fails to delete is
 // replayed by a sweeper.
 func (c *Copy) remove() {
+	defer panicguard.Catch("settle_copy", "", nil)
 	<-c.done
 	w := c.writer
 	if !c.tried {
