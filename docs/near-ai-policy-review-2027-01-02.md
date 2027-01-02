@@ -1,8 +1,8 @@
 # NEAR GLM worker review, January 2, 2027 (UTC)
 
 This renews the review of the dedicated worker behind the managed
-`z-ai/glm-5.3-flash` route, which would have ended on 2027-01-04 10:15Z. The route
-is working; nothing that the policy checks has changed. Images, compose files,
+`z-ai/glm-5.3-flash` route, which would have ended on 2027-01-04 10:15Z. The
+live service still passes the policy of the last review. Images, compose files,
 encryption and the shared hosts are as in the
 [December 24](near-ai-policy-review-2026-12-24.md) and
 [December 25](near-ai-policy-review-2026-12-25.md) reviews, and the gateway as in
@@ -25,12 +25,14 @@ It names `v0.0.756`, commit `5a6e910a`. The public
 [file at that commit](https://github.com/nearai/cvm-compose-files/blob/5a6e910af719473f4d2b3170defe9dd81fa1c6f7/prod/glm-5.3-flash-vllm-pd2x2.yaml)
 was downloaded again and has the recorded SHA-256. It was reviewed on December 24,
 and it pins the image of each of these three services by digest. The policy already
-lets a repeated stage of this file through, because a stage only pulls images.
+lets a repeated stage of this file through: the file has no build section, so a
+stage of it pulls those images and starts nothing, as the
+[December 25 review](near-ai-policy-review-2026-12-25.md) explains.
 
 The last recorded ups of pair B are among the entries that aged out, so this report
-alone no longer shows them. The two reports are less than seven days apart, so no
-entry made between them can be missing from both: there was no up or down of pair B
-in that time.
+alone no longer shows them. The two reports are less than seven days apart, so an
+entry recorded between them should be in the second one, if the manager's clock is
+right. It records no up or down of pair B in that time.
 
 The entries record requested operations, not their outcomes.
 
@@ -54,6 +56,6 @@ states still apply.
 
 A credential-free SDK verification of the live service at 16:14Z, with the policy
 before this change, accepted the gateway, both dedicated workers and the signed
-catalog, and refused the three shared workers. The same verification with this
-policy is recorded in the pull request. After release, make one managed request and
+catalog, and refused the three shared workers. At 16:15Z the same verification
+with this policy gave the same result. After release, make one managed request and
 check its receipt.

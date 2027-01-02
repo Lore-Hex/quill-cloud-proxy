@@ -161,8 +161,12 @@ func TestOnlyAReviewedStageMayBeRepeated(t *testing.T) {
 			mixed = append(mixed, repeatedStage())
 		}
 	}
+	asAttested := historyDigest(t, mixed)
 	if len(others) != 98 || historyDigest(t, withoutReviewedStages(mixed)) != historyDigest(t, others) {
 		t.Fatalf("%d other entries, not what the filter leaves", len(others))
+	}
+	if historyDigest(t, mixed) != asAttested {
+		t.Fatal("the filter changed the report it was given")
 	}
 	accepts := func(change func(near.ComposeManagerAction)) bool {
 		stage := repeatedStage()
@@ -282,8 +286,8 @@ const attestedDigest = "f7f2168523766b4d0ced8fbeb0e472283958ddc8f8b020b6a381ad50
 
 // The report of January 2 is that of December 28 without the entries of 12-23
 // and 12-25, which had aged out, plus one stage of a reviewed file. The two
-// reports are less than seven days apart, so together they show every entry made
-// in between, and with it the last recorded compose_up of each pair's engines.
+// reports are less than seven days apart, so together they show the last recorded
+// compose_up of each pair's engines.
 func TestReviewsOverlap(t *testing.T) {
 	before, after := attestedActions(t, "2026-12-28", 117), reviewedActions(t)
 	if got := historyDigest(t, before); got != "a0fa388fa5fa9cf458a755878fdd1cb221f3b2be914da7fd7633b004485a6503" {
