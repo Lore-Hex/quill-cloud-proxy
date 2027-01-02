@@ -142,19 +142,7 @@ func (c *responseStatsConn) Write(p []byte) (int, error) {
 	if err == nil && n != len(wireBytes) {
 		err = io.ErrShortWrite
 	}
-	c.mu.Lock()
-	if c.status == 0 {
-		c.status = parseHTTPStatus(p)
-	}
-	c.responseBytes += n
-	if c.shadow != nil && c.shadowContent.Feed(wireBytes[:n]) {
-		c.shadow.Content(true)
-	}
-	if err != nil {
-		c.keepAlive = false
-		c.reusable = false
-	}
-	c.mu.Unlock()
+	c.wrote(p, wireBytes, n, err)
 	if injectedHeaderBytes == 0 {
 		return n, err
 	}
@@ -173,6 +161,24 @@ func (c *responseStatsConn) Write(p []byte) (int, error) {
 		callerBytes = len(p)
 	}
 	return callerBytes, err
+}
+
+// wrote notes that n bytes of wireBytes went out, which are p with the headers put into
+// it. The end of a request takes the same lock, also after a panic here.
+func (c *responseStatsConn) wrote(p, wireBytes []byte, n int, err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.status == 0 {
+		c.status = parseHTTPStatus(p)
+	}
+	c.responseBytes += n
+	if c.shadow != nil && c.shadowContent.Feed(wireBytes[:n]) {
+		c.shadow.Content(true)
+	}
+	if err != nil {
+		c.keepAlive = false
+		c.reusable = false
+	}
 }
 
 // errContinueNotSent ends a request whose client could not be told to send its

@@ -713,10 +713,10 @@ func waitForTXTPropagation(ctx context.Context, name, expected string) error {
 	deadline := time.Now().Add(5 * time.Minute)
 	resolver := &net.Resolver{
 		PreferGo: true,
-		Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+		Dial: panicguard.Dial(func(ctx context.Context, network, address string) (net.Conn, error) {
 			d := &net.Dialer{Timeout: 5 * time.Second}
 			return d.DialContext(ctx, "udp", "1.1.1.1:53")
-		},
+		}),
 	}
 	for time.Now().Before(deadline) {
 		select {

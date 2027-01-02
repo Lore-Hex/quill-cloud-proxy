@@ -23,6 +23,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
 )
 
@@ -112,7 +113,7 @@ func localClientForPort(cert *x509.Certificate, port int) *http.Client {
 	dialAddr := "127.0.0.1:" + strconv.Itoa(port)
 	transport := &http.Transport{
 		TLSClientConfig: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS13},
-		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+		DialContext: panicguard.Dial(func(ctx context.Context, network, address string) (net.Conn, error) {
 			if address != proxyAuthority {
 				return nil, errors.New("privatemode: unexpected local authority")
 			}
@@ -120,7 +121,7 @@ func localClientForPort(cert *x509.Certificate, port int) *http.Client {
 				return nil, errors.New("privatemode: unexpected local port")
 			}
 			return (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "tcp", dialAddr)
-		},
+		}),
 		TLSHandshakeTimeout:   5 * time.Second,
 		ResponseHeaderTimeout: 180 * time.Second,
 		IdleConnTimeout:       90 * time.Second,

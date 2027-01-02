@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/upstreamcert"
 )
 
@@ -26,7 +27,7 @@ func providerClientWithTLS(timeout time.Duration, tlsConfig *tls.Config, dial fu
 	registry := &upstreamcert.Registry{}
 	transport := &http.Transport{
 		Proxy:                 nil,
-		DialContext:           dial,
+		DialContext:           panicguard.Dial(dial),
 		DialTLSContext:        registry.DialTLSContext(dial, tlsConfig, 10*time.Second),
 		TLSClientConfig:       tlsConfig,
 		ForceAttemptHTTP2:     true,

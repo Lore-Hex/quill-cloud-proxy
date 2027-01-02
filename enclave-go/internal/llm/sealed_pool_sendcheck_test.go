@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/maple"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
@@ -1209,7 +1210,15 @@ func TestFetchOncePanics(t *testing.T) {
 			t.Errorf("after the panic: %v with %d fetches, want a new one", err, fetches)
 		}
 	})
+	before := func(context.Context) (any, error) { return nil, errors.New("there was a fetch") }
+	if _, err := fetchOnce(valuePanics{t.Context()}, new(singleflight.Group), "key", before); !panicguard.Is(err) {
+		t.Errorf("a panic before the fetch: %v", err)
+	}
 }
+
+type valuePanics struct{ context.Context }
+
+func (valuePanics) Value(any) any { panic("a value of the panic") }
 
 // TestFetchOnceForACanceledInvocation: when the one that fetches is canceled
 // together with one that waits, each ends with its own cancellation, and there

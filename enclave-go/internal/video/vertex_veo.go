@@ -296,7 +296,7 @@ func vertexInlineImage(raw string) (map[string]any, error) {
 	return map[string]any{"bytesBase64Encoded": inline["data"], "mimeType": inline["mimeType"]}, nil
 }
 
-func (c *VertexVeoClient) Retrieve(ctx context.Context, _ string, queueID string) (*PollResult, error) {
+func (c *VertexVeoClient) Retrieve(ctx context.Context, _ string, queueID string) (result *PollResult, err error) {
 	name := strings.TrimSpace(queueID)
 	model, ok := c.operationModel(name)
 	if !ok {
@@ -307,11 +307,12 @@ func (c *VertexVeoClient) Retrieve(ctx context.Context, _ string, queueID string
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
-	result, err := c.retrieve(ctx, model, name)
-	if result == nil || result.Body == nil {
-		<-vertexVeoInlineSlots
-	}
-	return result, err
+	defer func() {
+		if result == nil || result.Body == nil {
+			<-vertexVeoInlineSlots
+		}
+	}()
+	return c.retrieve(ctx, model, name)
 }
 
 func (c *VertexVeoClient) retrieve(ctx context.Context, model, name string) (*PollResult, error) {

@@ -185,6 +185,28 @@ func testClient(endpoints string) *Client {
 // by convention. This exercises the real dialer rather than a stub.
 const unreachable = "http://127.0.0.1:1"
 
+// Whichever of its two dialers a transport asks, one that fails or panics has sent nothing.
+func TestBothDialersAreTagged(t *testing.T) {
+	for name, dial := range map[string]dialer{
+		"fails":  func(context.Context, string, string) (net.Conn, error) { return nil, errors.New("connection refused") },
+		"panics": func(context.Context, string, string) (net.Conn, error) { panic("a defect") },
+	} {
+		client := &http.Client{Transport: markDialFailures(&http.Transport{DialContext: dial, DialTLSContext: dial})}
+		for _, url := range []string{"http://a.example", "https://a.example"} {
+			if _, err := client.Get(url); !isDialFailure(err) {
+				t.Errorf("%s %s: err=%v, want a dial failure", name, url, err)
+			}
+		}
+	}
+	near, far := net.Pipe()
+	defer near.Close()
+	defer far.Close()
+	transport := markDialFailures(&http.Transport{DialTLSContext: func(context.Context, string, string) (net.Conn, error) { return near, nil }})
+	if conn, err := transport.DialTLSContext(t.Context(), "tcp", "a.example:443"); conn != near || err != nil {
+		t.Errorf("a dial became %v, %v", conn, err)
+	}
+}
+
 func TestFallsThroughWhenThePrimaryCannotBeDialled(t *testing.T) {
 	var hits int32
 	secondary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

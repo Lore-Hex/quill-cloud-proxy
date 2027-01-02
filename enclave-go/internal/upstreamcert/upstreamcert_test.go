@@ -9,6 +9,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
@@ -18,6 +19,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -79,6 +82,27 @@ func TestDialTLSContextRecordsAndRemovesPeerLeaf(t *testing.T) {
 	}
 	if got, ok := registry.Lookup(conn); ok {
 		t.Fatalf("closed connection remained registered as %q", got)
+	}
+}
+
+// The checks of a handshake run where http.Transport dials: on a goroutine of its own.
+func TestAHandshakeThatPanicsHasFailed(t *testing.T) {
+	certificate, leaf := newTestCertificate(t, 1)
+	roots := x509.NewCertPool()
+	roots.AddCert(leaf)
+	near, far := net.Pipe()
+	defer near.Close()
+	defer far.Close()
+	go func() {
+		_ = tls.Server(far, &tls.Config{Certificates: []tls.Certificate{certificate}, MinVersion: tls.VersionTLS13}).Handshake()
+	}()
+	conn, err := new(Registry).DialTLSContext(
+		func(context.Context, string, string) (net.Conn, error) { return near, nil },
+		&tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS13, VerifyConnection: func(tls.ConnectionState) error { panic("a defect") }},
+		time.Minute,
+	)(t.Context(), "tcp", "example.com:443")
+	if conn != nil || !errors.Is(err, panicguard.ErrInternal) {
+		t.Fatalf("conn=%v err=%v", conn, err)
 	}
 }
 

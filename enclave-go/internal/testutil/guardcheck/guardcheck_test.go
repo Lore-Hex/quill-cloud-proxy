@@ -21,6 +21,25 @@ func defers() { go func() { defer end(work()); defer panicguard.Catch("a", "", n
 func argues() { go func() { defer panicguard.Catch("a", id(), nil) }() }
 func timer() { time.AfterFunc(d, func() { work() }) }
 func other() { go func() { defer recovery.Catch("a", "", nil) }() }
+func shared() { group.DoChan("a", func() (any, error) { return work() }) }
+func sharesGuarded() { group.DoChan("a", func() (v any, err error) { defer panicguard.Catch("a", "", nil); return work() }) }
+var (
+	nothing = 1
+	held = &http.Transport{DialContext: dial}
+)
+func dials() { _ = &http.Transport{DialTLSContext: func() { work() }} }
+func dialsLater() { transport.DialContext = dial }
+func dialsNames() { resolver.Dial = dial }
+func dialsOld() { transport.DialTLS = dial }
+func dialsOneOfTwo() { transport.DialContext, err = dialer() }
+func checks() { config.VerifyConnection = work }
+func checksOne() { config.VerifyPeerCertificate = work }
+func dialsGuarded() {
+	_ = &http.Transport{DialContext: panicguard.Dial(dial), DialTLSContext: registry.DialTLSContext(dial, nil, 0)}
+	transport.DialTLSContext = panicguard.Dial(dial)
+}
+func dialsPlainly() { _ = &http.Transport{DialContext: (&net.Dialer{}).DialContext} }
+func dialsOther() { _ = &http.Transport{DialContext: recovery.Dial(dial)} }
 `
 	for name, text := range map[string]string{"p.go": source, "p_test.go": "package p\nfunc inATest() { go work() }\n"} {
 		if err := os.WriteFile(filepath.Join(folder, name), []byte(text), 0o600); err != nil {
@@ -31,7 +50,7 @@ func other() { go func() { defer recovery.Catch("a", "", nil) }() }
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"T.named", "late", "declares", "defers", "argues", "timer", "other"} {
+	for _, name := range []string{"T.named", "late", "declares", "defers", "argues", "timer", "other", "shared", "held", "dials", "dialsLater", "dialsNames", "dialsOld", "dialsOneOfTwo", "checks", "checksOne", "dialsPlainly", "dialsOther"} {
 		if len(got[name]) != 1 {
 			t.Errorf("%s: %v", name, got[name])
 		}

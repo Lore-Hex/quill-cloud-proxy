@@ -201,6 +201,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/pqtransport"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
@@ -1536,7 +1537,7 @@ func unixSocketHTTPClient(socket string) *http.Client {
 	return &http.Client{
 		Timeout: 5 * time.Second,
 		Transport: &http.Transport{
-			DialContext:           dialer,
+			DialContext:           panicguard.Dial(dialer),
 			DisableKeepAlives:     true,
 			ResponseHeaderTimeout: 3 * time.Second,
 		},
@@ -1946,7 +1947,7 @@ func newAttestedRoundTripperWithResolver(
 func buildPinnedTransport(fp string, strict bool) *http.Transport {
 	return &http.Transport{
 		Proxy:          nil,
-		DialTLSContext: pinnedTLSDial(fp, strict),
+		DialTLSContext: panicguard.Dial(pinnedTLSDial(fp, strict)),
 		// Keep pinned Tinfoil connections strictly HTTP/1 so each request owns
 		// its connection exclusively and GotConn can abort an expired send by
 		// closing that connection without disturbing concurrent traffic.

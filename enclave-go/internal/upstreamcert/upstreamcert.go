@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
 )
 
@@ -224,14 +225,14 @@ func (r *Registry) DialTLSContext(
 		}
 		return tlsConn, nil
 	}
-	return func(ctx context.Context, network, address string) (net.Conn, error) {
+	return panicguard.Dial(func(ctx context.Context, network, address string) (net.Conn, error) {
 		conn, err := dialTLS(ctx, network, address)
 		var timeout net.Error
 		if err == nil || ctx.Err() != nil || !errors.As(err, &timeout) || !timeout.Timeout() {
 			return conn, err
 		}
 		return dialTLS(ctx, network, address)
-	}
+	})
 }
 
 // SetupError exposes a fixed phase without logging URLs, credentials, or

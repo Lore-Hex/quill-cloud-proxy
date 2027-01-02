@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/llm"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 )
 
 // openRemoteVideo resolves and dials the caller-supplied host itself so DNS
@@ -26,7 +27,7 @@ func (c *DecartVideoClient) openRemoteVideo(
 	declaredDurationSeconds int,
 ) (io.ReadCloser, string, error) {
 	transport := &http.Transport{
-		DialContext:           safeVideoDialContext,
+		DialContext:           panicguard.Dial(safeVideoDialContext),
 		DisableCompression:    true,
 		ForceAttemptHTTP2:     true,
 		TLSHandshakeTimeout:   10 * time.Second,

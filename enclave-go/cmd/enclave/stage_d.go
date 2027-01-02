@@ -474,11 +474,14 @@ func halfUpPerMillion(tokens int, rate int64) int64 {
 	return (int64(tokens)*rate + 500_000) / 1_000_000
 }
 
-func (c *stageDController) terminalUsage(terminal adapter.StreamTerminal, requestID, routeType, selectedModel string, req *types.OpenAIChatRequest, firstTokenSeconds float64) trustedrouter.Usage {
+func (c *stageDController) metered(req *types.OpenAIChatRequest) (input, output, reasoning int, heartbeatLost bool, reservedOutput int) {
 	c.mu.Lock()
-	meteredInput, meteredOutput, meteredReasoning := c.meter.promptTokens, c.meter.outputTokens(), c.meter.reasoningTokens()
-	heartbeatLost, reservedOutput := c.heartbeatLost, c.reservedOutputTokensLocked(req)
-	c.mu.Unlock()
+	defer c.mu.Unlock()
+	return c.meter.promptTokens, c.meter.outputTokens(), c.meter.reasoningTokens(), c.heartbeatLost, c.reservedOutputTokensLocked(req)
+}
+
+func (c *stageDController) terminalUsage(terminal adapter.StreamTerminal, requestID, routeType, selectedModel string, req *types.OpenAIChatRequest, firstTokenSeconds float64) trustedrouter.Usage {
+	meteredInput, meteredOutput, meteredReasoning, heartbeatLost, reservedOutput := c.metered(req)
 	input, output, estimated := meteredInput, meteredOutput, true
 	providerExact := terminal.Result.Usage != nil && terminal.Result.Usage.OutputTokens > 0
 	if terminal.Result.Usage != nil && terminal.Result.Usage.InputTokens > 0 && terminal.Result.Usage.OutputTokens == 0 && llm.InputOnlyModel(selectedModel) {
