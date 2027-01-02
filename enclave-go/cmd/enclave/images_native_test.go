@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,6 +19,8 @@ import (
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/auth"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/imagegen"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/pictureroom"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/testutil/slowpicture"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 )
 
@@ -341,6 +344,91 @@ func TestRefusedImageIsTheCallersErrorAndRefunded(t *testing.T) {
 			t.Errorf("refunds = %#v", refunds)
 		}
 		if got := out.String(); !strings.HasPrefix(got, "HTTP/1.1 400 ") || !strings.Contains(got, "refused this request under its content rules") || strings.Contains(got, "private") {
+			t.Errorf("answer = %s", got)
+		}
+	})
+}
+
+func TestARefusedPictureToEditIsTheCallersErrorAndRefunded(t *testing.T) {
+	previous := imageProviderGateway
+	defer func() { imageProviderGateway = previous }()
+	imageProviderGateway = imagegen.NewRegistry(imagegen.ProviderKeys{Decart: "one", Tencent: "two"}, &http.Client{Transport: imageRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		t.Errorf("the provider was asked: %s", req.URL)
+		return nil, errors.New("no")
+	})})
+	picture := base64.StdEncoding.EncodeToString(slowpicture.JPEG(8, 8, pictureroom.MaxScans+1))
+	for _, c := range []struct{ provider, native, size, held string }{
+		{"decart", "lucy-image-2", `"resolution":"480p"`, "10550"},
+		{"tencent", "hidream-image-o1-1.5-edit", `"aspect_ratio":"1:1"`, "900000"},
+	} {
+		t.Run(c.provider, func(t *testing.T) {
+			model := c.provider + "/" + c.native
+			endpoint := `"model":"` + model + `","upstream_model":"` + c.native + `","endpoint_id":"` + model + "@" + c.provider + `/prepaid","provider":"` + c.provider + `","usage_type":"Credits"`
+			var refunds []map[string]any
+			control := &http.Client{Transport: imageRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+				answer := `{"data":{"authorization_id":"auth_edit","workspace_id":"ws_image","api_key_hash":"hash_image",` + endpoint + `,"additional_cost_reservation_microdollars":` + c.held + `,"route_candidates":[{` + endpoint + `}]}}`
+				switch req.URL.Path {
+				case "/internal/gateway/authorize":
+				case "/internal/gateway/refund":
+					var refund map[string]any
+					if err := json.NewDecoder(req.Body).Decode(&refund); err != nil {
+						t.Error(err)
+					}
+					refunds = append(refunds, refund)
+					answer = `{"data":{"settled":true,"finalization_outcome":"refunded"}}`
+				default:
+					t.Errorf("unexpected %s %s", req.Method, req.URL)
+				}
+				return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(answer))}, nil
+			})}
+			var out bytes.Buffer
+			serveImages(t.Context(), &out, &imageTestLLM{}, []byte(`{"model":"`+model+`","prompt":"make it blue",`+c.size+`,"input_references":[{"type":"image_url","image_url":{"url":"data:image/jpeg;base64,`+picture+`"}}]}`),
+				trustedrouter.New("http://127.0.0.1:1", "internal", control), "smoke", nil, "edit-one", requestAttributionHeaders{}, "req")
+			if len(refunds) != 1 || refunds[0]["error_type"] != "client_error" || refunds[0]["error_status"] != float64(400) {
+				t.Errorf("refunds = %#v", refunds)
+			}
+			if got := out.String(); !strings.HasPrefix(got, "HTTP/1.1 400 ") || !strings.Contains(got, `"source":"router"`) || !strings.Contains(got, "invalid image input") {
+				t.Errorf("answer = %s", got)
+			}
+		})
+	}
+}
+
+// The same picture from a provider is the provider's failure.
+func TestARefusedPictureFromAProviderIsNotTheCallersError(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) { // which asks for the job again and again
+		answer := func(body string) (*http.Response, error) {
+			return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(body))}, nil
+		}
+		previous := imageProviderGateway
+		defer func() { imageProviderGateway = previous }()
+		imageProviderGateway = imagegen.NewRegistry(imagegen.ProviderKeys{Krea: "one"}, &http.Client{Transport: imageRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.Method == http.MethodPost {
+				return answer(`{"job_id":"job-one","status":"queued"}`)
+			}
+			picture := base64.StdEncoding.EncodeToString(slowpicture.JPEG(8, 8, pictureroom.MaxScans+1))
+			return answer(`{"job_id":"job-one","status":"completed","result":{"urls":[{"type":"model","url":"data:image/jpeg;base64,` + picture + `"}]}}`)
+		})})
+		const endpoint = `"model":"krea/krea-2-medium","upstream_model":"krea/krea-2/medium","endpoint_id":"krea/krea-2-medium@krea/prepaid","provider":"krea","usage_type":"Credits"`
+		var refunds []map[string]any
+		control := &http.Client{Transport: imageRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Path != "/internal/gateway/refund" {
+				return answer(`{"data":{"authorization_id":"auth_krea","workspace_id":"ws_image","api_key_hash":"hash_image",` + endpoint + `,"additional_cost_reservation_microdollars":31650,"route_candidates":[{` + endpoint + `}]}}`)
+			}
+			var refund map[string]any
+			if err := json.NewDecoder(req.Body).Decode(&refund); err != nil {
+				t.Error(err)
+			}
+			refunds = append(refunds, refund)
+			return answer(`{"data":{"settled":true,"finalization_outcome":"refunded"}}`)
+		})}
+		var out bytes.Buffer
+		serveImages(t.Context(), &out, &imageTestLLM{}, []byte(`{"model":"krea/krea-2-medium","prompt":"cat"}`),
+			trustedrouter.New("http://127.0.0.1:1", "internal", control), "smoke", nil, "krea-one", requestAttributionHeaders{}, "req")
+		if len(refunds) != 1 || refunds[0]["error_type"] != "image_provider_error" || refunds[0]["error_status"] != float64(502) {
+			t.Errorf("refunds = %#v", refunds)
+		}
+		if got := out.String(); !strings.HasPrefix(got, "HTTP/1.1 502 ") || !strings.Contains(got, `"source":"provider"`) {
 			t.Errorf("answer = %s", got)
 		}
 	})

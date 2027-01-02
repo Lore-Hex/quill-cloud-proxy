@@ -21,6 +21,7 @@ import (
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/llm"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/orderedkey"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/pictureroom"
 	_ "golang.org/x/image/webp"
 )
 
@@ -107,6 +108,12 @@ const (
 func (e *ProviderError) Error() string {
 	return fmt.Sprintf("image provider returned HTTP %d: %s", e.StatusCode, e.Message)
 }
+
+// InputError is why a picture that the customer sent could not be taken. The
+// provider was not asked.
+type InputError struct{ error }
+
+func (e *InputError) Unwrap() error { return e.error }
 
 func NewRegistry(keys ProviderKeys, client *http.Client) *Registry {
 	if client == nil {
@@ -710,12 +717,13 @@ func (r *Registry) generateDecart(
 	resolved *ResolvedRequest,
 	key, idempotencyKey string,
 ) (*Result, error) {
+	ctx = llm.CountingImages(ctx)
 	var body bytes.Buffer
 	writer := multipart.NewWriter(&body)
 	for index, reference := range resolved.Request.InputReferences {
 		mediaType, imageBytes, err := llm.LoadNormalizedImage(ctx, reference.ImageURL.URL)
 		if err != nil {
-			return nil, err
+			return nil, &InputError{err}
 		}
 		field := "data"
 		if index == 1 {
@@ -1253,6 +1261,10 @@ func ValidateImage(encoded, requestedFormat string) (*GeneratedImage, error) {
 		config.Width > maxGeneratedPixels/config.Height {
 		return nil, fmt.Errorf("image provider image dimensions exceed the output limit")
 	}
+	if pictureroom.TooManyScans(raw) {
+		return nil, fmt.Errorf("image provider image has too many scans")
+	}
+	defer pictureroom.Hold(config.Width, config.Height)()
 	if _, decodedFormat, err := image.Decode(bytes.NewReader(raw)); err != nil || decodedFormat != format {
 		return nil, fmt.Errorf("image provider returned invalid image bytes")
 	}

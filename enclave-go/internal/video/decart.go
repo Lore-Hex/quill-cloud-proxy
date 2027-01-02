@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
@@ -93,6 +94,10 @@ func (c *DecartVideoClient) QueueResolved(
 		var err error
 		referenceType, referenceBytes, err = llm.LoadNormalizedImage(ctx, request.ReferenceImages[0])
 		if err != nil {
+			var refused interface{ ClientInputMessage() string }
+			if errors.As(err, &refused) {
+				return nil, &InputError{Message: refused.ClientInputMessage()}
+			}
 			return nil, fmt.Errorf("decart video reference image: %w", err)
 		}
 	}
