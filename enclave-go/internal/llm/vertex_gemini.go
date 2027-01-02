@@ -180,6 +180,7 @@ func prepareGemini(
 		}
 		req = &copy
 	}
+	ctx = CountingImages(ctx)
 	contents := make([]map[string]any, 0, len(req.Messages))
 	systemParts := make([]map[string]any, 0, 1)
 	toolNameByID := map[string]string{}

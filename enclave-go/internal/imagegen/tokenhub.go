@@ -83,7 +83,7 @@ func (p tokenHubImage) post(ctx context.Context, r *ResolvedRequest) (*http.Requ
 		}
 		_, data, err := llm.LoadNormalizedImage(ctx, r.Request.InputReferences[0].ImageURL.URL)
 		if err != nil {
-			return nil, errors.New("invalid source image")
+			return nil, &InputError{err}
 		}
 		writer := multipart.NewWriter(&body)
 		for field, val := range map[string]string{"model": n, "prompt": prompt, "size": "2048x2048"} {

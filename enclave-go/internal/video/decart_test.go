@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net/http"
 	"reflect"
@@ -228,6 +229,25 @@ func TestDecartMalformedInputIsNotRetryableProviderFailure(t *testing.T) {
 	var inputErr *InputError
 	if !AsInputError(err, &inputErr) || IsRetryableProviderError(err) {
 		t.Fatalf("error=%T %v must be a non-retryable input error", err, err)
+	}
+}
+
+func TestDecartIsNotAskedWithAPictureThatIsRefused(t *testing.T) {
+	request := resolvedVideoRequest(t, CreateRequest{
+		Model: "decart/lucy-2.5", Prompt: "turn the car red", Duration: 5,
+		InputReferences: []InputReference{{
+			Type: "video", URL: "data:video/mp4;base64," + base64.StdEncoding.EncodeToString(testMP4(5_000, 1_000, false)),
+		}},
+	})
+	request.ReferenceImages = []string{"data:image/png;base64,AAAA"}
+	client := NewDecartVideoClient("decart-secret", &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		t.Errorf("it was asked: %s", req.URL)
+		return nil, errors.New("no")
+	})})
+	_, err := client.QueueResolved(t.Context(), request)
+	var refused *InputError
+	if !errors.As(err, &refused) || refused.Message != "invalid image input" {
+		t.Fatalf("got %T %v", err, err)
 	}
 }
 

@@ -23,6 +23,7 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/byokcache"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/imagegen"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/llm"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/pictureroom"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 )
@@ -100,6 +101,10 @@ func parseGeneratedImage(text string) (*generatedImage, error) {
 	// Bound dimensions first, then decode the full payload so corrupt pixel data,
 	// missing terminal markers, and checksum failures remain all-or-nothing
 	// provider failures.
+	if pictureroom.TooManyScans(raw) {
+		return nil, fmt.Errorf("provider image has too many scans")
+	}
+	defer pictureroom.Hold(config.Width, config.Height)()
 	if _, decodedFormat, decodeErr := image.Decode(bytes.NewReader(raw)); decodeErr != nil || decodedFormat != format {
 		return nil, fmt.Errorf("provider returned invalid image bytes")
 	}
@@ -360,6 +365,14 @@ func serveNativeImageAuthorized(
 	result, err := imageProviderGateway.Generate(
 		ctx, nativeRequest, option.ProviderAPIKey, idempotencyKey,
 	)
+	var inputErr *imagegen.InputError
+	if errors.As(err, &inputErr) {
+		status, message := upstreamErrorResponse(err)
+		refundImageGeneration(ctx, trGateway, authorization, status, failureReason(err), started, req.Metadata)
+		fmt.Fprintf(os.Stderr, "enclave.images_native_failed model=%q provider=%q err=%v\n", req.Model, option.Provider, errorClass(err))
+		writeClassifiedOpenAIError(conn, status, message, err)
+		return
+	}
 	if err != nil {
 		var providerErr *imagegen.ProviderError
 		if option.Provider == "fal" && strings.EqualFold(option.UsageType, "Credits") && option.ProviderAPIKey == "" &&

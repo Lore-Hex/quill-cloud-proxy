@@ -348,8 +348,13 @@ func (s *videoService) serveCreate(ctx context.Context, conn io.Writer, body []b
 			writeVideoJobResponse(conn, http.StatusAccepted, stored)
 			return
 		}
-		_ = s.control.Refund(ctx, auth, videoErrorStatus(err), "video_provider_error", 0.001, nil)
-		_, _ = s.control.UpdateVideoJob(ctx, stored, "failed", "", "FAILED", "", "provider_error", 5)
+		refunded, failed := "video_provider_error", "provider_error"
+		var inputErr *video.InputError
+		if errors.As(err, &inputErr) { // the customer's to change, and no provider's fault
+			refunded, failed = "client_error", "client_error"
+		}
+		_ = s.control.Refund(ctx, auth, videoErrorStatus(err), refunded, 0.001, nil)
+		_, _ = s.control.UpdateVideoJob(ctx, stored, "failed", "", "FAILED", "", failed, 5)
 		writeVideoProviderError(conn, err, "video provider rejected the job")
 		return
 	}
