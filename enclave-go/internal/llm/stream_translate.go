@@ -93,7 +93,7 @@ const (
 	standardChatStream chatStreamPolicy = iota
 	strictChatStream
 	mapleToolStream
-	ouFunctionStream
+	managedFunctionStream
 )
 
 const relicNative = "relic-y2k-20b-chat"
@@ -125,7 +125,7 @@ func translateChatStreamWithLines(r io.Reader, w io.Writer, provider string, pol
 		// The serving checkpoint is returned on every chunk, including usage.
 		expectedModel = relicNative + "/lc7chat-s3r400-step425"
 	}
-	edition := openEditionProvider(normalized)
+	edition := openEditionProvider(normalized) || policy == managedFunctionStream
 	if edition {
 		if !managedTextID(normalized, native) {
 			return invalid()
@@ -378,7 +378,7 @@ func translateChatStreamWithLines(r io.Reader, w io.Writer, provider string, pol
 			continue
 		}
 		choice := chunk.Choices[0]
-		if managedTextProvider(provider) && expectedModel != "" && policy != ouFunctionStream && len(choice.Delta.ToolCalls) != 0 {
+		if managedTextProvider(provider) && policy != managedFunctionStream && len(choice.Delta.ToolCalls) != 0 {
 			return invalid()
 		}
 		content, contentReasoning, err := openAIStreamContent(choice.Delta.Content)
@@ -523,7 +523,7 @@ func translateChatStreamWithLines(r io.Reader, w io.Writer, provider string, pol
 	// Only upgrade a validated call after authenticated EOF.
 	// AI Studio finishes every call that way. Nothing else counts there: not a
 	// stream that was cut off, nor a reason that we don't know.
-	if (policy == mapleToolStream || policy == ouFunctionStream || (studio && finishReason == "stop")) && stopReason == "end_turn" && len(toolCalls) > 0 {
+	if (policy == mapleToolStream || policy == managedFunctionStream || (studio && finishReason == "stop")) && stopReason == "end_turn" && len(toolCalls) > 0 {
 		stopReason = "tool_use"
 	}
 	if provider == "tencent" && (!sawDone || !sawFinish || usage == nil || usage.PromptTokens <= 0 || usage.CompletionTokens < 0) {

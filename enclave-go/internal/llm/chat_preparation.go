@@ -69,7 +69,7 @@ func PrepareChatRequest(provider, upstreamModel string, req *qtypes.OpenAIChatRe
 		}
 		reqBody.Routing = &ouRouting{Only: []string{host}, AllowFallbacks: false}
 	}
-	functionEdition := ouFunctionEdition(provider, model, upstreamID)
+	functionEdition := managedFunctionEdition(provider, model, upstreamID)
 	if managedTextProvider(provider) {
 		// Only the default text tariff is metered. No paid search or priority.
 		if req == nil || (req.ServiceTier != "" && req.ServiceTier != "default" && req.ServiceTier != "auto") ||
@@ -77,8 +77,13 @@ func PrepareChatRequest(provider, upstreamModel string, req *qtypes.OpenAIChatRe
 			return PreparedChatRequest{}, &upstreamHTTPError{status: http.StatusBadRequest, body: "This route supports default text chat only"}
 		}
 		if functionEdition {
-			if err := validateFunctionToolsOnly("OpenUncensored", req, reqBody.Tools); err != nil {
+			if err := validateFunctionToolsOnly(provider, req, reqBody.Tools); err != nil {
 				return PreparedChatRequest{}, err
+			}
+			// GLM can report multiple upstream attempts for named calls
+			// without this additional filter. Still require the exact receipt.
+			if provider == "openuncensored" && upstreamID == "glm-5.3-flash-uncensored" && len(reqBody.Tools) != 0 {
+				reqBody.Routing.Compliance = []string{"zdr"}
 			}
 		}
 		reqBody.ServiceTier = ""
@@ -272,7 +277,7 @@ func defaultTextWire(value any, native string, allowFunctions bool) bool {
 	}
 	if wire["tools"] != nil {
 		tools, ok := wire["tools"].([]any)
-		if !allowFunctions || !ok || validateFunctionToolsOnly("OpenUncensored", nil, tools) != nil {
+		if !allowFunctions || !ok || validateFunctionToolsOnly("Managed chat", nil, tools) != nil {
 			return false
 		}
 	}
