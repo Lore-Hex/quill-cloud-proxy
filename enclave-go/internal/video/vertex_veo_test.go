@@ -265,6 +265,20 @@ func TestVertexVeoOversizedResultIsPermanentAndReleasesSlot(t *testing.T) {
 	}
 }
 
+func TestVertexVeoPanicReleasesSlot(t *testing.T) {
+	client := NewVertexVeoClientAt("proj", "us-central1", "https://vertex.test", staticToken, &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		panic("a defect")
+	})})
+	func() {
+		defer func() { _ = recover() }()
+		_, err := client.Retrieve(context.Background(), "", vertexTestOperation)
+		t.Errorf("err=%v, want a panic", err)
+	}()
+	if len(vertexVeoInlineSlots) != 0 {
+		t.Fatal("a panic kept an inline slot")
+	}
+}
+
 func TestVertexVeoInlineBodyHoldsSlotUntilClosed(t *testing.T) {
 	client := NewVertexVeoClientAt("proj", "us-central1", "https://vertex.test", staticToken, &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
 		return response(200, "application/json", `{"done":true,"response":{"videos":[{"bytesBase64Encoded":"bXA0","mimeType":"video/mp4"}]}}`), nil

@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 )
 
 // Ordered control-plane endpoints, and the rule for when moving to the next one
@@ -50,22 +52,34 @@ type dialFailure struct{ err error }
 func (e *dialFailure) Error() string { return "dial: " + e.err.Error() }
 func (e *dialFailure) Unwrap() error { return e.err }
 
-// markDialFailures wraps a transport's DialContext so failures it produces are
-// identifiable later. Applied by every newControlPlaneHTTPClient variant.
+// markDialFailures wraps a transport's dialers so failures they produce are
+// identifiable later. Applied by every newControlPlaneHTTPClient variant. On AWS
+// an https dial goes through DialTLSContext, and its handshake comes before any
+// request byte too.
 func markDialFailures(t *http.Transport) *http.Transport {
 	inner := t.DialContext
 	if inner == nil {
 		d := &net.Dialer{}
 		inner = d.DialContext
 	}
-	t.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-		conn, err := inner(ctx, network, addr)
+	t.DialContext = markedDial(inner)
+	if t.DialTLSContext != nil {
+		t.DialTLSContext = markedDial(t.DialTLSContext)
+	}
+	return t
+}
+
+type dialer = func(ctx context.Context, network, addr string) (net.Conn, error)
+
+func markedDial(dial dialer) dialer {
+	dial = panicguard.Dial(dial) // one that panics has sent nothing either
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := dial(ctx, network, addr)
 		if err != nil {
 			return nil, &dialFailure{err: err}
 		}
 		return conn, nil
 	}
-	return t
 }
 
 // isDialFailure reports whether err was produced by the dialer, and therefore
@@ -73,7 +87,8 @@ func markDialFailures(t *http.Transport) *http.Transport {
 //
 // A cancelled or expired caller context is deliberately excluded even when it
 // surfaces through the dialer: the caller is giving up, and trying another
-// endpoint would ignore that.
+// endpoint would ignore that. The time limit that a TLS dialer sets for its own
+// handshake looks the same here, and is excluded with it.
 func isDialFailure(err error) bool {
 	if err == nil {
 		return false

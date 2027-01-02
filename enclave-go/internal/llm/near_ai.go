@@ -21,6 +21,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
 	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 )
@@ -356,7 +357,7 @@ func newNearAISingleConnection(domain string) (*nearAISingleConnection, *http.Cl
 		ResponseHeaderTimeout: 3 * time.Minute,
 		TLSNextProto:          map[string]func(string, *tls.Conn) http.RoundTripper{},
 	}
-	connection.transport.DialTLSContext = connection.dialTLS
+	connection.transport.DialTLSContext = panicguard.Dial(connection.dialTLS)
 	connection.checked = sendcheck.NewTransport(connection.transport)
 	httpc := &http.Client{
 		Transport: &pinnedProviderEgressTransport{base: connection.checked, host: domain},

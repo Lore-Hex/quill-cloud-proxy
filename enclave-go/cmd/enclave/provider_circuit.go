@@ -693,39 +693,43 @@ func (r *providerCircuitRegistry) FastFail(key string, demand providerRouteDeman
 	if r == nil || key == "" {
 		return 0, false
 	}
+	wait, refused := r.rememberedWait(key, demand)
+	if refused {
+		r.fastFails.Add(1)
+	}
+	return wait, refused
+}
+
+// rememberedWait is what FastFail finds. Every request takes this lock, so a panic has to
+// give it back.
+func (r *providerCircuitRegistry) rememberedWait(key string, demand providerRouteDemand) (time.Duration, bool) {
 	r.mu.Lock()
+	defer r.mu.Unlock()
 	now, active := r.activeLocked()
 	if !active || r.routeTTL <= 0 {
-		r.mu.Unlock()
 		return 0, false
 	}
 	memory, ok := r.routes[key]
 	if !ok {
-		r.mu.Unlock()
 		return 0, false
 	}
 	if !now.Before(memory.expiresAt) {
 		delete(r.routes, key)
-		r.mu.Unlock()
 		return 0, false
 	}
 	if !memory.complete || len(memory.circuits) == 0 || int(demand) < memory.minDemand {
-		r.mu.Unlock()
 		return 0, false
 	}
 	earliest := time.Duration(-1)
 	for _, route := range memory.circuits {
 		wait, blocked := r.routeBlockedLocked(route, now)
 		if !blocked {
-			r.mu.Unlock()
 			return 0, false
 		}
 		if earliest < 0 || wait < earliest {
 			earliest = wait
 		}
 	}
-	r.mu.Unlock()
-	r.fastFails.Add(1)
 	return earliest, true
 }
 

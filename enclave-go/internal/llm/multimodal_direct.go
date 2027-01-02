@@ -24,6 +24,7 @@ import (
 	"net"
 	"net/http"
 
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
 )
 
@@ -71,7 +72,7 @@ const fetchesClaudePictures = true
 
 func safeImageHTTPClient() *http.Client {
 	var base http.RoundTripper = &http.Transport{
-		DialContext: safeImageDialContext,
+		DialContext: panicguard.Dial(safeImageDialContext),
 	}
 	if imageFetchTransportForTest != nil {
 		base = imageFetchTransportForTest

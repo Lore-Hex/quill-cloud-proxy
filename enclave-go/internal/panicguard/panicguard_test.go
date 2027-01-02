@@ -2,11 +2,14 @@ package panicguard
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"go/parser"
 	"go/token"
 	"io/fs"
+	"net"
+	"net/http"
 	"net/url"
 	"path/filepath"
 	"regexp"
@@ -153,12 +156,43 @@ func TestThePanicGuardIsOfTheStandardLibrary(t *testing.T) {
 	}
 }
 
-// unguardedStarts are the goroutines and timers of internal/ that may go without
-// panicguard.Catch: the function that starts them, how many, and why.
+// An http.Transport dials on a goroutine of its own, where no request would catch it.
+func TestADialThatPanicsHasFailed(t *testing.T) {
+	near, far := net.Pipe()
+	defer near.Close()
+	defer far.Close()
+	refused := errors.New("refused")
+	ours := t.Context()
+	connects := func(ctx context.Context, network, address string) (net.Conn, error) {
+		switch {
+		case ctx == ours && network == "tcp" && address == "a.example:80":
+			return near, nil
+		case ctx == ours && network == "tcp" && address == "c.example:80":
+			return nil, refused
+		}
+		panic(private)
+	}
+	if conn, err := Dial(connects)(ours, "tcp", "a.example:80"); conn != near || err != nil {
+		t.Errorf("a dial became %v, %v", conn, err)
+	}
+	if conn, err := Dial(connects)(ours, "tcp", "c.example:80"); conn != nil || err != refused {
+		t.Errorf("a dial that fails became %v, %v", conn, err)
+	}
+	client := &http.Client{Transport: &http.Transport{DialContext: Dial(connects)}}
+	_, err := client.Get("http://b.example")
+	var failed *net.OpError
+	if !errors.As(err, &failed) || failed.Op != "dial" || failed.Err != ErrInternal || Is(err) || strings.Contains(err.Error(), private) {
+		t.Errorf("a dial that panics became %v", err)
+	}
+}
+
+// unguardedStarts are the goroutines, timers, shared calls and dialers of internal/ that
+// may go without panicguard: the function that has them, how many, and why.
 var unguardedStarts = map[string]struct {
 	starts int
 	why    string
 }{
+	"batch.NewOpenAIFileBatchProvider":              {1, "Go's own dialer"},
 	"batch.Service.loadKeptAuctionItemStates":       {2, "hands on numbers and waits for the workers"},
 	"batch.Service.loadPresentItemStates":           {2, "hands on numbers and waits for the workers"},
 	"batch.Service.passSealedPoolJob":               {1, "cancels or closes, and no more"},
@@ -173,29 +207,37 @@ var unguardedStarts = map[string]struct {
 	"bootstrap/awssealed.recipientExchange":         {1, "cancels or closes, and no more"},
 	"broadcast.Queue.Start":                         {1, "what it runs guards each step of its loop"},
 	"custody/cstoken.GoogleKeys.Key":                {1, "what it runs recovers by itself"},
+	"custody/cstoken.newKeyTransport":               {1, "Go's own dialer"},
+	"custody/gcsdrop.newTransport":                  {1, "Go's own dialer"},
 	"custody/manager.Manager.Run":                   {1, "what it runs recovers by itself"},
 	"custody/manager.Manager.tokensLoop":            {1, "what it runs recovers by itself"},
 	"custody/manager.Manager.wakeProofVerification": {1, "what it runs recovers by itself"},
 	"custody/manager.ShadowReports.Close":           {1, "what it runs recovers by itself"},
+	"custody/trustfetch.newTransport":               {1, "Go's own dialer"},
 	"enclavetls.StartDNS01Renewer":                  {1, "what it runs guards each step of its loop"},
+	"llm.confAITransport.RoundTrip":                 {1, "checks a handshake within a guarded dial"},
 	"llm.invokePeanut":                              {1, "cancels or closes, and no more"},
 	"llm.peanutScheduler.preload":                   {2, "kills a helper, or starts the next in a Step"},
 	"llm.peanutScheduler.prepare":                   {1, "what it runs defers its own"},
+	"llm.phalaCall":                                 {1, "checks a handshake within a guarded dial"},
 	"llm.progressDeadlineTransport.RoundTrip":       {1, "cancels or closes, and no more"},
+	"loadroute.loadConsumer":                        {2, "no gateway calls it"},
 	"maple.sharedAdapter.takeOrStart":               {1, "what it runs defers its own"},
 	"maple.startIn":                                 {1, "cancels or closes, and no more"},
 	"maple.startTunnel":                             {1, "serves HTTP, and each handler defers its own"},
 	"privatemode.SuperviseWithReleases":             {1, "what it runs defers its own"},
 	"privatemode.derivePollerContext":               {1, "cancels or closes, and no more"},
 	"privatemode.platformEnvironment":               {1, "serves HTTP, and each handler defers its own"},
-	"privatemode.roundTripTracked":                  {1, "cancels or closes, and no more"},
+	"privatemode.roundTripTracked":                  {1, "counts the call as over, and no more"},
 	"settleoutbox.Copy.Drop":                        {1, "what it runs defers its own"},
 	"settleoutbox.Sweeper.Start":                    {1, "what it runs guards each step of its loop"},
 	"settleoutbox.Writer.Copy":                      {1, "what it runs defers its own"},
 	"settleoutbox.Writer.Flush":                     {1, "waits for the writer"},
 	"settleoutbox.Writer.Start":                     {1, "what it runs defers its own"},
-	"streamhttp.Do":                                 {1, "cancels or closes, and no more"},
+	"streamhttp.Do":                                 {1, "cancels, or sets its timer again, and no more"},
 	"trustedrouter.Client.ConfigureSpeculation":     {1, "what it runs recovers by itself"},
+	"trustedrouter.markDialFailures":                {2, "returns what a guarded dial has left"},
+	"trustedrouter.newControlPlaneHTTPClient":       {1, "Go's own dialer"},
 }
 
 // A panic that no one recovers ends the process, in which every other request and job
@@ -220,7 +262,7 @@ func TestWhateverStartsInAPackageCatchesItsPanics(t *testing.T) {
 	}
 	for where, places := range starts {
 		if want := unguardedStarts[where].starts; len(places) != want {
-			t.Errorf("%s starts %d goroutines or timers without panicguard.Catch (%s), want %d: one panic there stops the gateway", where, len(places), strings.Join(places, ", "), want)
+			t.Errorf("%s has %d goroutines, timers, shared calls or dialers without panicguard (%s), want %d: one panic there stops the gateway", where, len(places), strings.Join(places, ", "), want)
 		}
 	}
 	for where := range unguardedStarts {

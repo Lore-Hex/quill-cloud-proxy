@@ -3,9 +3,11 @@
 package panicguard
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path"
 	"reflect"
@@ -82,6 +84,18 @@ func Step(where, requestLogID string, step func()) {
 func Try(where, requestLogID string, attempt func() error) (err error) {
 	defer Catch(where, requestLogID, func(failure error) { err = failure })
 	return attempt()
+}
+
+// Dial is dial for an http.Transport, which calls it on a goroutine of its own. A dial
+// that panics is one that failed, like any other: nothing was sent, and whoever asked for
+// the connection does what follows a failed dial. So its error is none that Is reports.
+func Dial(dial func(ctx context.Context, network, address string) (net.Conn, error)) func(context.Context, string, string) (net.Conn, error) {
+	return func(ctx context.Context, network, address string) (conn net.Conn, err error) {
+		defer Catch("dial", "", func(error) {
+			conn, err = nil, &net.OpError{Op: "dial", Net: network, Err: ErrInternal}
+		})
+		return dial(ctx, network, address)
+	}
 }
 
 func write(w io.Writer, requestLogID string, report *Report) {

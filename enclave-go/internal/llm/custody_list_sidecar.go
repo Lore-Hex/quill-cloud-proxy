@@ -25,6 +25,8 @@ import (
 	"net/http"
 	"strconv"
 	"time"
+
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 )
 
 const (
@@ -148,7 +150,7 @@ func custodyListSidecarClient(sidecarPID int) (*http.Client, error) {
 		return nil, errors.New("custody list: the sidecar client has no dialer to pin")
 	}
 	dial := transport.DialContext
-	transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+	transport.DialContext = panicguard.Dial(func(ctx context.Context, network, address string) (net.Conn, error) {
 		conn, err := dial(ctx, network, address)
 		if err != nil {
 			return nil, err
@@ -163,7 +165,7 @@ func custodyListSidecarClient(sidecarPID int) (*http.Client, error) {
 			return nil, fmt.Errorf("%w: got pid=%d expected=%d", errSidecarPIDMismatch, pid, sidecarPID)
 		}
 		return conn, nil
-	}
+	})
 	client.CheckRedirect = func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
 	}

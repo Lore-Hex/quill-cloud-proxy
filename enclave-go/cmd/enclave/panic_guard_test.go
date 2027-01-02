@@ -12,16 +12,19 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/adapter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/auth"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/byokcache"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/llm"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/receipt"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/shadowobserve"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/testutil/guardcheck"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
@@ -570,6 +573,26 @@ func TestASearchThatPanicsIsASearchThatFailed(t *testing.T) {
 	_, _, _, _, _, err := runPlannedWebSearch(t.Context(), []plannedWebSearch{{Query: "a"}, {Query: "b"}}, &types.ResponseWebSearchConfig{Engine: "exa", MaxResults: 1, MaxCalls: 2}, panickingSearch{}, nil)
 	if err == nil || strings.Contains(err.Error(), panicText) {
 		t.Fatalf("err=%v", err)
+	}
+}
+
+// A panic leaves no lock behind: neither one that every request takes, nor one that the
+// end of its own request waits for.
+func TestAPanicLeavesNoLock(t *testing.T) {
+	conn := &responseStatsConn{Conn: newScriptedConn("", nil), shadow: &shadowobserve.Execution{}} // but no shadowContent
+	stage := &stageDController{}
+	circuits := &providerCircuitRegistry{enabled: true, now: func() time.Time { panic(panicText) }}
+	for name, tc := range map[string]struct {
+		work func()
+		lock *sync.Mutex
+	}{
+		"writer":   {func() { _, _ = conn.Write([]byte("HTTP/1.1 200 OK\r\n\r\n")) }, &conn.mu},
+		"usage":    {func() { stage.terminalUsage(adapter.StreamTerminal{}, "", "", "", nil, 0) }, &stage.mu}, // without a request
+		"circuits": {func() { circuits.FastFail("key", 0) }, &circuits.mu},
+	} {
+		if !recoverPanic(tc.work) || !tc.lock.TryLock() {
+			t.Errorf("%s: no panic, or its lock is kept", name)
+		}
 	}
 }
 

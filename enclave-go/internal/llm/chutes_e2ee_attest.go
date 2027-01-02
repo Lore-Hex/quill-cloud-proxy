@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
 )
 
@@ -62,7 +63,7 @@ func chutesSidecarHTTPClient() *http.Client {
 	return &http.Client{
 		Timeout: 3 * time.Minute,
 		Transport: &http.Transport{
-			DialContext:           dialer,
+			DialContext:           panicguard.Dial(dialer),
 			DisableKeepAlives:     true,
 			ResponseHeaderTimeout: 150 * time.Second,
 		},

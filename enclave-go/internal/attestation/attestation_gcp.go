@@ -49,6 +49,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 )
 
 // teeserverSocket is the Unix socket the Confidential Space launcher
@@ -645,10 +647,10 @@ func buildTokenRequest(leafDER []byte, deviceBlob []byte, nonce []byte, channelB
 
 var launcherHTTP = &http.Client{
 	Transport: &http.Transport{
-		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		DialContext: panicguard.Dial(func(ctx context.Context, _, _ string) (net.Conn, error) {
 			var d net.Dialer
 			return d.DialContext(ctx, "unix", teeserverSocketPath)
-		},
+		}),
 		MaxConnsPerHost: 1,
 		MaxIdleConns:    1,
 		IdleConnTimeout: 90 * time.Second,

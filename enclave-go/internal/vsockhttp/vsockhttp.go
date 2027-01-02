@@ -19,6 +19,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/upstreamcert"
 	"github.com/mdlayher/vsock"
 )
@@ -46,7 +47,7 @@ func newTransport(tunnels []Tunnel) (*http.Transport, *upstreamcert.Registry) {
 	}
 	registry := &upstreamcert.Registry{}
 	return &http.Transport{
-		DialContext:         dialContext,
+		DialContext:         panicguard.Dial(dialContext),
 		DialTLSContext:      registry.DialTLSContext(dialContext, tlsConfig, 10*time.Second),
 		TLSClientConfig:     tlsConfig,
 		ForceAttemptHTTP2:   true,

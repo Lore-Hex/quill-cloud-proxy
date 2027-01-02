@@ -1,5 +1,5 @@
-// Package guardcheck finds the goroutines and timers in which a panic would end the
-// process, for the tests of the packages that start some.
+// Package guardcheck finds the goroutines, timers and dialers in which a panic would end
+// the process, for the tests of the packages that have some.
 package guardcheck
 
 import (
@@ -11,34 +11,49 @@ import (
 )
 
 // Unguarded returns the places in the Go files of a folder, its tests aside, where a
-// function starts a goroutine or a timer that does not defer panicguard.Catch before
-// anything that can panic, by the name of the function with its type.
+// function starts a goroutine, a timer or a shared call that does not defer
+// panicguard.Catch before anything that can panic, and where it gives a transport or a
+// resolver a dialer without panicguard.Dial, or a check of a handshake. They come by the
+// name of the function with its type, or of the variable.
 func Unguarded(folder string) (map[string][]string, error) {
 	names, err := filepath.Glob(filepath.Join(folder, "*.go"))
 	if err != nil {
 		return nil, err
 	}
 	starts := map[string][]string{}
+	set := token.NewFileSet()
+	look := func(name string, part ast.Node) {
+		ast.Inspect(part, func(node ast.Node) bool {
+			if work := started(node); work != nil && !catches(work) {
+				starts[name] = append(starts[name], set.Position(node.Pos()).String())
+			}
+			for _, dialer := range dialers(node) {
+				if !isGuarded(dialer) {
+					starts[name] = append(starts[name], set.Position(dialer.Pos()).String())
+				}
+			}
+			return true
+		})
+	}
 	for _, name := range names {
 		if strings.HasSuffix(name, "_test.go") {
 			continue
 		}
-		set := token.NewFileSet()
 		file, err := parser.ParseFile(set, name, nil, 0)
 		if err != nil {
 			return nil, err
 		}
 		for _, declaration := range file.Decls {
-			function, ok := declaration.(*ast.FuncDecl)
-			if !ok {
-				continue
-			}
-			ast.Inspect(function, func(node ast.Node) bool {
-				if work := started(node); work != nil && !catches(work) {
-					starts[named(function)] = append(starts[named(function)], set.Position(node.Pos()).String())
+			switch declaration := declaration.(type) {
+			case *ast.FuncDecl:
+				look(named(declaration), declaration)
+			case *ast.GenDecl:
+				for _, spec := range declaration.Specs {
+					if value, ok := spec.(*ast.ValueSpec); ok {
+						look(value.Names[0].Name, value)
+					}
 				}
-				return true
-			})
+			}
 		}
 	}
 	return starts, nil
@@ -62,17 +77,60 @@ func named(function *ast.FuncDecl) string {
 	return function.Name.Name
 }
 
-// started is what a go statement or a timer of node runs, and nil for another node.
+// started is what a go statement, a timer or a shared call of node runs, and nil for
+// another node.
 func started(node ast.Node) ast.Expr {
 	switch node := node.(type) {
 	case *ast.GoStmt:
 		return node.Call.Fun
 	case *ast.CallExpr:
-		if function, ok := node.Fun.(*ast.SelectorExpr); ok && function.Sel.Name == "AfterFunc" {
+		if function, ok := node.Fun.(*ast.SelectorExpr); ok && (function.Sel.Name == "AfterFunc" || function.Sel.Name == "DoChan") {
 			return node.Args[len(node.Args)-1]
 		}
 	}
 	return nil
+}
+
+// dialers are what node sets to open connections with, or to check their handshakes.
+// net/http and net call it on goroutines of their own.
+func dialers(node ast.Node) (values []ast.Expr) {
+	switch node := node.(type) {
+	case *ast.KeyValueExpr:
+		if key, ok := node.Key.(*ast.Ident); ok && opensConnections[key.Name] {
+			values = append(values, node.Value)
+		}
+	case *ast.AssignStmt:
+		for i, left := range node.Lhs {
+			if field, ok := left.(*ast.SelectorExpr); ok && opensConnections[field.Sel.Name] {
+				value := left // one of several results of a call, which are not looked at
+				if len(node.Lhs) == len(node.Rhs) {
+					value = node.Rhs[i]
+				}
+				values = append(values, value)
+			}
+		}
+	}
+	return values
+}
+
+var opensConnections = map[string]bool{
+	"Dial": true, "DialContext": true, "DialTLS": true, "DialTLSContext": true,
+	"VerifyConnection": true, "VerifyPeerCertificate": true,
+}
+
+// isGuarded is whether a dialer comes from panicguard.Dial, or from an
+// upstreamcert.Registry, which uses that.
+func isGuarded(dialer ast.Expr) bool {
+	call, ok := dialer.(*ast.CallExpr)
+	if !ok {
+		return false
+	}
+	function, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok {
+		return false
+	}
+	from, ok := function.X.(*ast.Ident)
+	return ok && (from.Name == "panicguard" && function.Sel.Name == "Dial" || function.Sel.Name == "DialTLSContext")
 }
 
 func catches(work ast.Expr) bool {

@@ -20,6 +20,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/streamhttp"
 	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
@@ -330,11 +331,10 @@ type endedFetch struct{ error }
 func fetchOnce(ctx context.Context, group *singleflight.Group, key string, fetch func(context.Context) (any, error)) (any, error) {
 	own := false
 	fetched := group.DoChan(key, func() (value any, err error) {
+		defer panicguard.Catch("chutes_fetch", "", func(failure error) { value, err = nil, failure })
 		own = true
 		watched, sends := sendcheck.WithWatch(ctx)
 		defer func() {
-			// Nothing else on this goroutine would catch a panic, and it would
-			// end the process.
 			if recover() != nil {
 				log.Printf("chutes.shared_fetch outcome=panic")
 				err = errors.New("llm/chutes: a shared fetch panicked")

@@ -147,7 +147,7 @@ func NewGuardedHTTPClient(endpointURL string, options EgressGuardOptions) (*http
 
 	transport := &http.Transport{
 		Proxy:             nil,
-		DialContext:       guardedDial,
+		DialContext:       panicguard.Dial(guardedDial),
 		ForceAttemptHTTP2: true,
 		// Owner responses are deliberately small. Transparent gzip inflation is
 		// an unnecessary memory amplifier at this untrusted boundary.
