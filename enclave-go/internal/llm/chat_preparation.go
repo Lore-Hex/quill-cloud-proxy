@@ -69,11 +69,17 @@ func PrepareChatRequest(provider, upstreamModel string, req *qtypes.OpenAIChatRe
 		}
 		reqBody.Routing = &ouRouting{Only: []string{host}, AllowFallbacks: false}
 	}
+	functionEdition := ouFunctionEdition(provider, model, upstreamID)
 	if managedTextProvider(provider) {
 		// Only the default text tariff is metered. No paid search or priority.
 		if req == nil || (req.ServiceTier != "" && req.ServiceTier != "default" && req.ServiceTier != "auto") ||
-			len(req.Tools) != 0 || len(req.PromptCacheOptions) != 0 || req.PromptCacheKey != "" {
+			(!functionEdition && len(req.Tools) != 0) || len(req.PromptCacheOptions) != 0 || req.PromptCacheKey != "" {
 			return PreparedChatRequest{}, &upstreamHTTPError{status: http.StatusBadRequest, body: "This route supports default text chat only"}
+		}
+		if functionEdition {
+			if err := validateFunctionToolsOnly("OpenUncensored", req, reqBody.Tools); err != nil {
+				return PreparedChatRequest{}, err
+			}
 		}
 		reqBody.ServiceTier = ""
 	}
@@ -244,7 +250,7 @@ func PrepareChatRequest(provider, upstreamModel string, req *qtypes.OpenAIChatRe
 		if json.Unmarshal(bodyBytes, &wire) != nil || hasDoublewordCacheMarker(wire) {
 			return PreparedChatRequest{}, &upstreamHTTPError{status: http.StatusBadRequest, body: "Explicit cache writes are not enabled on this route"}
 		}
-		if managedTextProvider(provider) && !defaultTextWire(wire, upstreamID) {
+		if managedTextProvider(provider) && !defaultTextWire(wire, upstreamID, functionEdition) {
 			return PreparedChatRequest{}, &upstreamHTTPError{status: http.StatusBadRequest, body: "Unsupported content or options on text route"}
 		}
 	}
@@ -259,12 +265,18 @@ func PrepareChatRequest(provider, upstreamModel string, req *qtypes.OpenAIChatRe
 
 // Check the serialized shape as well: translated Messages requests can
 // introduce tools and content blocks not present on the original chat object.
-func defaultTextWire(value any, native string) bool {
+func defaultTextWire(value any, native string, allowFunctions bool) bool {
 	wire, ok := value.(map[string]any)
 	if !ok || wire["model"] != native {
 		return false
 	}
-	for _, field := range []string{"tools", "web_search_options", "service_tier", "audio", "modalities"} {
+	if wire["tools"] != nil {
+		tools, ok := wire["tools"].([]any)
+		if !allowFunctions || !ok || validateFunctionToolsOnly("OpenUncensored", nil, tools) != nil {
+			return false
+		}
+	}
+	for _, field := range []string{"web_search_options", "service_tier", "audio", "modalities"} {
 		if wire[field] != nil {
 			return false
 		}
@@ -279,6 +291,12 @@ func defaultTextWire(value any, native string) bool {
 			return false
 		}
 		switch content := msg["content"].(type) {
+		case nil:
+			// Assistant turns that contain only calls normally have null content.
+			calls, ok := msg["tool_calls"].([]any)
+			if !allowFunctions || msg["role"] != "assistant" || !ok || len(calls) == 0 {
+				return false
+			}
 		case string:
 		case []any:
 			for _, item := range content {

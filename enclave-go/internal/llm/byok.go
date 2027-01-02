@@ -478,6 +478,9 @@ func invokeOpenAICompatibleStreamingWithClientOptions(
 	if req.Model == "deepseek/deepseek-v4.1-flash-1017" || normalizeDirectProvider(provider) == "confidential-ai" {
 		policy = strictChatStream
 	}
+	if ouFunctionEdition(provider, req.Model, upstreamID) && len(req.Tools) != 0 && req.ToolChoice != "none" {
+		policy = ouFunctionStream
+	}
 	return translateChatStreamForModel(resp.Body, out, normalizeDirectProvider(provider), policy, upstreamModel)
 }
 
@@ -1516,6 +1519,14 @@ func lebrelServingMatch(headers http.Header, native string) bool {
 	}
 	values := headers.Values("X-Lebrel-Upstream")
 	return len(values) == 1 && values[0] == host
+}
+
+// Only these two own-host editions have passed both named and automatic
+// function-call checks. A relay offering the same native ID does not qualify.
+func ouFunctionEdition(provider, model, native string) bool {
+	const base = "nemochonk-nano-95b-a7b-uncensored"
+	return provider == "openuncensored" && model == "openuncensored/"+native &&
+		(native == base || native == base+"-thinking")
 }
 
 // Bare OpenUncensored editions are always own-host. Relay routes have a
