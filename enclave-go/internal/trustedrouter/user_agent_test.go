@@ -15,11 +15,13 @@ import (
 // Gateway: billing path 5xx"). Another name here would hide such an error from
 // both: change the two there first.
 func TestSettleAndHeartbeatNameGoAsTheirUserAgent(t *testing.T) {
-	type call struct{ path, product string }
+	type call struct {
+		path string
+		asGo bool
+	}
 	calls := make(chan call, 2)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		product, _, _ := strings.Cut(r.UserAgent(), "/")
-		calls <- call{r.URL.Path, product}
+		calls <- call{r.URL.Path, strings.HasPrefix(r.UserAgent(), "Go-http-client/")}
 		answer := `{"data":{"settled":true,"cost_microdollars":2}}`
 		if r.URL.Path == HeartbeatPath {
 			answer = `{"accepted":true,"seq":1}`
@@ -44,7 +46,7 @@ func TestSettleAndHeartbeatNameGoAsTheirUserAgent(t *testing.T) {
 	for c := range calls {
 		got = append(got, c)
 	}
-	if want := []call{{HeartbeatPath, "Go-http-client"}, {settlePath, "Go-http-client"}}; !reflect.DeepEqual(got, want) {
+	if want := []call{{HeartbeatPath, true}, {settlePath, true}}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("calls = %v, want %v", got, want)
 	}
 }
