@@ -36,6 +36,8 @@ type sweepStore struct {
 	// interleave a sibling's claim into the window between a Get and a Put.
 	beforePut func(name string)
 	failPut   map[string]error
+	// beforeList runs before a List, outside the lock.
+	beforeList func()
 }
 
 func newSweepStore() *sweepStore {
@@ -128,6 +130,9 @@ func (s *sweepStore) Delete(_ context.Context, name string, generation int64) er
 }
 
 func (s *sweepStore) List(_ context.Context, prefix string, limit int, pageToken string) ([]batch.ObjectMeta, string, error) {
+	if s.beforeList != nil {
+		s.beforeList()
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	names := make([]string, 0)
@@ -1403,4 +1408,27 @@ func TestSweepPagesPastYoungObjects(t *testing.T) {
 	if got := store.putCountPrefix(leasePrefix); got != 1 {
 		t.Fatalf("total lease puts = %d, want 1", got)
 	}
+}
+
+func TestTheSweeperOutlivesAPanic(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store := newSweepStore()
+		store.now = time.Now
+		_, rest := park(t, store, settleTerminal(bodyFor("auth_loop")), testSigner(t))
+		sweeps := 0
+		store.beforeList = func() {
+			if sweeps++; sweeps == 1 {
+				panic("a defect")
+			}
+		}
+		replay := &recordingReplayer{}
+		ctx, stop := context.WithCancel(t.Context())
+		NewSweeper(store, replay, (&logBuffer{}).logf).Start(ctx)
+		time.Sleep(3 * time.Minute)
+		synctest.Wait()
+		stop()
+		if _, filed := store.data(DonePrefix + rest); !filed || replay.count() != 1 {
+			t.Errorf("after %d sweeps: filed=%t replays=%d, want true and 1", sweeps, filed, replay.count())
+		}
+	})
 }

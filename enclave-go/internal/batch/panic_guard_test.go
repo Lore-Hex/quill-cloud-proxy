@@ -30,6 +30,7 @@ type oneCallPanics struct {
 	mu    sync.Mutex
 	armed bool
 	calls map[string]int
+	ran   map[string]int
 }
 
 var eachBatch = regexp.MustCompile(`[0-9a-f]{32}`)
@@ -45,6 +46,14 @@ func (p *oneCallPanics) pass(what string) {
 	if kind == p.kind && p.calls[kind] == p.nth {
 		panic("a defect at " + what)
 	}
+}
+
+// runs is the call that runs the item with this key.
+func (p *oneCallPanics) runs(what, key string) {
+	p.mu.Lock()
+	p.ran[key]++
+	p.mu.Unlock()
+	p.pass(what)
 }
 
 func (p *oneCallPanics) arm(armed bool) {
@@ -92,8 +101,8 @@ type panickingExecutor struct {
 	takes  time.Duration
 }
 
-func (e panickingExecutor) Execute(context.Context, string, string, []byte, string) (int, string, []byte, error) {
-	e.panics.pass("execute")
+func (e panickingExecutor) Execute(_ context.Context, _, _ string, _ []byte, key string) (int, string, []byte, error) {
+	e.panics.runs("execute", key)
 	time.Sleep(e.takes)
 	return http.StatusOK, "request", []byte(`{"id":"chatcmpl","choices":[],"usage":{"prompt_tokens":1,"completion_tokens":1,"cost_microdollars":1}}`), nil
 }
@@ -104,7 +113,7 @@ func (e panickingExecutor) Execute(context.Context, string, string, []byte, stri
 func wherever(t *testing.T, scenario func(*testing.T, *oneCallPanics)) {
 	t.Helper()
 	run := func(t *testing.T, kind string, nth int) map[string]int {
-		panics := &oneCallPanics{kind: kind, nth: nth, calls: map[string]int{}}
+		panics := &oneCallPanics{kind: kind, nth: nth, calls: map[string]int{}, ran: map[string]int{}}
 		synctest.Test(t, func(t *testing.T) { scenario(t, panics) })
 		return panics.calls
 	}
@@ -151,10 +160,16 @@ func allOver(service *Service, ids ...string) func(context.Context) bool {
 }
 
 // everyItemEnded says whether each item has the executor's answer or the plain error of
-// one that this code failed on, of which there is one at the most.
-func everyItemEnded(t *testing.T, service *Service, ids []string, items int) {
+// one that this code failed on, of which there is one at the most. An item that failed
+// while it ran can have been charged for, and is not run again.
+func everyItemEnded(t *testing.T, service *Service, panics *oneCallPanics, ids []string, items int) {
 	t.Helper()
 	failed := 0
+	for key, times := range panics.ran {
+		if panics.kind == "execute" && times != 1 {
+			t.Errorf("%s ran %d times", key, times)
+		}
+	}
 	for _, id := range ids {
 		result, apiErr := getBatchForTest(t.Context(), service, "sk-tr-owner", id)
 		if apiErr != nil {
@@ -173,7 +188,7 @@ func everyItemEnded(t *testing.T, service *Service, ids []string, items int) {
 			}
 		}
 	}
-	if failed > 1 {
+	if failed > 1 || panics.kind == "execute" && failed == 0 {
 		t.Errorf("%d items failed with one panic", failed)
 	}
 }
@@ -189,7 +204,7 @@ func TestABatchOutlivesAPanicAnywhere(t *testing.T) {
 		}
 		ids := createdBatches(t, service, twoRequestBatch())
 		startUntil(t, service, panics, allOver(service, ids...))
-		everyItemEnded(t, service, ids, 2)
+		everyItemEnded(t, service, panics, ids, 2)
 	})
 }
 
@@ -237,7 +252,7 @@ func TestAProvidersBatchOutlivesAPanicAnywhere(t *testing.T) {
 			t.Fatal(apiErr)
 		}
 		startUntil(t, service, panics, allOver(service, created.ID))
-		everyItemEnded(t, service, []string{created.ID}, 2)
+		everyItemEnded(t, service, panics, []string{created.ID}, 2)
 		held := map[int]bool{}
 		for _, index := range authorizer.authorized {
 			held[index] = true
@@ -338,7 +353,7 @@ func TestAPoolJobOutlivesAPanicAnywhere(t *testing.T) {
 				}
 				created = h.createPoolBatch(t, validPoolCreateBody())
 				startUntil(t, h.service, panics, allOver(h.service, created.ID))
-				everyItemEnded(t, h.service, []string{created.ID}, 2)
+				everyItemEnded(t, h.service, panics, []string{created.ID}, 2)
 				delivered := map[string]bool{}
 				for _, settle := range book.settled {
 					said, _ := json.Marshal(settle)
@@ -368,6 +383,8 @@ func TestASealedJobOutlivesAPanicAnywhere(t *testing.T) {
 		answers := executorFailing()
 		f.executor.fn = func(ctx context.Context, owner, endpoint string, body []byte, key string) (int, string, []byte, error) {
 			panics.pass("execute")
+			// Longer than the heartbeat waits.
+			time.Sleep(90 * time.Second)
 			return answers(ctx, owner, endpoint, body, key)
 		}
 		panics.arm(true)
@@ -383,5 +400,122 @@ func TestASealedJobOutlivesAPanicAnywhere(t *testing.T) {
 		if f.has(f.name) || !f.has(f.summaryAt) {
 			t.Error("the job is not finished")
 		}
+	})
+}
+
+// brokenObjectStore panics at each read of one object, and notes the others that are read.
+type brokenObjectStore struct {
+	ObjectStore
+	broken string
+
+	mu   sync.Mutex
+	read map[string]bool
+}
+
+func (s *brokenObjectStore) Get(ctx context.Context, name string) (StoredObject, error) {
+	s.mu.Lock()
+	broken := name == s.broken
+	s.read[name] = true
+	s.mu.Unlock()
+	if broken {
+		panic("a defect at " + name)
+	}
+	return s.ObjectStore.Get(ctx, name)
+}
+
+func TestAPoolJobThatAlwaysPanicsHoldsUpNoOther(t *testing.T) {
+	t.Run("ordinary", func(t *testing.T) {
+		store := &brokenObjectStore{ObjectStore: newMemoryObjectStore(), read: map[string]bool{}}
+		h := newWorkerHarness(t, func(options *Options, _ *AuctionOptions) { options.Store = store })
+		for range 2 {
+			h.createPoolBatch(t, validPoolCreateBody())
+		}
+		jobs, _, err := store.List(t.Context(), auctionActivePrefix, 10, "")
+		if err != nil || len(jobs) != 2 {
+			t.Fatalf("%d jobs, %v", len(jobs), err)
+		}
+		store.broken, store.read = jobs[0].Name, map[string]bool{}
+		done, _ := h.service.scanAuctionObjects(t.Context(), jobs, h.service.now().Add(time.Hour))
+		h.service.waitAuctionWorkerIdle()
+		if !done || !store.read[jobs[0].Name] || !store.read[jobs[1].Name] {
+			t.Errorf("the scan reached the end: %t, and read %v", done, store.read)
+		}
+	})
+	t.Run("sealed", func(t *testing.T) {
+		w := newSealedPoolWork(t, nil)
+		plantSealed(t, w, "2", nil)
+		w.silentBook()
+		w.hooks.setBeforeGet(func(_ context.Context, name string) error {
+			if digit, ok := poolDigitOf(name); ok && digit == "1" {
+				panic("a defect at " + name)
+			}
+			return nil
+		})
+		if seen := w.tick(t, w.service); seen.started != "2" {
+			t.Errorf("the tick = %+v, want the second job started", seen)
+		}
+	})
+}
+
+// A pass whose kept answers cannot be read ends with an error, and is made again.
+func TestAPanicWhileAnswersAreReadIsAnError(t *testing.T) {
+	store := &brokenObjectStore{ObjectStore: newMemoryObjectStore(), read: map[string]bool{}}
+	h := newWorkerHarness(t, func(options *Options, _ *AuctionOptions) { options.Store = store })
+	runs := []string{"run", "run", "run"}
+	store.broken = auctionItemStateName("batch", 1, "run")
+	if _, err := h.service.loadKeptAuctionItemStates(t.Context(), "batch", runs); err == nil {
+		t.Error("the answers were read")
+	}
+}
+
+func TestTheCustodyTasksOutliveAPanic(t *testing.T) {
+	t.Run("marks", func(t *testing.T) {
+		for _, broken := range []string{holderMarkName(heldTestEpoch, marksTestWorker), clockMarkName(marksTestWorker)} {
+			synctest.Test(t, func(t *testing.T) {
+				f := newMarksFixture(heldTestEpoch)
+				writes := 0
+				f.store.afterPut = func(name string) error {
+					if name == broken {
+						if writes++; writes == 1 {
+							panic("a defect at " + name)
+						}
+					}
+					return nil
+				}
+				ctx, stop := context.WithTimeout(t.Context(), heldMarkEvery+time.Second)
+				defer stop()
+				f.marks.run(ctx)
+				if writes != 2 || !f.permissions.has(heldTestEpoch) {
+					t.Errorf("%s was written %d times, permission %t", broken, writes, f.permissions.has(heldTestEpoch))
+				}
+			})
+		}
+	})
+	t.Run("judgement", func(t *testing.T) {
+		f := newJudgeFixture()
+		f.store.plant(holderMarkName(heldTestEpoch, judgeOtherWorker), 9*time.Hour)
+		f.store.beforeList = func(context.Context, string) error { panic("a defect") }
+		if got, _ := f.judge.verdict(t.Context(), heldTestEpoch); got != heldNothing {
+			t.Errorf("a judgement that failed: %v, want none", got)
+		}
+		f.store.beforeList = nil
+		if got, _ := f.judge.verdict(t.Context(), heldTestEpoch); got != heldLost {
+			t.Errorf("the one after it: %v, want lost", got)
+		}
+	})
+	t.Run("search", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, stop := context.WithTimeout(t.Context(), heldSearchEvery+time.Second)
+			defer stop()
+			runs := 0
+			heldRunEvery(ctx, func(context.Context) {
+				if runs++; runs == 1 {
+					panic("a defect")
+				}
+			})
+			if runs != 2 {
+				t.Errorf("%d runs", runs)
+			}
+		})
 	})
 }

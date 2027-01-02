@@ -1353,6 +1353,14 @@ func TestReleaseSupervisorSwitchDrainQueueAndFailedStart(t *testing.T) {
 }
 
 func TestReleaseSupervisorFailedStartKeepsOldProxyAndStatus(t *testing.T) {
+	t.Run("error", func(t *testing.T) {
+		failedStartKeepsOldProxyAndStatus(t, func() error { return errors.New("start failed") })
+	})
+	t.Run("panic", func(t *testing.T) { failedStartKeepsOldProxyAndStatus(t, func() error { panic("a defect") }) })
+}
+
+func failedStartKeepsOldProxyAndStatus(t *testing.T, fail func() error) {
+	t.Helper()
 	h := newSwitchTestHarness(t)
 	r1 := makeTestAcceptedRelease("v1.69.0", "m1")
 	r1.source = ReleaseSourceCompiled
@@ -1364,7 +1372,7 @@ func TestReleaseSupervisorFailedStartKeepsOldProxyAndStatus(t *testing.T) {
 	startFn := func(_ context.Context, manifestBytes []byte, port int) (*http.Client, <-chan struct{}, <-chan struct{}, func(), error) {
 		if bytes.Equal(manifestBytes, r2.manifest) {
 			failedCh <- port
-			return nil, nil, nil, nil, errors.New("start failed")
+			return nil, nil, nil, nil, fail()
 		}
 		p := newFakeProxy(port, r1.sha256)
 		startedCh <- p
@@ -1412,6 +1420,35 @@ func TestReleaseSupervisorFailedStartKeepsOldProxyAndStatus(t *testing.T) {
 
 	cancel()
 	<-done
+}
+
+func TestReleasePollerOutlivesAPanic(t *testing.T) {
+	limits, err := compileEmbeddedLimits()
+	if err != nil {
+		t.Fatal(err)
+	}
+	asked := 0
+	poller := newReleasePoller(&http.Client{Transport: stubRoundTripFunc(func(*http.Request) (*http.Response, error) {
+		if asked++; asked == 1 {
+			panic("a defect")
+		}
+		return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: http.NoBody}, nil
+	})}, limits)
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	poller.after = func(time.Duration) <-chan time.Time {
+		if asked == 2 {
+			stop()
+			return nil
+		}
+		now := make(chan time.Time, 1)
+		now <- time.Time{}
+		return now
+	}
+	poller.run(ctx, make(chan acceptedRelease, 1), nil)
+	if asked != 2 {
+		t.Errorf("the release was asked for %d times, want 2", asked)
+	}
 }
 
 func TestReleaseSupervisorCrashRestartsWithNewestAcceptedManifest(t *testing.T) {
