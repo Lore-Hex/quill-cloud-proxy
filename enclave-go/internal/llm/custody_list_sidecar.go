@@ -155,6 +155,7 @@ func custodyListSidecarClient(sidecarPID int) (*http.Client, error) {
 		if err != nil {
 			return nil, err
 		}
+		defer panicguard.CloseOnPanic(conn)
 		pid, err := custodyListPeerPID(conn)
 		if err != nil {
 			_ = conn.Close()

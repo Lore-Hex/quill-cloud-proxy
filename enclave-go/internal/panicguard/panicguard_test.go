@@ -186,6 +186,36 @@ func TestADialThatPanicsHasFailed(t *testing.T) {
 	}
 }
 
+type countedCloses int
+
+func (c *countedCloses) Close() error { *c++; return nil }
+
+func at(values []int, i int) int { return values[i] }
+
+// What a dial has opened is closed when a check of it panics, and only then.
+func TestAPanicClosesWhatADialHasOpened(t *testing.T) {
+	var panicked, returned countedCloses
+	_, err := Dial(func(context.Context, string, string) (net.Conn, error) {
+		defer CloseOnPanic(&panicked)
+		panic(private)
+	})(t.Context(), "tcp", "a.example:80")
+	if panicked != 1 || !errors.Is(err, ErrInternal) {
+		t.Errorf("closed %d times, err=%v", panicked, err)
+	}
+	func() { defer CloseOnPanic(&returned) }()
+	if returned != 0 {
+		t.Errorf("closed %d times without a panic", returned)
+	}
+	var report *Report
+	err = Try("test", "", func() error {
+		defer CloseOnPanic(&panicked)
+		return errors.New(strings.Repeat("a", at(nil, 1)))
+	})
+	if !errors.As(err, &report) || !strings.Contains(strings.Join(report.Frames, " "), "panicguard.at(") || !strings.Contains(report.Kind, "index out of range") {
+		t.Errorf("the report lost its place: %+v", report)
+	}
+}
+
 // unguardedStarts are the goroutines, timers, shared calls and dialers of internal/ that
 // may go without panicguard: the function that has them, how many, and why.
 var unguardedStarts = map[string]struct {
@@ -215,11 +245,9 @@ var unguardedStarts = map[string]struct {
 	"custody/manager.ShadowReports.Close":           {1, "what it runs recovers by itself"},
 	"custody/trustfetch.newTransport":               {1, "Go's own dialer"},
 	"enclavetls.StartDNS01Renewer":                  {1, "what it runs guards each step of its loop"},
-	"llm.confAITransport.RoundTrip":                 {1, "checks a handshake within a guarded dial"},
 	"llm.invokePeanut":                              {1, "cancels or closes, and no more"},
 	"llm.peanutScheduler.preload":                   {2, "kills a helper, or starts the next in a Step"},
 	"llm.peanutScheduler.prepare":                   {1, "what it runs defers its own"},
-	"llm.phalaCall":                                 {1, "checks a handshake within a guarded dial"},
 	"llm.progressDeadlineTransport.RoundTrip":       {1, "cancels or closes, and no more"},
 	"loadroute.loadConsumer":                        {2, "no gateway calls it"},
 	"maple.sharedAdapter.takeOrStart":               {1, "what it runs defers its own"},

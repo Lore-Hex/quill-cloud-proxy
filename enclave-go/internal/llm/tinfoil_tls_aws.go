@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"net"
 
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/vsockhttp"
 )
 
@@ -22,6 +23,7 @@ func dialTinfoilTLS(ctx context.Context, network, addr string, cfg *tls.Config) 
 	if err != nil {
 		return nil, err
 	}
+	defer panicguard.CloseOnPanic(rawConn)
 	tlsConn := tls.Client(rawConn, cfg)
 	if err := tlsConn.HandshakeContext(ctx); err != nil {
 		_ = rawConn.Close()

@@ -208,13 +208,14 @@ func (r *Registry) DialTLSContext(
 		observed := &closeObservedConn{Conn: rawConn}
 		observed.onClose = func() { r.Delete(tlsConn) }
 		tlsConn = tls.Client(observed, cfg)
+		defer panicguard.CloseOnPanic(observed)
 		handshakeCtx := ctx
-		cancel := func() {}
 		if handshakeTimeout > 0 {
-			handshakeCtx, cancel = context.WithTimeout(ctx, handshakeTimeout)
+			limited, cancel := context.WithTimeout(ctx, handshakeTimeout)
+			defer cancel()
+			handshakeCtx = limited
 		}
 		err = tlsConn.HandshakeContext(handshakeCtx)
-		cancel()
 		if err != nil {
 			_ = tlsConn.Close()
 			return nil, &SetupError{Phase: "tls", Err: err}

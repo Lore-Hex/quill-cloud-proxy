@@ -46,6 +46,7 @@ func chutesSidecarHTTPClient() *http.Client {
 		if err != nil {
 			return nil, err
 		}
+		defer panicguard.CloseOnPanic(c)
 		if expected := int(expectedSidecarPID.Load()); expected != 0 {
 			pid, perr := peerPID(c)
 			if perr != nil {

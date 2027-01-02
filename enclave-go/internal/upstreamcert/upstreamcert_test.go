@@ -104,6 +104,9 @@ func TestAHandshakeThatPanicsHasFailed(t *testing.T) {
 	if conn != nil || !errors.Is(err, panicguard.ErrInternal) {
 		t.Fatalf("conn=%v err=%v", conn, err)
 	}
+	if _, err := near.Write([]byte("a")); err != io.ErrClosedPipe {
+		t.Errorf("the connection is still open: %v", err)
+	}
 }
 
 func newTestCertificate(t *testing.T, serial int64) (tls.Certificate, *x509.Certificate) {

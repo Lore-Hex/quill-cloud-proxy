@@ -1515,6 +1515,7 @@ func unixSocketHTTPClient(socket string) *http.Client {
 		if err != nil {
 			return nil, err
 		}
+		defer panicguard.CloseOnPanic(c)
 		if expected := int(expectedSidecarPID.Load()); expected != 0 {
 			pid, perr := peerPID(c)
 			if perr != nil {
@@ -1857,6 +1858,7 @@ func pinnedTLSDialWith(expectedFP string, strict bool, dial func(context.Context
 		if err != nil {
 			return nil, err
 		}
+		defer panicguard.CloseOnPanic(conn)
 		tlsConn, ok := conn.(*tls.Conn)
 		if !ok {
 			conn.Close()

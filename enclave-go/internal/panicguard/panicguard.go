@@ -98,6 +98,15 @@ func Dial(dial func(ctx context.Context, network, address string) (net.Conn, err
 	}
 }
 
+// CloseOnPanic closes what a dial has opened when a check of it panics, as the dial does
+// itself when the check fails. The panic goes on. Like Catch it has to be deferred itself.
+func CloseOnPanic(opened io.Closer) {
+	if value := recover(); value != nil {
+		_ = opened.Close()
+		panic(value)
+	}
+}
+
 func write(w io.Writer, requestLogID string, report *Report) {
 	fmt.Fprintf(w, "enclave.panic where=%q request_log_id=%q kind=%q stack=%q\n",
 		report.Where, requestLogID, report.Kind, strings.Join(report.Frames, " < "))

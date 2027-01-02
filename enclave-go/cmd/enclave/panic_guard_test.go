@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -584,14 +585,20 @@ func TestAPanicLeavesNoLock(t *testing.T) {
 	circuits := &providerCircuitRegistry{enabled: true, now: func() time.Time { panic(panicText) }}
 	for name, tc := range map[string]struct {
 		work func()
+		in   string // holds the lock
 		lock *sync.Mutex
 	}{
-		"writer":   {func() { _, _ = conn.Write([]byte("HTTP/1.1 200 OK\r\n\r\n")) }, &conn.mu},
-		"usage":    {func() { stage.terminalUsage(adapter.StreamTerminal{}, "", "", "", nil, 0) }, &stage.mu}, // without a request
-		"circuits": {func() { circuits.FastFail("key", 0) }, &circuits.mu},
+		"writer":   {func() { _, _ = conn.Write([]byte("HTTP/1.1 200 OK\r\n\r\n")) }, ".wrote(", &conn.mu},
+		"usage":    {func() { stage.terminalUsage(adapter.StreamTerminal{}, "", "", "", nil, 0) }, ".metered(", &stage.mu}, // without a request
+		"circuits": {func() { circuits.FastFail("key", 0) }, ".rememberedWait(", &circuits.mu},
 	} {
-		if !recoverPanic(tc.work) || !tc.lock.TryLock() {
-			t.Errorf("%s: no panic, or its lock is kept", name)
+		var report *panicguard.Report
+		err := panicguard.Try("test", "", func() error { tc.work(); return nil })
+		if !errors.As(err, &report) || !strings.Contains(strings.Join(report.Frames, " "), tc.in) {
+			t.Errorf("%s: no panic in %s: %+v", name, tc.in, report)
+		}
+		if !tc.lock.TryLock() {
+			t.Errorf("%s: its lock is kept", name)
 		}
 	}
 }

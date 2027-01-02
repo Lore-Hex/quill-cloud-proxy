@@ -402,6 +402,7 @@ func (c *nearAISingleConnection) dialTLS(ctx context.Context, network, address s
 	if err != nil {
 		return nil, err
 	}
+	defer panicguard.CloseOnPanic(raw)
 	tlsConn := tls.Client(raw, &tls.Config{
 		MinVersion: tls.VersionTLS12,
 		ServerName: strings.TrimSuffix(c.expected, ":443"),

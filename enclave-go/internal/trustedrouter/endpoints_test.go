@@ -205,6 +205,9 @@ func TestBothDialersAreTagged(t *testing.T) {
 	if conn, err := transport.DialTLSContext(t.Context(), "tcp", "a.example:443"); conn != near || err != nil {
 		t.Errorf("a dial became %v, %v", conn, err)
 	}
+	if plain := markDialFailures(&http.Transport{}); plain.DialTLSContext != nil {
+		t.Error("a transport without a TLS dialer got one, so net/http makes no TLS connection itself")
+	}
 }
 
 func TestFallsThroughWhenThePrimaryCannotBeDialled(t *testing.T) {

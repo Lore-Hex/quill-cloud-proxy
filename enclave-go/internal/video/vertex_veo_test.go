@@ -267,10 +267,17 @@ func TestVertexVeoOversizedResultIsPermanentAndReleasesSlot(t *testing.T) {
 
 func TestVertexVeoPanicReleasesSlot(t *testing.T) {
 	client := NewVertexVeoClientAt("proj", "us-central1", "https://vertex.test", staticToken, &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		if len(vertexVeoInlineSlots) != 1 {
+			t.Errorf("%d slots are taken during the retrieval, want 1", len(vertexVeoInlineSlots))
+		}
 		panic("a defect")
 	})})
 	func() {
-		defer func() { _ = recover() }()
+		defer func() {
+			if value := recover(); value != "a defect" {
+				t.Errorf("recovered %v", value)
+			}
+		}()
 		_, err := client.Retrieve(context.Background(), "", vertexTestOperation)
 		t.Errorf("err=%v, want a panic", err)
 	}()
