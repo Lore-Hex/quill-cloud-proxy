@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/pictureroom"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 	qtypes "github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 	_ "golang.org/x/image/webp"
@@ -56,6 +57,9 @@ func (e *imageInputError) ClientInputMessage() string {
 	if errors.Is(e.err, errImageTooLarge) {
 		return fmt.Sprintf("invalid image input: image too large (max %d bytes decoded)", maxImageBytes)
 	}
+	if errors.Is(e.err, errImagesTooLarge) {
+		return fmt.Sprintf("invalid image input: images too large together (max %d bytes)", MaxRequestImageBytes)
+	}
 	return "invalid image input"
 }
 
@@ -66,7 +70,31 @@ var imageFetchTransportForTest http.RoundTripper
 var (
 	errImageDimensionsTooLarge = errors.New("llm/image: image dimensions too large")
 	errImageTooLarge           = errors.New("llm/image: image too large")
+	errImagesTooLarge          = errors.New("llm/image: images too large together")
 )
+
+// MaxRequestImageBytes is what the images of one request may hold together as
+// they are sent. All of them are in memory until then, and one that is named by
+// its address takes next to nothing of the size that a request may have.
+var MaxRequestImageBytes = 100 << 20
+
+type imageBytesKey struct{}
+
+// CountingImages is the context to load the images of one upstream request with.
+func CountingImages(ctx context.Context) context.Context {
+	return context.WithValue(ctx, imageBytesKey{}, new(int))
+}
+
+func countImage(ctx context.Context, size int) error {
+	count, ok := ctx.Value(imageBytesKey{}).(*int)
+	if !ok {
+		count = new(int) // it is alone
+	}
+	if *count += size; *count > MaxRequestImageBytes {
+		return markImageInputError(errImagesTooLarge)
+	}
+	return nil
+}
 
 func markImageInputError(err error) error {
 	if err == nil {
@@ -106,6 +134,7 @@ func anthropicMessagesWithFetchedImages(
 	if body.NativeContent {
 		return history, nil
 	}
+	ctx = CountingImages(ctx)
 	messages := make([]qtypes.AnthropicMessage, 0, len(history))
 	for _, message := range history {
 		content, err := anthropicContentWithFetchedImages(ctx, message.Content)
@@ -300,10 +329,17 @@ func normalizeImageBytesUnchecked(mediaType string, data []byte) (string, []byte
 		mediaType = "image/jpeg"
 	}
 	switch mediaType {
+	case "image/jpeg", "image/png", "image/gif", "image/webp":
+	default:
+		return "", nil, fmt.Errorf("llm/image: unsupported image media type")
+	}
+	config, err := validateImageConfig(data)
+	if err != nil {
+		return "", nil, err
+	}
+	defer pictureroom.Hold(config.Width, config.Height)()
+	switch mediaType {
 	case "image/jpeg":
-		if err := validateImageConfig(data); err != nil {
-			return "", nil, err
-		}
 		img, format, err := image.Decode(bytes.NewReader(data))
 		if err != nil {
 			return "", nil, fmt.Errorf("llm/image: decode jpeg: %w", err)
@@ -319,19 +355,12 @@ func normalizeImageBytesUnchecked(mediaType string, data []byte) (string, []byte
 	case "image/png", "image/gif":
 		// A GIF goes on as a PNG of its first frame, which is all that models
 		// read of one, because not every provider takes the format.
-		if err := validateImageConfig(data); err != nil {
-			return "", nil, err
-		}
 		img, format, err := image.Decode(bytes.NewReader(data))
 		if err != nil {
 			return "", nil, fmt.Errorf("llm/image: decode png or gif: %w", err)
 		}
 		if format == "gif" {
 			// A frame may cover a part of the picture only.
-			config, _, err := image.DecodeConfig(bytes.NewReader(data))
-			if err != nil {
-				return "", nil, fmt.Errorf("llm/image: decode gif: %w", err)
-			}
 			whole := image.NewNRGBA(image.Rect(0, 0, config.Width, config.Height))
 			draw.Draw(whole, img.Bounds(), img, img.Bounds().Min, draw.Src)
 			img = whole
@@ -341,10 +370,7 @@ func normalizeImageBytesUnchecked(mediaType string, data []byte) (string, []byte
 			return "", nil, fmt.Errorf("llm/image: encode png: %w", err)
 		}
 		return "image/png", out.Bytes(), nil
-	case "image/webp":
-		if err := validateImageConfig(data); err != nil {
-			return "", nil, err
-		}
+	default:
 		_, format, err := image.Decode(bytes.NewReader(data))
 		if err != nil {
 			return "", nil, fmt.Errorf("llm/image: decode webp: %w", err)
@@ -355,26 +381,27 @@ func normalizeImageBytesUnchecked(mediaType string, data []byte) (string, []byte
 		// x/image/webp is decode-only. Preserve the validated WebP bytes so
 		// image-generation routes can honor their promised output format.
 		return mediaType, data, nil
-	default:
-		return "", nil, fmt.Errorf("llm/image: unsupported image media type")
 	}
 }
 
-func validateImageConfig(data []byte) error {
+func validateImageConfig(data []byte) (image.Config, error) {
 	config, _, err := image.DecodeConfig(bytes.NewReader(data))
 	if err != nil {
-		return fmt.Errorf("llm/image: decode config: %w", err)
+		return config, fmt.Errorf("llm/image: decode config: %w", err)
 	}
 	if config.Width <= 0 || config.Height <= 0 {
-		return fmt.Errorf("llm/image: invalid image dimensions")
+		return config, fmt.Errorf("llm/image: invalid image dimensions")
 	}
 	if config.Width > maxImageDimension || config.Height > maxImageDimension {
-		return errImageDimensionsTooLarge
+		return config, errImageDimensionsTooLarge
 	}
 	if config.Width > maxImagePixels/config.Height {
-		return errImageDimensionsTooLarge
+		return config, errImageDimensionsTooLarge
 	}
-	return nil
+	if pictureroom.TooManyScans(data) {
+		return config, errors.New("llm/image: too many scans")
+	}
+	return config, nil
 }
 
 func contentTypeMedia(value string) string {

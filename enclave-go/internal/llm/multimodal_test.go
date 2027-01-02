@@ -213,10 +213,10 @@ func TestNormalizeImageBytesRejectsHugeDimensionsBeforeDecode(t *testing.T) {
 // Lossless full-page scans (5184x5184, about 26.9M pixels) are accepted by
 // OpenAI "original" detail; the gateway must not reject them first.
 func TestNormalizeImageBytesAcceptsLargePageScanDimensions(t *testing.T) {
-	if err := validateImageConfig(pngHeaderWithDimensions(t, 5184, 5184)); err != nil {
+	if _, err := validateImageConfig(pngHeaderWithDimensions(t, 5184, 5184)); err != nil {
 		t.Fatalf("5184x5184 rejected: %v", err)
 	}
-	if err := validateImageConfig(pngHeaderWithDimensions(t, 5793, 5793)); err == nil {
+	if _, err := validateImageConfig(pngHeaderWithDimensions(t, 5793, 5793)); err == nil {
 		t.Fatal("5793x5793 accepted past the pixel cap")
 	}
 }

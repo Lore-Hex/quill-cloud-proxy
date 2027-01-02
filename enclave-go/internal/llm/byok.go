@@ -1020,6 +1020,7 @@ func openAICompatibleMessagesWithFetchedImages(
 	ctx context.Context,
 	body *qtypes.AnthropicMessagesRequest,
 ) ([]chatMessage, error) {
+	ctx = CountingImages(ctx)
 	msgs := make([]chatMessage, 0, len(body.Messages)+1)
 	if body.System != "" {
 		msgs = append(msgs, chatMessage{Role: "system", Content: body.System})
@@ -1276,7 +1277,14 @@ func LoadNormalizedImage(ctx context.Context, raw string) (string, []byte, error
 	if !takesGIFs(ctx) && (contentTypeMedia(mediaType) == "image/gif" || bytes.HasPrefix(data, []byte("GIF8"))) {
 		return "", nil, markImageInputError(errors.New("llm/image: unsupported image media type"))
 	}
-	return normalizeImageBytes(mediaType, data)
+	mediaType, data, err = normalizeImageBytes(mediaType, data)
+	if err == nil {
+		err = countImage(ctx, len(data))
+	}
+	if err != nil {
+		return "", nil, err
+	}
+	return mediaType, data, nil
 }
 
 func directBaseURL(provider string) string {
