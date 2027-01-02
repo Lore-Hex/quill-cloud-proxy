@@ -6,28 +6,42 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 )
 
 // The router tells a gateway's settle and heartbeat from a stray caller's by
-// Go's own user agent, when the balancer answered with an error of its own
-// (quill-router, scripts/deploy/assert_no_billing_5xx.sh and the alert "TR
-// Gateway: billing path 5xx"). Another name here would hide such an error from
-// both: change the two there first.
+// Go's own user agent, in one case: when the balancer itself answered a 5xx
+// with statusDetails "internal_error". The deploy gate (quill-router,
+// scripts/deploy/assert_no_billing_5xx.sh) and the alert "TR Gateway: billing
+// path 5xx" leave that answer out for a caller with another name, so a gateway
+// with another name would hide it from both: change the two there first. The
+// server speaks HTTP/2, as Google's balancer does to a gateway.
 func TestSettleAndHeartbeatNameGoAsTheirUserAgent(t *testing.T) {
 	type call struct {
-		path string
-		asGo bool
+		path  string
+		major int
+		names []string
 	}
-	calls := make(chan call, 2)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		calls <- call{r.URL.Path, strings.HasPrefix(r.UserAgent(), "Go-http-client/")}
+	var mu sync.Mutex
+	var got []call
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var names []string
+		for _, value := range r.Header.Values("User-Agent") {
+			name, _, _ := strings.Cut(value, "/")
+			names = append(names, value[:min(len(name)+1, len(value))])
+		}
+		mu.Lock()
+		got = append(got, call{r.URL.Path, r.ProtoMajor, names})
+		mu.Unlock()
 		answer := `{"data":{"settled":true,"cost_microdollars":2}}`
 		if r.URL.Path == HeartbeatPath {
 			answer = `{"accepted":true,"seq":1}`
 		}
 		_, _ = io.WriteString(w, answer)
 	}))
+	server.EnableHTTP2 = true
+	server.StartTLS()
 	defer server.Close()
 	client, _ := stageDTestClient(t, nil)
 	client.httpc = server.Client()
@@ -41,12 +55,10 @@ func TestSettleAndHeartbeatNameGoAsTheirUserAgent(t *testing.T) {
 	if _, err := client.Settle(t.Context(), auth, Usage{RequestID: "request_once", InputTokens: 3, OutputTokens: 4}); err != nil {
 		t.Fatal(err)
 	}
-	close(calls)
-	var got []call
-	for c := range calls {
-		got = append(got, c)
-	}
-	if want := []call{{HeartbeatPath, true}, {settlePath, true}}; !reflect.DeepEqual(got, want) {
+	mu.Lock()
+	defer mu.Unlock()
+	goOnly := []string{"Go-http-client/"}
+	if want := []call{{HeartbeatPath, 2, goOnly}, {settlePath, 2, goOnly}}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("calls = %v, want %v", got, want)
 	}
 }
