@@ -6015,7 +6015,7 @@ func TestGenericFusionPrimitiveConfigErrorNamesRequestedModel(t *testing.T) {
 	}{
 		{trustedRouterSynthModel, trustedRouterSynthTool, "trustedrouter/synth requires an explicit preset or analysis_models", ""},
 		{trustedRouterSynthCodeModel, trustedRouterSynthTool, "trustedrouter/synth-code requires an explicit preset or analysis_models", ""},
-		{trustedRouterSelectorModel, trustedRouterSelectorTool, "trustedrouter/selector requires selector_models, an explicit preset, or analysis_models", "trustedrouter/synth"},
+		{trustedRouterSelectorModel, trustedRouterSelectorTool, "trustedrouter/selector requires analysis_models, the models to choose between, or an explicit preset", "trustedrouter/synth"},
 	}
 	for _, tc := range cases {
 		req := &types.OpenAIChatRequest{Model: tc.model}
@@ -6036,10 +6036,55 @@ func TestGenericFusionPrimitiveConfigErrorNamesRequestedModel(t *testing.T) {
 			t.Fatalf("%s: message = %q names %q", tc.model, adapterErr.Message, tc.notWant)
 		}
 	}
-	// Selector with its own models configured is accepted.
+	// A selector is accepted with its panel, and not with its judges alone.
 	selector := fusionConfig{Mode: fusionModeSelector, SelectorModels: []string{"minimax/minimax-m3"}}
+	if err := validateGenericFusionConfig(selector, trustedRouterSelectorModel); err == nil {
+		t.Fatal("a selector without a panel was accepted")
+	}
+	selector.AnalysisModels = []string{"minimax/minimax-m3"}
 	if err := validateGenericFusionConfig(selector, trustedRouterSelectorModel); err != nil {
 		t.Fatalf("configured selector rejected: %v", err)
+	}
+}
+
+// A model without a panel of its own needs one from the request. The models that
+// judge the answers don't replace it, and neither does an empty list. The client
+// is told so before the control plane is asked for anything.
+func TestARequestWithoutAPanelIsToldSo(t *testing.T) {
+	const ask = `"messages":[{"role":"user","content":"compare options"}],"input":"compare options"`
+	for name, body := range map[string]string{
+		"selector models":         `"model":"trustedrouter/selector","plugins":[{"id":"selector","selector_models":["model/judge"]}],`,
+		"one selector model":      `"model":"trustedrouter/selector","plugins":[{"id":"selector","selector_model":"model/judge"}],`,
+		"every other list":        `"model":"trustedrouter/selector","plugins":[{"id":"selector","selector_models":["model/judge"],"judge_models":["model/judge"],"final_models":["model/final"]}],`,
+		"an empty panel":          `"model":"trustedrouter/selector","plugins":[{"id":"selector","selector_models":["model/judge"],"analysis_models":[]}],`,
+		"an empty panel, preset":  `"model":"trustedrouter/synth","plugins":[{"id":"synth","preset":"quality","analysis_models":[]}],`,
+		"selector as a tool":      `"model":"trustedrouter/selector","tools":[{"type":"trustedrouter:selector","parameters":{"selector_models":["model/judge"]}}],`,
+		"selector of synth":       `"model":"trustedrouter/synth","plugins":[{"id":"selector","selector_models":["model/judge"]}],`,
+		"selector of synth-code":  `"model":"trustedrouter/synth-code","tools":[{"type":"trustedrouter:selector","parameters":{"selector_models":["model/judge"]}}],`,
+		"synth plugin, selector":  `"model":"trustedrouter/selector","plugins":[{"id":"synth","selector_models":["model/judge"]}],`,
+		"another way to write it": `"model":" TrustedRouter/Selector ","plugins":[{"id":"selector","selector_models":["model/judge"]}],`,
+	} {
+		for _, path := range []string{"/v1/chat/completions", "/v1/responses"} {
+			if path == "/v1/responses" && strings.Contains(body, `"tools"`) {
+				continue // it does not take this tool
+			}
+			for _, mode := range []string{"", `"stream":true,`} {
+				t.Run(name+path+mode, func(t *testing.T) {
+					sent, other := "{"+mode+body+ask+"}", `,"input":"compare options"`
+					if path == "/v1/responses" {
+						other = `"messages":[{"role":"user","content":"compare options"}],`
+					}
+					plane, provider := &runPlane{}, &runProvider{}
+					reply := runRequests(t, plane, provider, path, strings.Replace(sent, other, "", 1))
+					if !strings.HasPrefix(reply, "HTTP/1.1 400 ") || !strings.Contains(reply, " requires ") || !strings.Contains(reply, "analysis_models") {
+						t.Fatalf("reply = %s", reply)
+					}
+					if bill := plane.bill(); strings.Contains(bill, "/authorize") || len(provider.steps) != 0 {
+						t.Fatalf("asked %s and ran %v", bill, provider.steps)
+					}
+				})
+			}
+		}
 	}
 }
 
