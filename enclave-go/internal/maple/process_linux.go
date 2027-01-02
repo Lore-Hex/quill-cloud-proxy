@@ -16,6 +16,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 )
 
 const (
@@ -126,10 +128,13 @@ func startShared() (*sharedHelper, error) {
 	ended := make(chan struct{})
 	go func() {
 		defer close(ended)
-		logSessions(stdout)
+		defer panicguard.Catch("maple_helper", "", nil)
+		defer stopNetwork()
+		defer stop()
+		panicguard.Step("maple_reports", "", func() { logSessions(stdout) })
+		// Nobody reads its reports any more, so it ends (stop, below).
+		_ = stdout.Close()
 		_ = cmd.Wait()
-		stop()
-		stopNetwork()
 	}()
 	return &sharedHelper{
 		dial: func(ctx context.Context) (net.Conn, error) {

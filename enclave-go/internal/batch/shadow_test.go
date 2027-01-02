@@ -16,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch/format3"
@@ -921,6 +922,22 @@ func TestShadowCountsLine(t *testing.T) {
 	if len(recorder.observations()) != 0 || r.countsLine() != zero {
 		t.Fatal("an observation outside the enums was taken")
 	}
+}
+
+func TestTheCountsAreLoggedAfterALineThatPanics(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, stop := context.WithTimeout(t.Context(), 2*shadowCountsEvery+time.Second)
+		defer stop()
+		lines := 0
+		newShadowRuntime(nil).logCounts(ctx, shadowCountsEvery, func(string, ...any) {
+			if lines++; lines == 1 {
+				panic("a defect")
+			}
+		})
+		if lines != 2 {
+			t.Errorf("%d lines, want 2", lines)
+		}
+	})
 }
 
 // A side field is encoded with the artifact, as its last field, and today's

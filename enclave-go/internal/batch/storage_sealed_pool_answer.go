@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch/sealedfmt"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 )
 
 // The stored answers of a sealed Pool job (docs/design/sealed-pool-orders.md,
@@ -126,10 +127,19 @@ func (s *Service) loadSealedPoolStates(ctx context.Context, aj auctionJob) (stat
 		mu       sync.Mutex
 		firstErr error
 	)
+	failed := func(err error) {
+		mu.Lock()
+		if firstErr == nil {
+			firstErr = err
+		}
+		mu.Unlock()
+		cancel()
+	}
 	for range min(max(1, s.concurrency), len(named)) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			defer panicguard.Catch("sealed_pool_load", "", failed)
 			for index := range indexes {
 				state, readErr := s.readSealedPoolAnswer(workCtx, aj.storage, index, runs[index])
 				switch {
@@ -138,12 +148,7 @@ func (s *Service) loadSealedPoolStates(ctx context.Context, aj auctionJob) (stat
 				case errors.Is(readErr, ErrNotFound):
 					absent[index] = true
 				default:
-					mu.Lock()
-					if firstErr == nil {
-						firstErr = readErr
-					}
-					mu.Unlock()
-					cancel()
+					failed(readErr)
 				}
 			}
 		}()

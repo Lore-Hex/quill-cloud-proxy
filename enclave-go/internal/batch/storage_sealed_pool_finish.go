@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch/sealedfmt"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 )
 
@@ -176,6 +177,7 @@ func (p *sealedPoolPass) cancelOrder(ctx context.Context, ending sealedPoolEndin
 	p.canceling.Add(1)
 	go func() {
 		defer p.canceling.Done()
+		defer panicguard.Catch("sealed_pool_cancel", "", nil)
 		answer, err := s.auction.Orders.AuctionOrderCancel(ctx, trustedrouter.AuctionOrderCancelRequest{
 			OrderID: m.Pool.OrderID, APIKeyLookupHash: m.Owner,
 		})
@@ -204,6 +206,7 @@ func (p *sealedPoolPass) storeErrorAnswers(ctx context.Context, pending []int, s
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
+			defer panicguard.Catch("sealed_pool_answers", "", func(err error) { cancel(err) })
 			for index := range indexes {
 				customID := input.Requests[index].CustomID
 				state, err := s.storeSealedPoolAnswerAgain(ctx, p.op, index, run, Result{
@@ -235,13 +238,18 @@ func (p *sealedPoolPass) storeErrorAnswers(ctx context.Context, pending []int, s
 // storeSealedPoolAnswerAgain is storeSealedPoolAnswer, made again when the
 // store did not answer, as an ordinary Pool job's result is.
 func (s *Service) storeSealedPoolAnswerAgain(ctx context.Context, op *storageOperation, index int, run string, result Result, grantID string, capped auctionCappedTokens) (auctionItemState, error) {
-	state, err := s.storeSealedPoolAnswer(ctx, op, index, run, result, grantID, capped)
+	store := func(ctx context.Context) (state auctionItemState, err error) {
+		err = panicguard.Try("sealed_pool_answer", "", func() (err error) {
+			state, err = s.storeSealedPoolAnswer(ctx, op, index, run, result, grantID, capped)
+			return err
+		})
+		return state, err
+	}
+	state, err := store(ctx)
 	if err == nil || op.stoppedError() != nil || ctx.Err() != nil {
 		return state, err
 	}
-	return repeatUnanswered(ctx, s, func(ctx context.Context) (auctionItemState, error) {
-		return s.storeSealedPoolAnswer(ctx, op, index, run, result, grantID, capped)
-	})
+	return repeatUnanswered(ctx, s, store)
 }
 
 // sealedPoolErrorMessage is the text beside the code of an item that has no

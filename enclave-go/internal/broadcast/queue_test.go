@@ -1,9 +1,12 @@
 package broadcast
 
 import (
+	"context"
 	"fmt"
+	"net/http"
 	"sync"
 	"testing"
+	"testing/synctest"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 )
@@ -97,5 +100,54 @@ func TestContentQueueConcurrentEnqueueStaysBounded(t *testing.T) {
 	}
 	if queue.queuedBytes > queue.maxBytes {
 		t.Fatalf("queued bytes = %d, max = %d", queue.queuedBytes, queue.maxBytes)
+	}
+}
+
+type roundTrips func(*http.Request) (*http.Response, error)
+
+func (f roundTrips) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestContentQueueOutlivesAPanic(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sent := 0
+		queue := NewQueue(QueueOptions{Size: 4, Workers: 1, MaxBytes: 64, MaxJobBytes: 64, HTTPClient: &http.Client{
+			Transport: roundTrips(func(*http.Request) (*http.Response, error) {
+				if sent++; sent == 1 {
+					panic("a defect")
+				}
+				return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+			}),
+		}})
+		for _, id := range []string{"first", "second"} {
+			job := contentJob(id, "answer")
+			job.Destinations[0].Type, job.Destinations[0].Endpoint = "webhook", "https://destination.example/hook"
+			if !queue.Enqueue(job) {
+				t.Fatal("enqueue failed")
+			}
+		}
+		ctx, stop := context.WithCancel(t.Context())
+		queue.Start(ctx)
+		synctest.Wait()
+		stop()
+		if sent != 2 {
+			t.Errorf("%d answers were sent on, want 2", sent)
+		}
+	})
+}
+
+func TestOneDestinationsPanicLeavesTheNextOne(t *testing.T) {
+	sent := 0
+	client := &http.Client{Transport: roundTrips(func(*http.Request) (*http.Response, error) {
+		if sent++; sent == 1 {
+			panic("a defect")
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+	})}
+	job := contentJob("first", "answer")
+	job.Destinations[0].Type, job.Destinations[0].Endpoint = "webhook", "https://destination.example/hook"
+	job.Destinations = append(job.Destinations, job.Destinations[0])
+	DeliverContent(t.Context(), client, job.Cache, job.Destinations, job.Generation, job.Input, job.Output)
+	if sent != 2 {
+		t.Errorf("%d destinations were sent the answer, want 2", sent)
 	}
 }

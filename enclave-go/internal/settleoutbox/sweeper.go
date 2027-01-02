@@ -205,25 +205,29 @@ func (s *Sweeper) run(ctx context.Context) {
 			return
 		case <-ticker.C:
 		}
-		report, err := s.Sweep(ctx)
-		if report.SenderRefused {
-			// Outside the replay path. The fixed marker contains no request or
-			// account data; GCS finalization drives the independent alert.
-			attentionCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			if markerErr := s.signalSenderRefused(attentionCtx); markerErr != nil {
-				s.logf("settle_outbox.attention_marker_failed")
-			}
-			cancel()
+		panicguard.Step("settle_sweep", "", func() { s.sweepAndReport(ctx) })
+	}
+}
+
+func (s *Sweeper) sweepAndReport(ctx context.Context) {
+	report, err := s.Sweep(ctx)
+	if report.SenderRefused {
+		// Outside the replay path. The fixed marker contains no request or
+		// account data; GCS finalization drives the independent alert.
+		attentionCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		if markerErr := s.signalSenderRefused(attentionCtx); markerErr != nil {
+			s.logf("settle_outbox.attention_marker_failed")
 		}
-		if err != nil && !errors.Is(err, ErrSenderRefused) && ctx.Err() == nil {
-			s.logf("settle_outbox.sweep_failed owner=%q err=%q", s.owner, err.Error())
-		}
-		if report.Listed > 0 || report.OrphanLeases > 0 {
-			// The counter line the alert reads: a non-zero dead or
-			// quarantined count pages (infra/gcp/settle-outbox/main.tf).
-			s.logf("settle_outbox.sweep owner=%q pending=%d claimed=%d settled=%d dead=%d quarantined=%d retried=%d skipped=%d orphan_leases=%d",
-				s.owner, report.Listed, report.Claimed, report.Settled, report.Dead, report.Quarantined, report.Retried, report.Skipped, report.OrphanLeases)
-		}
+		cancel()
+	}
+	if err != nil && !errors.Is(err, ErrSenderRefused) && ctx.Err() == nil {
+		s.logf("settle_outbox.sweep_failed owner=%q err=%q", s.owner, err.Error())
+	}
+	if report.Listed > 0 || report.OrphanLeases > 0 {
+		// The counter line the alert reads: a non-zero dead or
+		// quarantined count pages (infra/gcp/settle-outbox/main.tf).
+		s.logf("settle_outbox.sweep owner=%q pending=%d claimed=%d settled=%d dead=%d quarantined=%d retried=%d skipped=%d orphan_leases=%d",
+			s.owner, report.Listed, report.Claimed, report.Settled, report.Dead, report.Quarantined, report.Retried, report.Skipped, report.OrphanLeases)
 	}
 }
 
@@ -271,7 +275,12 @@ func (s *Sweeper) Sweep(ctx context.Context) (Report, error) {
 		if ctx.Err() != nil {
 			return report, ctx.Err()
 		}
-		result, err := s.sweepObject(ctx, object)
+		// An entry that this code fails on stays, and the ones behind it get their turn.
+		result := objectResult{outcome: OutcomeSkipped}
+		err := panicguard.Try("settle_entry", "", func() (err error) {
+			result, err = s.sweepObject(ctx, object)
+			return err
+		})
 		if result.claimed {
 			report.Claimed++
 		}
@@ -325,26 +334,35 @@ func (s *Sweeper) sweepLeases(ctx context.Context) (int, error) {
 		if ctx.Err() != nil {
 			return dropped, ctx.Err()
 		}
-		rest := strings.TrimPrefix(meta.Name, s.leasePrefix)
-		stored, err := s.store.Get(ctx, meta.Name)
-		if err != nil {
-			continue
-		}
-		var current lease
-		if json.Unmarshal(stored.Data, &current) == nil && current.Until > now {
-			continue
-		}
-		if _, err := s.store.Get(ctx, s.prefix+rest); !errors.Is(err, batch.ErrNotFound) {
-			continue
-		}
-		if err := s.store.Delete(ctx, meta.Name, stored.Generation); err != nil && !errors.Is(err, batch.ErrPrecondition) {
-			s.logf("settle_outbox.sweep_lease_delete_failed owner=%q lease=%q err=%q", s.owner, meta.Name, err.Error())
-			continue
-		}
-		dropped++
-		s.logf("settle_outbox.sweep_orphan_lease_dropped owner=%q lease=%q", s.owner, meta.Name)
+		panicguard.Step("settle_orphan", "", func() {
+			if s.sweepLease(ctx, meta, now) {
+				dropped++
+			}
+		})
 	}
 	return dropped, nil
+}
+
+// sweepLease reports whether it dropped this lease.
+func (s *Sweeper) sweepLease(ctx context.Context, meta batch.ObjectMeta, now int64) bool {
+	rest := strings.TrimPrefix(meta.Name, s.leasePrefix)
+	stored, err := s.store.Get(ctx, meta.Name)
+	if err != nil {
+		return false
+	}
+	var current lease
+	if json.Unmarshal(stored.Data, &current) == nil && current.Until > now {
+		return false
+	}
+	if _, err := s.store.Get(ctx, s.prefix+rest); !errors.Is(err, batch.ErrNotFound) {
+		return false
+	}
+	if err := s.store.Delete(ctx, meta.Name, stored.Generation); err != nil && !errors.Is(err, batch.ErrPrecondition) {
+		s.logf("settle_outbox.sweep_lease_delete_failed owner=%q lease=%q err=%q", s.owner, meta.Name, err.Error())
+		return false
+	}
+	s.logf("settle_outbox.sweep_orphan_lease_dropped owner=%q lease=%q", s.owner, meta.Name)
+	return true
 }
 
 func (s *Sweeper) setPageToken(token string) {
@@ -488,6 +506,8 @@ func (s *Sweeper) claim(ctx context.Context, rest string) (claim, bool, error) {
 // once the backoff passes. The backoff doubles per attempt and never exceeds
 // the lease, so a sibling can always pick the object up within one lease.
 func (s *Sweeper) releaseLease(ctx context.Context, held claim) {
+	// The caller has the answer to the replay, and says it in any case.
+	defer panicguard.Catch("settle_lease", "", nil)
 	next := lease{Until: s.now().Add(s.backoff(held.attempts)).UnixMilli(), Attempts: held.attempts}
 	data, err := json.Marshal(next)
 	if err != nil {

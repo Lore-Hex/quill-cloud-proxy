@@ -13,6 +13,8 @@ import (
 	"io"
 	"sync"
 	"time"
+
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 )
 
 const (
@@ -241,7 +243,12 @@ func (p *EnvelopeProtector) sealKey(ctx context.Context, batchID string) ([]byte
 		p.completeDEKFlight(flightKey, flight, err)
 		return nil, nil, err
 	}
-	wrapped, err := p.KMS.WrapDEK(ctx, p.KeyName, dek, batchKeyAAD(batchID))
+	// An error also for a panic: others wait for the flight to end.
+	var wrapped []byte
+	err := panicguard.Try("batch_key", "", func() (err error) {
+		wrapped, err = p.KMS.WrapDEK(ctx, p.KeyName, dek, batchKeyAAD(batchID))
+		return err
+	})
 	if err != nil {
 		clear(dek)
 		err = fmt.Errorf("batch wrap key: %w", err)
@@ -292,7 +299,11 @@ func (p *EnvelopeProtector) openKey(ctx context.Context, batchID string, wrapped
 	p.flights[flightKey] = flight
 	p.cacheMu.Unlock()
 
-	dek, err := p.KMS.UnwrapDEK(ctx, p.KeyName, wrapped, batchKeyAAD(batchID))
+	var dek []byte
+	err := panicguard.Try("batch_key", "", func() (err error) {
+		dek, err = p.KMS.UnwrapDEK(ctx, p.KeyName, wrapped, batchKeyAAD(batchID))
+		return err
+	})
 	if err != nil {
 		p.completeDEKFlight(flightKey, flight, err)
 		return nil, err

@@ -52,6 +52,8 @@ import (
 
 	"golang.org/x/crypto/acme"
 	"golang.org/x/crypto/acme/autocert"
+
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 )
 
 // DNS01Config carries everything the renewer needs at construction
@@ -142,7 +144,7 @@ func StartDNS01Renewer(ctx context.Context, cfg DNS01Config) {
 	if cfg.RenewWithinDuration == 0 {
 		cfg.RenewWithinDuration = 30 * 24 * time.Hour
 	}
-	if cfg.CheckEvery == 0 {
+	if cfg.CheckEvery <= 0 {
 		cfg.CheckEvery = 6 * time.Hour
 	}
 	if cfg.HTTPClient == nil {
@@ -157,13 +159,17 @@ func StartDNS01Renewer(ctx context.Context, cfg DNS01Config) {
 		// converts the short-fuse EAB into a durable CA account (shared via
 		// the account-key cache, so one success covers the whole fleet).
 		// Retried each tick until it succeeds; never blocks renewal.
-		registered := preRegisterFallbackCAs(ctx, cfg, false)
+		registered := false
+		check := func(failed string) {
+			registered = preRegisterFallbackCAs(ctx, cfg, registered)
+			if err := panicguard.Try("dns01_renewal", "", func() error { return maybeRenewDNS01(ctx, cfg) }); err != nil {
+				fmt.Fprintf(maybeStderr, "dns01_renewer.%s err=%v\n", failed, err)
+			}
+		}
 
 		// One-shot check on startup so a deploy during an active
 		// outage doesn't have to wait one tick.
-		if err := maybeRenewDNS01(ctx, cfg); err != nil {
-			fmt.Fprintf(maybeStderr, "dns01_renewer.startup_check_failed err=%v\n", err)
-		}
+		check("startup_check_failed")
 		tick := time.NewTicker(cfg.CheckEvery)
 		defer tick.Stop()
 		for {
@@ -171,10 +177,7 @@ func StartDNS01Renewer(ctx context.Context, cfg DNS01Config) {
 			case <-ctx.Done():
 				return
 			case <-tick.C:
-				registered = preRegisterFallbackCAs(ctx, cfg, registered)
-				if err := maybeRenewDNS01(ctx, cfg); err != nil {
-					fmt.Fprintf(maybeStderr, "dns01_renewer.check_failed err=%v\n", err)
-				}
+				check("check_failed")
 			}
 		}
 	}()
@@ -299,7 +302,7 @@ func preRegisterFallbackCAs(ctx context.Context, cfg DNS01Config, alreadyDone bo
 	done := true
 	for _, ca := range cfg.FallbackCAs {
 		attempt, cancel := context.WithTimeout(ctx, time.Minute)
-		err := registerCA(attempt, cfg, ca)
+		err := panicguard.Try("dns01_account", "", func() error { return registerCA(attempt, cfg, ca) })
 		cancel()
 		if err != nil {
 			fmt.Fprintf(maybeStderr,
@@ -343,7 +346,7 @@ func runDNS01Orders(ctx context.Context, cfg DNS01Config) error {
 		// Bound a whole order, not only individual HTTP calls. A CA's retry
 		// loop must never consume the lifetime of the fallback renewer.
 		attempt, cancel := context.WithTimeout(ctx, 8*time.Minute)
-		err := orderCA(attempt, cfg, ca)
+		err := panicguard.Try("dns01_order", "", func() error { return orderCA(attempt, cfg, ca) })
 		cancel()
 		if err == nil {
 			if index > 0 {

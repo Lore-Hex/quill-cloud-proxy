@@ -21,6 +21,8 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 )
 
 const (
@@ -1393,7 +1395,8 @@ func (p *releasePoller) pollOnceWithStatus(ctx context.Context) (*acceptedReleas
 	if err != nil {
 		return nil, nil, err
 	}
-	defer resp.Body.Close()
+	// Not in the way of a release that was accepted: it is announced once.
+	defer panicguard.Step("privatemode_release", "", func() { _ = resp.Body.Close() })
 	if resp.StatusCode == http.StatusServiceUnavailable {
 		// Sidecar has not verified a release yet; keep current manifest while
 		// still forwarding safe fixed-vocabulary check visibility if present.
@@ -1466,13 +1469,15 @@ func (p *releasePoller) logRefusal(computedSHA string, err error) {
 
 func (p *releasePoller) run(ctx context.Context, updates chan acceptedRelease, checks chan sidecarCheckStatus) {
 	for {
-		rel, checkUpdate, err := p.pollOnceWithStatus(ctx)
-		if checkUpdate != nil && checks != nil {
-			sendCoalesced(ctx, checks, *checkUpdate)
-		}
-		if err == nil && rel != nil {
-			sendCoalesced(ctx, updates, *rel)
-		}
+		panicguard.Step("privatemode_release", "", func() {
+			rel, checkUpdate, err := p.pollOnceWithStatus(ctx)
+			if checkUpdate != nil && checks != nil {
+				sendCoalesced(ctx, checks, *checkUpdate)
+			}
+			if err == nil && rel != nil {
+				sendCoalesced(ctx, updates, *rel)
+			}
+		})
 		select {
 		case <-ctx.Done():
 			return

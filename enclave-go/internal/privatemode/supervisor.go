@@ -10,6 +10,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/streamhttp"
 )
 
@@ -392,6 +393,9 @@ func (s *releaseSupervisor) runWithContexts(
 		relCopy.manifest = bytes.Clone(rel.manifest)
 		startedAt := s.now()
 		go func() {
+			defer panicguard.Catch("privatemode_start", "", func(err error) {
+				startResultCh <- startOutcome{port: port, rel: relCopy, err: err}
+			})
 			client, exited, done, stopFn, err := s.start(ctx, relCopy.manifest, port)
 			if err != nil {
 				startResultCh <- startOutcome{port: port, rel: relCopy, err: err}

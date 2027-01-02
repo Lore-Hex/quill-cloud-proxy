@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 )
 
@@ -524,6 +525,7 @@ func (l *jobLease) maintain(ctx context.Context, cancel context.CancelFunc) func
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
+		defer panicguard.Catch("batch_lease", "", func(error) { cancel() })
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {
@@ -558,6 +560,7 @@ func (l *jobLease) maintainManaged(ctx context.Context, cancel context.CancelFun
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
+		defer panicguard.Catch("batch_lease", "", func(error) { cancel() })
 		interval := l.service.heartbeatInterval()
 		for {
 			// One schedule with the original heartbeat: the next renewal is an
@@ -701,6 +704,7 @@ func (s *Service) Start(ctx context.Context) {
 		}
 		go func() {
 			defer s.work.leave()
+			defer panicguard.Catch("batch_task", "", nil)
 			task(ctx)
 		}()
 	}
@@ -916,9 +920,11 @@ func (s *Service) workerLoop(ctx context.Context) {
 	ticker := time.NewTicker(s.poll)
 	defer ticker.Stop()
 	for {
-		if err := s.runAvailable(ctx); err != nil && ctx.Err() == nil {
-			s.logf("batch.worker_error worker_id=%q err=%q", s.workerID, err.Error())
-		}
+		panicguard.Step("batch_scan", "", func() {
+			if err := s.runAvailable(ctx); err != nil && ctx.Err() == nil {
+				s.logf("batch.worker_error worker_id=%q err=%q", s.workerID, err.Error())
+			}
+		})
 		select {
 		case <-ctx.Done():
 			return
@@ -962,6 +968,7 @@ objectsLoop:
 		go func(name string) {
 			defer wait.Done()
 			defer func() { <-limit }()
+			defer panicguard.Catch("batch_job", "", nil)
 			claimed, generation, ok, err := s.claim(ctx, name)
 			if err != nil {
 				s.logf("batch.claim_failed object=%q err=%q", name, err.Error())
@@ -1377,6 +1384,12 @@ func (s *Service) process(ctx context.Context, job job, generation int64) error 
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			defer panicguard.Catch("batch_item", "", func(err error) {
+				select {
+				case completed <- completedItem{err: err}:
+				case <-workerCtx.Done():
+				}
+			})
 			for index := range work {
 				state, err := s.executeAndCheckpoint(workerCtx, job, payload.APIKeyLookupHash, index, payload.Requests[index])
 				if errors.Is(err, errItemLeft) {
@@ -1407,6 +1420,12 @@ func (s *Service) process(ctx context.Context, job job, generation int64) error 
 	go func() {
 		wg.Wait()
 		close(completed)
+	}()
+	// However this ends, the workers have ended before the input is cleared.
+	defer func() {
+		stopWorkers()
+		for range completed {
+		}
 	}()
 
 	var processErr error
@@ -1543,10 +1562,15 @@ func (s *Service) executeItem(ctx context.Context, job job, apiKeyLookupHash str
 // executeItemWithError is executeItem that also returns the executor's error,
 // for the sealed run, which tells a response too large to return from the
 // other failures. The result is executeItem's in every case.
-func (s *Service) executeItemWithError(ctx context.Context, job job, apiKeyLookupHash string, index int, item Request) (Result, error) {
+func (s *Service) executeItemWithError(ctx context.Context, job job, apiKeyLookupHash string, index int, item Request) (result Result, failure error) {
 	defer clear(item.Body)
 	started := time.Now()
-	result := Result{ID: resultID(job.ID, item.CustomID), CustomID: item.CustomID}
+	result = Result{ID: resultID(job.ID, item.CustomID), CustomID: item.CustomID}
+	// The item has run, and can have been charged for. It gets this end and is not run
+	// again, as after any other failure.
+	defer panicguard.Catch("batch_item", "", func(err error) {
+		result, failure = itemThatFailed(result, err), err
+	})
 	status, requestID, body, attempts, err := s.invokeOnce(ctx, job, apiKeyLookupHash, index, item.Body)
 	if errors.Is(err, errSealedTooLateToStart) {
 		// A sealed item refused at the handoff did not start: it has no
@@ -1554,11 +1578,7 @@ func (s *Service) executeItemWithError(ctx context.Context, job job, apiKeyLooku
 		return result, err
 	}
 	if err != nil {
-		result.Error = map[string]any{
-			"message": err.Error(),
-			"type":    "server_error",
-			"code":    "batch_request_failed",
-		}
+		result = itemThatFailed(result, err)
 		s.logItemEnd(job.ID, index, 0, attempts, "transport_error", time.Since(started), Usage{})
 		return result, err
 	}
@@ -1584,7 +1604,18 @@ func (s *Service) executeItemWithError(ctx context.Context, job job, apiKeyLooku
 	return result, nil
 }
 
+// itemThatFailed is the result of an item whose run ended without an answer.
+func itemThatFailed(result Result, err error) Result {
+	return Result{ID: result.ID, CustomID: result.CustomID, Error: map[string]any{
+		"message": err.Error(),
+		"type":    "server_error",
+		"code":    "batch_request_failed",
+	}}
+}
+
 func (s *Service) logItemEnd(batchID string, index, status, attempts int, outcome string, elapsed time.Duration, usage Usage) {
+	// The item's end stands, whatever becomes of its line.
+	defer panicguard.Catch("batch_log", "", nil)
 	s.logf(
 		"batch.item_end id=%q index=%d status=%d attempts=%d outcome=%q elapsed_ms=%d prompt_tokens=%d completion_tokens=%d cost_microdollars=%d is_byok=%t",
 		batchID,
@@ -1912,6 +1943,12 @@ func (s *Service) loadPresentItemStates(
 		wait.Add(1)
 		go func() {
 			defer wait.Done()
+			defer panicguard.Catch("batch_load", "", func(err error) {
+				select {
+				case completed <- loadedItem{err: err}:
+				case <-workCtx.Done():
+				}
+			})
 			for index := range indexes {
 				state, err := load(workCtx, index)
 				select {

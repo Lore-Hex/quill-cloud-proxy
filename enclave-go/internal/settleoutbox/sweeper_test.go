@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -36,6 +38,9 @@ type sweepStore struct {
 	// interleave a sibling's claim into the window between a Get and a Put.
 	beforePut func(name string)
 	failPut   map[string]error
+	// beforeList runs before a List, and beforeGet before a Get, outside the lock.
+	beforeList func()
+	beforeGet  func(name string)
 }
 
 func newSweepStore() *sweepStore {
@@ -73,6 +78,9 @@ func TestRefusedSenderMarkerIsBoundedAndContainsNoTerminal(t *testing.T) {
 }
 
 func (s *sweepStore) Get(_ context.Context, name string) (batch.StoredObject, error) {
+	if s.beforeGet != nil {
+		s.beforeGet(name)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.gets[name]++
@@ -128,6 +136,9 @@ func (s *sweepStore) Delete(_ context.Context, name string, generation int64) er
 }
 
 func (s *sweepStore) List(_ context.Context, prefix string, limit int, pageToken string) ([]batch.ObjectMeta, string, error) {
+	if s.beforeList != nil {
+		s.beforeList()
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	names := make([]string, 0)
@@ -1402,5 +1413,95 @@ func TestSweepPagesPastYoungObjects(t *testing.T) {
 	}
 	if got := store.putCountPrefix(leasePrefix); got != 1 {
 		t.Fatalf("total lease puts = %d, want 1", got)
+	}
+}
+
+func TestTheSweeperOutlivesAPanic(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store := newSweepStore()
+		store.now = time.Now
+		_, rest := park(t, store, settleTerminal(bodyFor("auth_loop")), testSigner(t))
+		sweeps := 0
+		store.beforeList = func() {
+			if sweeps++; sweeps == 1 {
+				panic("a defect")
+			}
+		}
+		replay := &recordingReplayer{}
+		ctx, stop := context.WithCancel(t.Context())
+		NewSweeper(store, replay, (&logBuffer{}).logf).Start(ctx)
+		time.Sleep(3 * time.Minute)
+		synctest.Wait()
+		stop()
+		if _, filed := store.data(DonePrefix + rest); !filed || replay.count() != 1 {
+			t.Errorf("after %d sweeps: filed=%t replays=%d, want true and 1", sweeps, filed, replay.count())
+		}
+	})
+}
+
+// An entry that this code always fails on is met again on each sweep. The ones listed
+// behind it are charges too, and get their turn.
+func TestAnEntryThatAlwaysPanicsHoldsUpNoOther(t *testing.T) {
+	store := newSweepStore()
+	rests := map[string]string{}
+	for _, id := range []string{"auth_one", "auth_two", "auth_three"} {
+		name, rest := park(t, store, settleTerminal(bodyFor(id)), testSigner(t))
+		rests[name] = rest
+	}
+	first := slices.Min(slices.Collect(maps.Keys(rests)))
+	store.beforeGet = func(name string) {
+		if name == first {
+			panic("a defect")
+		}
+	}
+	replay := &recordingReplayer{}
+	if _, err := NewSweeper(store, replay, (&logBuffer{}).logf).Sweep(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	for name, rest := range rests {
+		if _, filed := store.data(DonePrefix + rest); filed != (name != first) {
+			t.Errorf("%s: filed=%t", name, filed)
+		}
+	}
+	if _, kept := store.data(first); !kept || replay.count() != 2 {
+		t.Errorf("the entry is kept=%t, and %d were replayed, want true and 2", kept, replay.count())
+	}
+}
+
+func TestAnOrphanThatAlwaysPanicsHoldsUpNoOther(t *testing.T) {
+	store := newSweepStore()
+	clock := &fakeClock{now: time.Unix(1_700_000_200, 0)}
+	data, _ := json.Marshal(lease{Owner: "sweeper_dead", Until: clock.Now().Add(-time.Second).UnixMilli(), Attempts: 1})
+	for _, rest := range []string{"settle/auth_a/aa.json", "settle/auth_b/bb.json"} {
+		if _, err := store.Put(t.Context(), leasePrefix+rest, data, batch.PutCondition{Generation: 0}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store.beforeGet = func(name string) {
+		if name == leasePrefix+"settle/auth_a/aa.json" {
+			panic("a defect")
+		}
+	}
+	report, err := newTestSweeper(store, &recordingReplayer{}, clock, nil, "sweeper_a").Sweep(t.Context())
+	if left := store.names(leasePrefix); err != nil || report.OrphanLeases != 1 || len(left) != 1 || left[0] != leasePrefix+"settle/auth_a/aa.json" {
+		t.Errorf("report = %+v, left %v: %v", report, left, err)
+	}
+}
+
+// The router refused this gateway, which stops the page, also when the lease of the entry
+// cannot be given back.
+func TestARefusedSenderStopsThePageWhateverBecomesOfTheLease(t *testing.T) {
+	store := newSweepStore()
+	clock := &fakeClock{now: time.Unix(1_700_000_200, 0)}
+	for i := range 2 {
+		park(t, store, settleTerminal(bodyFor(fmt.Sprint("auth_sender_", i))), testSigner(t))
+	}
+	replay := &recordingReplayer{answer: func(trustedrouter.FrozenTerminal) (*trustedrouter.SettleResult, error) {
+		store.beforePut = func(string) { panic("a defect") }
+		return nil, internalTokenInvalid()
+	}}
+	report, err := newTestSweeper(store, replay, clock, nil, "sweeper_a").Sweep(t.Context())
+	if !errors.Is(err, ErrSenderRefused) || !report.SenderRefused || replay.count() != 1 {
+		t.Errorf("report = %+v after %d replays: %v", report, replay.count(), err)
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch/format3"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 )
 
 // The holder marks (design, "When an epoch counts as lost"). Every five
@@ -93,7 +94,14 @@ func newHeldMarks(store TimedStore, keyring HeldKeyring, permissions *heldPermis
 func (m *heldMarks) run(ctx context.Context) {
 	for {
 		began := time.Now()
-		m.pass(ctx, began.Add(heldMarkLookLimit))
+		ended := false
+		panicguard.Step("held_marks", "", func() {
+			m.pass(ctx, began.Add(heldMarkLookLimit))
+			ended = true
+		})
+		if !ended {
+			m.forgetOthers()
+		}
 		wait := heldMarkEvery - time.Since(began)
 		if wait < time.Second {
 			wait = time.Second
@@ -112,14 +120,20 @@ func (m *heldMarks) run(ctx context.Context) {
 func (m *heldMarks) pass(ctx context.Context, lookUntil time.Time) {
 	held, storeNow, ok := m.writeAll(ctx)
 	if !ok {
-		m.mu.Lock()
-		clear(m.others)
-		m.mu.Unlock()
+		m.forgetOthers()
 		return
 	}
 	lookCtx, cancel := context.WithDeadline(ctx, lookUntil)
 	defer cancel()
 	m.look(lookCtx, held, storeNow)
+}
+
+// forgetOthers drops what earlier looks showed of other holders: a pass that did not
+// get to its look says nothing of them.
+func (m *heldMarks) forgetOthers() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	clear(m.others)
 }
 
 // writeAll writes the mark of every epoch the keyring holds, all of them
@@ -145,6 +159,7 @@ func (m *heldMarks) writeAll(ctx context.Context) ([]HeldEpoch, time.Time, bool)
 		go func(epoch HeldEpoch) {
 			defer writes.Done()
 			defer func() { <-slots }()
+			defer panicguard.Catch("held_marks", "", nil)
 			if _, sent, err := m.writeMark(epochsCtx, holderMarkName(epoch.ID, m.workerID)); err == nil {
 				m.permissions.acknowledged(epoch, sent)
 			} else {
@@ -255,7 +270,9 @@ func (m *heldMarks) look(ctx context.Context, held []HeldEpoch, storeNow time.Ti
 // names, in at most two minutes and within the time its caller gives it. It
 // reports false when the listing fails or does not end within that; a page
 // that arrives after the time is over is a listing that did not end.
-func (m *heldMarks) listMarks(ctx context.Context, prefix string) ([]TimedObject, bool) {
+func (m *heldMarks) listMarks(ctx context.Context, prefix string) (marks []TimedObject, whole bool) {
+	// The epochs behind this one are looked at all the same.
+	defer panicguard.Catch("held_marks", "", func(error) { marks, whole = nil, false })
 	ctx, cancel := context.WithTimeout(ctx, heldMarkListLimit)
 	defer cancel()
 	var all []TimedObject

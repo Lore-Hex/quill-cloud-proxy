@@ -1383,6 +1383,25 @@ func TestSealedPoolAnswerIsNotStored(t *testing.T) {
 	b.requireFilled(t)
 }
 
+// A write of an answer that ends with a panic is made again, as one that the store did
+// not answer: the item is not run again.
+func TestSealedPoolAnswerIsStoredAfterAPanic(t *testing.T) {
+	w, b := runningSealedPool(t, 3)
+	var panicked atomic.Bool
+	w.hooks.setBeforePut(func(name string) error {
+		if strings.HasPrefix(name, w.answers()) && panicked.CompareAndSwap(false, true) {
+			panic("a defect")
+		}
+		return nil
+	})
+	w.look(t.Context(), w.service)
+	w.hooks.clearHooks()
+	if !panicked.Load() || len(b.runs) != 3 || b.runs[0] != 1 {
+		t.Fatalf("panicked: %t, runs %v", panicked.Load(), b.runs)
+	}
+	b.requireFilled(t)
+}
+
 // A gateway that cannot write the job's record while it works off a grant ends
 // its pass, and lets the job go as soon as the store takes a write again: its
 // work has ended then, and not its lease.

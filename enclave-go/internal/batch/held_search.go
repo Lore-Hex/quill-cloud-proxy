@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch/format3"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 )
 
 // The two tasks that find what has to be given up (design, "Three tasks,
@@ -77,7 +78,14 @@ func (w *heldWalk) run(ctx context.Context, visit func(ctx context.Context, pref
 					// keep to its order. Nothing follows from it.
 					return
 				}
-				if ctx.Err() != nil || !visit(ctx, prefix, object) {
+				if ctx.Err() != nil {
+					return
+				}
+				// An object that this code fails on counts as finished: it is met
+				// again on the next round, and the ones behind it get their turn.
+				finished := true
+				panicguard.Step("held_visit", "", func() { finished = visit(ctx, prefix, object) })
+				if !finished {
 					return
 				}
 				w.done = object.Name
@@ -463,7 +471,7 @@ func (s *heldMarkerSearch) visit(ctx context.Context, _ string, object ObjectMet
 func heldRunEvery(ctx context.Context, run func(context.Context)) {
 	for {
 		began := time.Now()
-		run(ctx)
+		panicguard.Step("held_search", "", func() { run(ctx) })
 		wait := heldSearchEvery - time.Since(began)
 		if wait < time.Second {
 			wait = time.Second

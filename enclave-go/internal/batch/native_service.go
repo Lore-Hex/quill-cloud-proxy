@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 )
 
@@ -523,6 +524,15 @@ func (s *Service) prepareNative(
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
+			defer panicguard.Catch("batch_native", "", func(err error) {
+				errorMu.Lock()
+				defer errorMu.Unlock()
+				if firstError == nil {
+					// The hold can have been made, with no record of it: as when that
+					// record could not be stored, the next pass asks for it again.
+					firstError = errors.Join(errNativeAuthorizationCheckpoint, err)
+				}
+			})
 			for offset := range work {
 				errorMu.Lock()
 				stopped := firstError != nil
@@ -708,7 +718,9 @@ func (s *Service) ensureNativeSubmitted(
 		}
 		// Persist intent before the provider create call. A crash after the
 		// provider accepts the request must recover by token rather than submit
-		// duplicate work and retain a second copy of every prompt.
+		// duplicate work and retain a second copy of every prompt. Where it is not
+		// known to be stored, nothing was submitted: the caller goes on from before.
+		prepared := state
 		state.SubmitAttempts++
 		state.SubmitUncertain = true
 		state.SubmitUncertainAt = s.now().Unix()
@@ -716,7 +728,7 @@ func (s *Service) ensureNativeSubmitted(
 		var err error
 		generation, err = s.saveNativeState(ctx, job.ID, state, generation)
 		if err != nil {
-			return state, generation, err
+			return prepared, generation, err
 		}
 		submission, err := provider.Submit(
 			ctx,
@@ -1019,6 +1031,7 @@ func (s *Service) finishNativeResults(
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
+			defer panicguard.Catch("batch_native", "", recordError)
 			for {
 				select {
 				case <-workCtx.Done():
@@ -1047,7 +1060,7 @@ func (s *Service) finishNativeResults(
 			}
 		}()
 	}
-	readErr := provider.Results(workCtx, state.Submission, func(providerResult NativeProviderResult) error {
+	take := func(providerResult NativeProviderResult) error {
 		index := providerResult.Index
 		if index < 0 || index >= job.RequestCounts.Total {
 			return fmt.Errorf(
@@ -1089,6 +1102,11 @@ func (s *Service) finishNativeResults(
 			byteBudget.release(queued.budgetUnits)
 			return workCtx.Err()
 		}
+	}
+	// However the reading ends, what was taken until then is finished, before the caller
+	// clears the input.
+	readErr := panicguard.Try("batch_results", "", func() error {
+		return provider.Results(workCtx, state.Submission, take)
 	})
 	close(results)
 	workers.Wait()

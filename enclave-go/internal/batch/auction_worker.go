@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 )
 
@@ -166,6 +167,7 @@ func (s *Service) startAuctionPass(ctx context.Context, batchID string, fn func(
 			w.inFlightMu.Unlock()
 			w.wg.Done()
 		}()
+		defer panicguard.Catch("auction_job", "", nil)
 		fn(ctx)
 	}()
 	return auctionStartStarted
@@ -429,10 +431,12 @@ func (l *auctionJobLease) stillOwned(ctx context.Context, cancel context.CancelF
 // of the job. Storage takes about one write of an object a second; the
 // results that get ready meanwhile share the next one.
 func (l *auctionJobLease) pace(ctx context.Context) {
+	// The results are written without the pause rather than not at all.
+	defer panicguard.Catch("auction_pace", "", nil)
 	l.mu.Lock()
-	gap := auctionJobWriteGap - l.service.now().Sub(l.wroteAt)
+	wroteAt := l.wroteAt
 	l.mu.Unlock()
-	if gap > 0 {
+	if gap := auctionJobWriteGap - l.service.now().Sub(wroteAt); gap > 0 {
 		_ = l.service.auctionWait(ctx, min(gap, auctionJobWriteGap))
 	}
 }
@@ -517,9 +521,12 @@ func (l *auctionJobLease) putEncoded(ctx context.Context, next auctionJob, encod
 	}
 	name := auctionActiveJobName(next.ID)
 	cond := PutCondition{Generation: l.generation}
-	updated, err := l.service.putObject(ctx, name, encoded, cond)
+	try := func(ctx context.Context) (StoredObject, error) {
+		return l.service.tryPutObject(ctx, name, encoded, cond)
+	}
+	updated, err := try(ctx)
 	if err != nil && !errors.Is(err, ErrPrecondition) {
-		updated, err = l.service.repeatAuctionWrite(ctx, name, encoded, cond)
+		updated, err = repeatUnanswered(ctx, l.service, try)
 		if errors.Is(err, ErrPrecondition) {
 			readCtx, cancel := context.WithTimeout(ctx, auctionWriteRepeatLimit)
 			stored, getErr := l.service.store.Get(readCtx, name)
@@ -578,6 +585,7 @@ func (l *auctionJobLease) maintain(ctx context.Context, cancel context.CancelFun
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
+		defer panicguard.Catch("auction_lease", "", func(error) { cancel() })
 		wait := l.service.auctionLeaseWait
 		if wait == nil {
 			wait = auctionSleepDefault
@@ -631,7 +639,8 @@ func (s *Service) auctionWorkerLoop(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		wait := s.runAuctionTick(ctx)
+		wait := defaultAuctionQuietPollInterval
+		panicguard.Step("auction_tick", "", func() { wait = s.runAuctionTick(ctx) })
 		if err := s.auctionWait(ctx, wait); err != nil {
 			return
 		}
@@ -771,9 +780,13 @@ func (s *Service) runAuctionReadyPass(ctx context.Context, tickStart time.Time, 
 }
 
 func (s *Service) listAuctionReadyOrders(ctx context.Context, afterOrderID string) ([]trustedrouter.AuctionReadyOrder, error) {
-	res, err := s.auction.Grants.AuctionOrdersReady(ctx, trustedrouter.AuctionOrdersReadyRequest{
-		Limit:        auctionReadyLimit,
-		AfterOrderID: afterOrderID,
+	var res *trustedrouter.AuctionOrdersReadyResult
+	err := panicguard.Try("auction_ready", "", func() (err error) {
+		res, err = s.auction.Grants.AuctionOrdersReady(ctx, trustedrouter.AuctionOrdersReadyRequest{
+			Limit:        auctionReadyLimit,
+			AfterOrderID: afterOrderID,
+		})
+		return err
 	})
 	if err != nil {
 		return nil, err
@@ -1161,12 +1174,7 @@ func (s *Service) resumeAuctionGrants(
 			return true, err
 		}
 		renewSentAt := s.now()
-		_, err = s.auction.Grants.AuctionGrantRenew(leaseCtx, trustedrouter.AuctionGrantRenewRequest{
-			GrantID:      entry.ID,
-			GatewayID:    auctionGatewayID(aj.ID),
-			LeaseSeconds: s.auction.GrantLeaseSeconds,
-		})
-		if err == nil {
+		if err = s.renewAuctionGrant(leaseCtx, aj.ID, entry.ID); err == nil {
 			renewer := s.startAuctionGrantRenewer(leaseCtx, aj.ID, entry.ID, renewSentAt)
 			open = append(open, activeAuctionGrant{grant: grant, renewer: renewer})
 			continue
@@ -1475,6 +1483,13 @@ func (s *Service) runAuctionGrant(
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			defer panicguard.Catch("auction_item", "", func(err error) {
+				triggerStop()
+				select {
+				case completed <- itemCompletion{storeErr: err}:
+				case <-leaseCtx.Done():
+				}
+			})
 			for index := range work {
 				select {
 				case <-stopDispatch:
@@ -1514,19 +1529,22 @@ func (s *Service) runAuctionGrant(
 					return
 				}
 				if outcome.overload {
-					if _, overloadErr := s.auction.Grants.AuctionGrantOverload(leaseCtx, trustedrouter.AuctionGrantOverloadRequest{
-						GrantID:    seamGrant.GrantID,
-						GatewayID:  auctionGatewayID(aj.ID),
-						StatusCode: outcome.overloadCode,
-						Detail:     outcome.overloadDetail,
-					}); overloadErr != nil && leaseCtx.Err() == nil && !trustedrouter.AuctionUnavailable(overloadErr) {
-						s.logf(
-							"batch.auction_overload_report_failed level=warn id=%q grant_id=%q status=%d",
-							aj.ID,
-							seamGrant.GrantID,
-							outcome.overloadCode,
-						)
-					}
+					// The grant is closed without this report, too.
+					panicguard.Step("auction_overload", "", func() {
+						if _, overloadErr := s.auction.Grants.AuctionGrantOverload(leaseCtx, trustedrouter.AuctionGrantOverloadRequest{
+							GrantID:    seamGrant.GrantID,
+							GatewayID:  auctionGatewayID(aj.ID),
+							StatusCode: outcome.overloadCode,
+							Detail:     outcome.overloadDetail,
+						}); overloadErr != nil && leaseCtx.Err() == nil && !trustedrouter.AuctionUnavailable(overloadErr) {
+							s.logf(
+								"batch.auction_overload_report_failed level=warn id=%q grant_id=%q status=%d",
+								aj.ID,
+								seamGrant.GrantID,
+								outcome.overloadCode,
+							)
+						}
+					})
 					continue
 				}
 				if !outcome.checkpoint {
@@ -1589,6 +1607,14 @@ func (s *Service) runAuctionGrant(
 	go func() {
 		wg.Wait()
 		close(completed)
+	}()
+
+	// However this ends, the workers have ended before the input is cleared, and none
+	// waits to hand over a result.
+	defer func() {
+		triggerStop()
+		for range completed {
+		}
 	}()
 
 	// A result counts once the job says so. Results that are ready at the
@@ -1785,6 +1811,7 @@ func (s *Service) startGrantRenewer(
 	}
 	go func() {
 		defer close(r.done)
+		defer panicguard.Catch("auction_grant", "", func(error) { r.markLost() })
 		wait := s.auctionRenewWait
 		if wait == nil {
 			wait = auctionSleepDefault
@@ -1823,11 +1850,7 @@ func (s *Service) startGrantRenewer(
 			}
 			// The call itself may not outlast the moment the grant is given up.
 			callCtx, cancelCall := context.WithTimeout(waitCtx, giveUpAt.Sub(renewSentAt))
-			_, err := s.auction.Grants.AuctionGrantRenew(callCtx, trustedrouter.AuctionGrantRenewRequest{
-				GrantID:      grantID,
-				GatewayID:    auctionGatewayID(batchID),
-				LeaseSeconds: s.auction.GrantLeaseSeconds,
-			})
+			err := s.renewAuctionGrant(callCtx, batchID, grantID)
 			cancelCall()
 			if err == nil {
 				base = renewSentAt
@@ -1906,7 +1929,12 @@ func (s *Service) executeAuctionGrantedItem(
 	bound trustedrouter.AuctionRequestBound,
 	grant trustedrouter.AuctionGrant,
 	renewer *auctionGrantRenewer,
-) auctionItemRunOutcome {
+) (ended auctionItemRunOutcome) {
+	// As when the gateway itself fails after the grant was taken: the request stays
+	// open, and nothing further starts under the grant.
+	defer panicguard.Catch("auction_item", "", func(error) {
+		ended = auctionItemRunOutcome{stopGrant: true}
+	})
 	started := s.now()
 	makeItemCtx := s.auctionItemContext
 	if makeItemCtx == nil {
@@ -2356,6 +2384,20 @@ func (s *Service) closeAndSettleAuctionGrant(
 	return s.settleListedAuctionGrant(ctx, cancelLease, lease, aj, entry)
 }
 
+// renewAuctionGrant asks the book once for more time for a grant. Like a settlement, a
+// renewal that panics is one without an answer: what follows such a one keeps the grant,
+// and with it the payment for what was delivered under it.
+func (s *Service) renewAuctionGrant(ctx context.Context, batchID, grantID string) error {
+	return panicguard.Try("auction_renewal", "", func() error {
+		_, err := s.auction.Grants.AuctionGrantRenew(ctx, trustedrouter.AuctionGrantRenewRequest{
+			GrantID:      grantID,
+			GatewayID:    auctionGatewayID(batchID),
+			LeaseSeconds: s.auction.GrantLeaseSeconds,
+		})
+		return err
+	})
+}
+
 // settleListedAuctionGrant settles a grant that the job lists as closing. It
 // reports whether the job is to be tried again later when it returns an error.
 func (s *Service) settleListedAuctionGrant(
@@ -2373,11 +2415,7 @@ func (s *Service) settleListedAuctionGrant(
 	// is refused may be about a grant that this settlement, its answer lost,
 	// has settled, and the next attempt's answer says so.
 	if undecided && ctx.Err() == nil {
-		_, renewErr := s.auction.Grants.AuctionGrantRenew(ctx, trustedrouter.AuctionGrantRenewRequest{
-			GrantID:      entry.ID,
-			GatewayID:    auctionGatewayID(aj.ID),
-			LeaseSeconds: s.auction.GrantLeaseSeconds,
-		})
+		renewErr := s.renewAuctionGrant(ctx, aj.ID, entry.ID)
 		s.logf("batch.auction_settle_waiting level=warn id=%q order_id=%q grant_id=%q delivered=%d renewed=%t",
 			aj.ID, aj.OrderID, entry.ID, entry.Settle.DeliveredQuantity, renewErr == nil)
 	}
@@ -2399,13 +2437,17 @@ func (s *Service) trySettleAuctionGrant(
 	entry auctionJobGrant,
 ) (bool, error) {
 	numbers := *entry.Settle
-	res, err := s.auction.Grants.AuctionGrantSettle(ctx, trustedrouter.AuctionGrantSettleRequest{
-		GrantID:           entry.ID,
-		GatewayID:         auctionGatewayID(aj.ID),
-		DeliveredQuantity: numbers.DeliveredQuantity,
-		InputTokens:       numbers.InputTokens,
-		OutputTokens:      numbers.OutputTokens,
-		CachedTokens:      numbers.CachedTokens,
+	var res *trustedrouter.AuctionGrantSettleResult
+	err := panicguard.Try("auction_settlement", "", func() (err error) {
+		res, err = s.auction.Grants.AuctionGrantSettle(ctx, trustedrouter.AuctionGrantSettleRequest{
+			GrantID:           entry.ID,
+			GatewayID:         auctionGatewayID(aj.ID),
+			DeliveredQuantity: numbers.DeliveredQuantity,
+			InputTokens:       numbers.InputTokens,
+			OutputTokens:      numbers.OutputTokens,
+			CachedTokens:      numbers.CachedTokens,
+		})
+		return err
 	})
 	refusal, definite := isAuctionControlPlaneDefiniteRefusal(err)
 	if err != nil && !definite {
@@ -2563,11 +2605,14 @@ func (s *Service) storeAuctionItemCheckpoint(
 		return auctionItemState{}, err
 	}
 	name := auctionItemResultName(batchID, index, run)
-	_, err = s.putObject(ctx, name, sealed, PutCondition{Generation: 0})
+	put := func(ctx context.Context) (StoredObject, error) {
+		return s.tryPutObject(ctx, name, sealed, PutCondition{Generation: 0})
+	}
+	_, err = put(ctx)
 	if err != nil && !errors.Is(err, ErrPrecondition) {
 		// The write was not answered: repeat it so a transient transport
 		// failure does not discard a delivered result.
-		_, err = s.repeatAuctionWrite(ctx, name, sealed, PutCondition{Generation: 0})
+		_, err = repeatUnanswered(ctx, s, put)
 	}
 	if errors.Is(err, ErrPrecondition) {
 		// No other run uses this name, so a refused create-only write means
@@ -2578,7 +2623,9 @@ func (s *Service) storeAuctionItemCheckpoint(
 		return auctionItemState{}, fmt.Errorf("%w: %w", errAuctionResultWrite, err)
 	}
 	state := auctionStateForCheckpoint(cp, run)
-	stateErr := s.storeAuctionItemStateCheckpoint(ctx, batchID, index, run, state)
+	stateErr := panicguard.Try("auction_state", "", func() error {
+		return s.storeAuctionItemStateCheckpoint(ctx, batchID, index, run, state)
+	})
 	return state, stateErr
 }
 
@@ -2707,6 +2754,12 @@ func (s *Service) loadKeptAuctionItemStates(
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			defer panicguard.Catch("auction_load", "", func(err error) {
+				select {
+				case completed <- loadedItem{err: err}:
+				case <-workCtx.Done():
+				}
+			})
 			for index := range indexes {
 				run := runs[index]
 				stored, err := s.store.Get(workCtx, auctionItemStateName(batchID, index, run))
@@ -2868,7 +2921,10 @@ func (s *Service) scanAuctionObjects(ctx context.Context, objects []ObjectMeta, 
 		if ctx.Err() != nil || s.auctionWorker.isPoolFull() {
 			return false, false
 		}
-		if !s.scanAuctionObject(ctx, object) {
+		// A job that this code fails on is passed over: the others get their turn.
+		dealtWith := true
+		panicguard.Step("auction_scan", "", func() { dealtWith = s.scanAuctionObject(ctx, object) })
+		if !dealtWith {
 			return false, false
 		}
 		s.auctionWorker.scanAfterName = object.Name
@@ -3395,7 +3451,9 @@ func (s *Service) giveUpAuctionBatch(
 			continue
 		}
 		undecided, err := s.trySettleAuctionGrant(leaseCtx, cancelLease, lease, aj, entry)
-		if undecided && leaseCtx.Err() == nil {
+		// After a panic the grant stays to be settled, as after a stop of this instance:
+		// the book may have answered.
+		if undecided && leaseCtx.Err() == nil && !panicguard.Is(err) {
 			err = lease.update(leaseCtx, func(meta *auctionJob) {
 				meta.Grants = setAuctionJobGrantState(meta.Grants, entry.ID, auctionGrantStateUnresolved, entry.Settle)
 			})
@@ -3481,6 +3539,10 @@ func (s *Service) runAuctionSpotFallback(
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			defer panicguard.Catch("auction_item", "", func(err error) {
+				stopDispatch()
+				completed <- completedItem{err: err}
+			})
 			for index := range work {
 				if dispatchCtx.Err() != nil {
 					return
@@ -3545,7 +3607,12 @@ func (s *Service) runAuctionSpotFallback(
 	}()
 
 	// The loop takes every completed item until the workers are done, so a
-	// worker's send never waits for good.
+	// worker's send never waits for good. However this ends, so does this.
+	defer func() {
+		stopDispatch()
+		for range completed {
+		}
+	}()
 	var processErr error
 	for item := range completed {
 		lease.pace(leaseCtx)
@@ -3624,17 +3691,14 @@ func (s *Service) executeAuctionSpotItem(
 	index int,
 	customID string,
 	body []byte,
-) Result {
+) (result Result) {
 	started := s.now()
-	result := Result{ID: resultID(aj.ID, customID), CustomID: customID}
+	result = Result{ID: resultID(aj.ID, customID), CustomID: customID}
+	defer panicguard.Catch("auction_item", "", func(err error) { result = itemThatFailed(result, err) })
 	idempotencyKey := fmt.Sprintf("tr-batch:%s:%d", aj.ID, index)
 	status, requestID, respBody, err := s.executor.Execute(ctx, apiKeyLookupHash, aj.Endpoint, body, idempotencyKey)
 	if err != nil {
-		result.Error = map[string]any{
-			"message": err.Error(),
-			"type":    "server_error",
-			"code":    "batch_request_failed",
-		}
+		result = itemThatFailed(result, err)
 		s.logItemEnd(aj.ID, index, 0, 1, "transport_error", s.now().Sub(started), Usage{})
 		return result
 	}

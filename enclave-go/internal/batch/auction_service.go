@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 )
@@ -938,6 +939,16 @@ func (s *Service) repeatAuctionWrite(ctx context.Context, name string, data []by
 	return repeatUnanswered(ctx, s, func(ctx context.Context) (StoredObject, error) {
 		return s.putObject(ctx, name, data, condition)
 	})
+}
+
+// tryPutObject is putObject for a caller that knows what to do after a write that the
+// store did not answer: one that panics is such a write.
+func (s *Service) tryPutObject(ctx context.Context, name string, data []byte, condition PutCondition) (stored StoredObject, err error) {
+	err = panicguard.Try("batch_write", "", func() (err error) {
+		stored, err = s.putObject(ctx, name, data, condition)
+		return err
+	})
+	return stored, err
 }
 
 // repeatUnanswered makes a write again, as repeatAuctionWrite says, that try

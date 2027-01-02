@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch/format3"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 )
 
 // Shadow (docs/design/sealed-batches.md, "Shadow"). A job created while the
@@ -171,7 +172,7 @@ func (r *shadowRuntime) logCounts(ctx context.Context, every time.Duration, logf
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			logf("%s", r.countsLine())
+			panicguard.Step("batch_custody", "", func() { logf("%s", r.countsLine()) })
 		}
 	}
 }

@@ -570,6 +570,44 @@ func TestAuctionSpotRequestThatFailsHasItsErrorAsResult(t *testing.T) {
 	}
 }
 
+// The last attempt at a settlement ends with a panic, maybe after the book has settled.
+// The grant is not given up for that: the next pass asks again, and hears what it cost.
+func TestAuctionGiveUpKeepsAGrantWhoseSettlementPanicked(t *testing.T) {
+	t.Parallel()
+	h := newWorkerHarness(t)
+	created := h.createPoolBatch(t, makeNItemPoolBody(1))
+	seedAuctionGrantRecord(t, h, created.ID, routableClaimedGrant("grant_a", created.Pool.OrderID, 1), auctionGrantStateClosing, &auctionGrantSettleNumbers{})
+	markAuctionJob(t, h, created.ID, func(job *auctionJob) { job.ExpiresAt = h.clock.Now().Add(-auctionGiveUpAfter).Unix() })
+	settlements := 0
+	h.grants.settleFn = func(_ context.Context, req trustedrouter.AuctionGrantSettleRequest) (*trustedrouter.AuctionGrantSettleResult, error) {
+		if settlements++; settlements == 1 {
+			panic("a defect")
+		}
+		return &trustedrouter.AuctionGrantSettleResult{GrantID: req.GrantID, Status: "settled", ChargedMicrodollars: 4500}, nil
+	}
+	runAuctionTickAndWait(t.Context(), h.service)
+	if aj := readActiveAuctionJob(t, h, created.ID); aj.terminal() || auctionGrantState(t, h, created.ID, "grant_a") != auctionGrantStateClosing {
+		t.Fatalf("job = %#v, want it open with the grant still to be settled", aj)
+	}
+	h.clock.Advance(defaultAuctionScanInterval)
+	runAuctionTickAndWait(t.Context(), h.service)
+	if fin := readAuctionJob(t, h, created.ID); fin.Status != StatusExpired || len(fin.Grants) != 0 || fin.GrantCostMicrodollars != 4500 || settlements != 2 {
+		t.Fatalf("job = %#v after %d settlements, want it expired with what the grant cost", fin, settlements)
+	}
+}
+
+// The list of ready orders is asked for again after a while also when that panics.
+func TestAuctionReadyOrdersThatPanicAreAskedForAgain(t *testing.T) {
+	t.Parallel()
+	h := newWorkerHarness(t)
+	h.grants.readyFn = func(context.Context, trustedrouter.AuctionOrdersReadyRequest) (*trustedrouter.AuctionOrdersReadyResult, error) {
+		panic("a defect")
+	}
+	if wait := runAuctionTickAndWait(t.Context(), h.service); wait != h.service.auction.QuietPollInterval {
+		t.Errorf("asked again after %v, want %v", wait, h.service.auction.QuietPollInterval)
+	}
+}
+
 // Giving a batch up is taken up again where it was interrupted: a grant that
 // is marked unresolved is not settled again.
 func TestAuctionGiveUpIsTakenUpAgainWhereItStopped(t *testing.T) {

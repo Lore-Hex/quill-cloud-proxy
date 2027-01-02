@@ -5,6 +5,8 @@ import (
 	"errors"
 	"sync"
 	"time"
+
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 )
 
 // A job that has a marker is given up whatever its record says (design,
@@ -252,7 +254,11 @@ func (l *heldLooks) look(ctx context.Context, batchID string) (heldKeptLook, err
 	}
 	flying.outstanding++
 	l.mu.Unlock()
-	look, err := lookForMarker(ctx, l.store, batchID)
+	var look heldMarkerLook
+	err := panicguard.Try("held_look", "", func() (err error) {
+		look, err = lookForMarker(ctx, l.store, batchID)
+		return err
+	})
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if flying.outstanding--; flying.outstanding == 0 {

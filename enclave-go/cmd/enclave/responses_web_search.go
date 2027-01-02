@@ -507,6 +507,7 @@ func runPlannedWebSearch(
 	var firstErr error
 	var errMu sync.Mutex
 	var wg sync.WaitGroup
+	requestLogID := trustedrouter.RequestLogIDFromContext(ctx)
 	for index, query := range queries {
 		index, query := index, query
 		wg.Add(1)
@@ -520,7 +521,7 @@ func runPlannedWebSearch(
 					cancelSearch()
 				}
 			}
-			defer panicguard.Catch("web_search", trustedrouter.RequestLogIDFromContext(ctx), failed)
+			defer panicguard.Catch("web_search", requestLogID, failed)
 			options := searchOptions
 			if config.MaxTotalResults > 0 {
 				perCall := config.MaxTotalResults / len(queries)
