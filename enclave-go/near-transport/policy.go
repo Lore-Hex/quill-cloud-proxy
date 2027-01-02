@@ -28,27 +28,18 @@ const (
 
 // The compose manager's report drops entries after seven days unless they
 // anchor what is deployed. An unanchored entry made after our last read of the
-// report (2026-12-28 10:59Z) could disappear once it is more than seven days
+// report (2027-01-02 16:14Z) could disappear once it is more than seven days
 // old, so the review ends before that.
-var reviewedUntil = time.Date(2027, 1, 4, 10, 15, 0, 0, time.UTC)
+var reviewedUntil = time.Date(2027, 1, 9, 15, 30, 0, 0, time.UTC)
 
 // SHA-256 of Go json.Marshal of the dedicated worker's verified action
 // report without its reviewed stages (withoutReviewedStages): as reviewed on
-// 2026-12-28 (docs/near-ai-policy-review-2026-12-28.md), and each state that
+// 2027-01-02 (docs/near-ai-policy-review-2027-01-02.md), and each state that
 // report is expected to age into, oldest entry first; history_test.go derives
 // the list. A report containing any other additional action is outside the
 // reviewed digests.
 var histories = []string{
-	"b6d041cee515cebe329b66eb82ee5b47842f1dfc65ca708503367cfae812e93e", // 107 actions, as reviewed
-	"b8c90af6314fdeb6333e91753f382b6190d1d2568a79109720f024cd9efa9b90", // 106 actions, from 12-30T05:45Z
-	"8f3602c78e91f2ce577af314cf778982ef283fb6118cb3e279f6ef7904a57abb", // 105 actions, from 12-30T05:50Z
-	"7d026cb0a4675846f769240887bff07cd7ef9933a49d858ac4f2be08c023ec70", // 104 actions, from 12-30T05:58Z
-	"121c866a37e9484eea399b7953c85986e0a8a1c1946c538e47df4963c02b6d01", // 103 actions, from 12-30T06:00Z
-	"4ad8ef1aa57a5c055dae45d09b6c946a40da9c0d18e0fa868a778639775f0e2b", // 102 actions, from 12-30T06:00Z
-	"7212318ae5d4456bf610d4fdb6f86bcb3eb45bad2399a19292caa06df721cedf", // 101 actions, from 12-30T06:04Z
-	"43f37848f49ced136150914dfa8b37c4f607de3812d0861a8a9fb25007996700", // 100 actions, from 12-30T18:26Z
-	"c316f93eb908154db6bdfab25ca0f2f4ed2970aa35eb648c2aed7290b2b060c6", // 99 actions, from 12-30T18:32Z
-	"fc97424cdc2dd194006ef4977d4bfcac57d7c2ebea1983d78a3745f1eaf99b11", // 98 actions, from 12-30T18:42Z
+	"fc97424cdc2dd194006ef4977d4bfcac57d7c2ebea1983d78a3745f1eaf99b11", // 98 actions, as reviewed
 	"629651362895df99c7e06ddb69d46b2464c61a43d1349bc1a3e262529bf78fd8", // 97 actions, from 01-04T05:42Z
 	"638d1b4bb0f90cb522b7068968427ba1fb8e2da44cf6d9aa4b1689129c7cbe13", // 96 actions, from 01-04T05:48Z
 }
@@ -58,7 +49,7 @@ var refused = errors.New("unverified NEAR deployment")
 // The pair file's three reviewed versions. None has a build section and each pins
 // every image by digest, so a compose_stage of one pulls only those images and
 // starts nothing: compose-manager stops before the up. NEAR repeats such stages (four
-// of the ten reviewed on 12-24, and again on 12-25), which changes nothing we
+// of the ten reviewed on 12-24, and again on 12-25 and 01-01), which changes nothing we
 // check, so they are left out of the history before it is compared.
 const pairFile = "prod/glm-5.3-flash-vllm-pd2x2.yaml"
 
