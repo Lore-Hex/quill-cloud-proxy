@@ -1894,10 +1894,10 @@ func pinnedTLSDialWith(expectedFP string, strict bool, dial func(context.Context
 	}
 }
 
-// handshakeLimit ends the handshake with a provider that says nothing, in the dialers that
-// make it themselves. It is longer than a request waits for a provider that has another one
-// behind it, so that wait still ends first, and a slow handshake still succeeds.
-const handshakeLimit = 30 * time.Second
+// handshakeLimit ends a handshake that its request has left, in the dialers that make it
+// themselves. It is the time of a whole provider call, so the limits of a request that still
+// waits always end first: a slow handshake succeeds as long as somebody waits for it.
+const handshakeLimit = defaultStreamingHTTPTimeout
 
 // tinfoilHandshake is the handshake of a pinned connection, on every platform.
 func tinfoilHandshake(ctx context.Context, opened net.Conn, cfg *tls.Config) (net.Conn, error) {

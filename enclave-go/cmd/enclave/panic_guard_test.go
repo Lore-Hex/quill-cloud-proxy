@@ -610,17 +610,22 @@ func TestTheLocksOfARequestAreGivenBackByDefer(t *testing.T) {
 				continue
 			}
 			ast.Inspect(declared, func(node ast.Node) bool {
-				block, ok := node.(*ast.BlockStmt)
-				if !ok {
-					return true
+				var block []ast.Stmt
+				switch node := node.(type) {
+				case *ast.BlockStmt:
+					block = node.List
+				case *ast.CaseClause:
+					block = node.Body
+				case *ast.CommClause:
+					block = node.Body
 				}
-				for i, statement := range block.List {
+				for i, statement := range block {
 					of, takes := strings.CutSuffix(source(t, statement), ".Lock()")
 					if !takes {
 						continue
 					}
 					locks++
-					if i+1 == len(block.List) || source(t, block.List[i+1]) != "defer "+of+".Unlock()" {
+					if i+1 == len(block) || source(t, block[i+1]) != "defer "+of+".Unlock()" {
 						t.Errorf("%s does not give %s back by a defer", function, of)
 					}
 				}

@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -24,6 +25,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/enclavetls"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
 )
 
@@ -280,9 +282,36 @@ func TestAttestedRoundTripperLatestSidecarFailureFailsBeforeUpstream(t *testing.
 	}
 }
 
-// A provider that accepts a connection and then says nothing does not keep it. The limit is
-// above the 20 seconds that a request waits before it goes to another provider.
-func TestTheHandshakeWithASilentProviderEnds(t *testing.T) {
+// silentPeer is a connection whose other end reads and never answers.
+func silentPeer() (net.Conn, func()) {
+	near, far := net.Pipe()
+	go func() { _, _ = io.Copy(io.Discard, far) }()
+	return near, func() { _ = far.Close() }
+}
+
+// slowPeer is a connection whose other end answers the handshake after wait, and a
+// configuration that trusts it.
+func slowPeer(t *testing.T, wait time.Duration) (net.Conn, *tls.Config, func()) {
+	t.Helper()
+	cert, err := enclavetls.NewSelfSigned(tinfoilEnclaveHost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(cert.Certificate.Leaf)
+	near, far := net.Pipe()
+	go func() {
+		time.Sleep(wait)
+		_, _ = io.Copy(io.Discard, tls.Server(far, &tls.Config{Certificates: []tls.Certificate{cert.Certificate}, MinVersion: tls.VersionTLS13}))
+	}()
+	return near, &tls.Config{RootCAs: roots, ServerName: tinfoilEnclaveHost, MinVersion: tls.VersionTLS13}, func() { _ = far.Close() }
+}
+
+func isClosed(conn net.Conn) bool { return conn.SetDeadline(time.Time{}) == io.ErrClosedPipe }
+
+// A provider that accepts a connection and then says nothing does not keep it for ever. But
+// it has as long as the whole call, whose own limits are for the requests that wait.
+func TestAHandshakeHasTheTimeOfTheWholeCall(t *testing.T) {
 	for name, handshake := range map[string]func(context.Context, net.Conn) (net.Conn, error){
 		"tinfoil": func(ctx context.Context, raw net.Conn) (net.Conn, error) {
 			return tinfoilHandshake(ctx, raw, &tls.Config{ServerName: tinfoilEnclaveHost, MinVersion: tls.VersionTLS13})
@@ -290,19 +319,27 @@ func TestTheHandshakeWithASilentProviderEnds(t *testing.T) {
 		"near": (&nearAISingleConnection{expected: "a.example:443"}).handshake,
 	} {
 		t.Run(name, onTestClock(func(t *testing.T) {
-			near, far := net.Pipe()
-			defer far.Close()
-			go func() { _, _ = io.Copy(io.Discard, far) }()
+			raw, stop := silentPeer()
+			defer stop()
 			began := time.Now()
-			conn, err := handshake(context.Background(), near)
-			if conn != nil || !errors.Is(err, context.DeadlineExceeded) || time.Since(began) != 30*time.Second {
-				t.Errorf("conn=%v err=%v after %v", conn, err, time.Since(began))
-			}
-			if err := near.SetDeadline(time.Time{}); err != io.ErrClosedPipe {
-				t.Errorf("the connection is still open: %v", err)
+			conn, err := handshake(context.Background(), raw)
+			if conn != nil || !errors.Is(err, context.DeadlineExceeded) || time.Since(began) != defaultStreamingHTTPTimeout || !isClosed(raw) {
+				t.Errorf("conn=%v err=%v after %v, closed=%t", conn, err, time.Since(began), isClosed(raw))
 			}
 		}))
 	}
+	t.Run("slow", onTestClock(func(t *testing.T) {
+		raw, trusting, stop := slowPeer(t, 5*time.Minute)
+		defer stop()
+		conn, err := tinfoilHandshake(context.Background(), raw, trusting)
+		if err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Hour) // the limit is that of the handshake, not of the connection
+		if _, err := conn.Write([]byte("a")); err != nil {
+			t.Errorf("the connection ended with its handshake: %v", err)
+		}
+	}))
 }
 
 func TestPinnedTLSDialRejectsNonTinfoilDestinationBeforeDial(t *testing.T) {
