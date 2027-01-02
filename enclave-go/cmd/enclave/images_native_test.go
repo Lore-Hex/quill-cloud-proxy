@@ -406,7 +406,7 @@ func TestARefusedPictureFromAProviderIsNotTheCallersError(t *testing.T) {
 			if req.Method == http.MethodPost {
 				return answer(`{"job_id":"job-one","status":"queued"}`)
 			}
-			picture := base64.StdEncoding.EncodeToString(slowpicture.JPEG(8, 8, pictureroom.MaxScans+1))
+			picture := base64.StdEncoding.EncodeToString(slowpicture.JPEG(1024, 1024, pictureroom.MaxScans+1))
 			return answer(`{"job_id":"job-one","status":"completed","result":{"urls":[{"type":"model","url":"data:image/jpeg;base64,` + picture + `"}]}}`)
 		})})
 		const endpoint = `"model":"krea/krea-2-medium","upstream_model":"krea/krea-2/medium","endpoint_id":"krea/krea-2-medium@krea/prepaid","provider":"krea","usage_type":"Credits"`

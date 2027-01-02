@@ -43,3 +43,9 @@ func TestPicturesWaitUntilThereIsRoom(t *testing.T) {
 		})
 	}
 }
+
+func TestAPixelTakes32Bytes(t *testing.T) {
+	if BytesPerPixel != 32 {
+		t.Fatal(BytesPerPixel)
+	}
+}

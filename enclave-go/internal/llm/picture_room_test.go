@@ -23,13 +23,13 @@ import (
 func interlacedPNG(width, height int) []byte {
 	var b, rows bytes.Buffer
 	chunk := func(name string, p []byte) {
-		_ = binary.Write(&b, binary.BigEndian, uint32(len(p)))
+		_ = binary.Write(&b, binary.BigEndian, uint32(len(p))) //nolint:gosec // of a few bytes
 		named := append([]byte(name), p...)
 		b.Write(named)
 		_ = binary.Write(&b, binary.BigEndian, crc32.ChecksumIEEE(named))
 	}
 	b.WriteString("\x89PNG\r\n\x1a\n")
-	head := binary.BigEndian.AppendUint32(binary.BigEndian.AppendUint32(nil, uint32(width)), uint32(height))
+	head := binary.BigEndian.AppendUint32(binary.BigEndian.AppendUint32(nil, uint32(width)), uint32(height)) //nolint:gosec // both are small
 	chunk("IHDR", append(head, 16, 6, 0, 0, 1))
 	z := zlib.NewWriter(&rows)
 	for _, p := range [][4]int{{0, 0, 8, 8}, {4, 0, 8, 8}, {0, 4, 4, 8}, {2, 0, 4, 4}, {0, 2, 2, 4}, {1, 0, 2, 2}, {0, 1, 1, 2}} {
@@ -44,16 +44,17 @@ func interlacedPNG(width, height int) []byte {
 
 // losslessWebP is one colour, which takes no bits at all for a pixel.
 func losslessWebP(width, height int) []byte {
-	bits := uint64(width-1) | uint64(height-1)<<14 | 1<<28 // with alpha, version 0
+	// With alpha, version 0.
+	bits := uint64(width-1) | uint64(height-1)<<14 | 1<<28 //nolint:gosec // both are small
 	// No transform, no colour cache, one group of codes, and five codes of
 	// one symbol each: a 1 for "simple", and then it is symbol 0.
 	for i := range 5 {
 		bits |= 1 << (32 + 3 + 4*i)
 	}
 	body := append([]byte{0x2F}, binary.LittleEndian.AppendUint64(nil, bits)...)
-	body = append(body, 0) // the length is even
-	out := append([]byte("RIFF"), binary.LittleEndian.AppendUint32(nil, uint32(4+8+len(body)))...)
-	out = append(append(out, "WEBPVP8L"...), binary.LittleEndian.AppendUint32(nil, uint32(len(body)))...)
+	body = append(body, 0)                                                                                // the length is even
+	out := append([]byte("RIFF"), binary.LittleEndian.AppendUint32(nil, uint32(4+8+len(body)))...)        //nolint:gosec // it is 10 bytes
+	out = append(append(out, "WEBPVP8L"...), binary.LittleEndian.AppendUint32(nil, uint32(len(body)))...) //nolint:gosec // as above
 	return append(out, body...)
 }
 
