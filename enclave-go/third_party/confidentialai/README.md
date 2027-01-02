@@ -46,6 +46,16 @@ Not eligible for the Trusted tier or BYOK.
   ID to itself. The catalog controls availability, not verification.
   The sealed catalog and volume entries at 15 and 23 are part of the fixed
   chain prefix; new secret entries are still refused.
+- Policy entries 27 to 30 change only the telemetry collector and gateway-b.
+  Entry 27 updates the collector's release label to `v0.26.5`. Entry 28
+  changes its deployment labels from `candidate` to `production`. Entry 29
+  moves its log and metric uploads and its OAuth token request, which carries
+  the collector's own client credential, from `ci-candidate-relay` to
+  `ci-admin-next-loki` (same HTTPS path templates, a new data collection rule and
+  client ID) and its only egress address to `172.173.67.102/32`, the host and
+  address already approved for the gateway's usage events. The log
+  filters are unchanged. Entry 30 removes gateway-b, the old single-model
+  slot. Images, components, mounts, secrets and model arguments do not change.
 - Cluster `cl-f13f6c08be865df5` genesis is signed by the pinned operator
   P-256 key and names a backup operator key (DER SPKI SHA-256
   `7b25a39db64d588a2373b01ca4db9edfc734e7229748c69b621d2c8c0d92ef92`, as
@@ -55,21 +65,34 @@ Not eligible for the Trusted tier or BYOK.
   namespace is `confidential-inference-candidate`, hosts are
   `api.confidential.ai` and `api.candidate.confidential.ai`, and active slot
   is `gateway-a` (approved slots: `gateway-a`, `gateway-b`). Require the
-  seq 24 policy (current at the seq 26 floor) and route revision
-  `1798016380` or later. Only slot A may serve the exact overlap policy:
-  slot B still has the old single-model configuration.
+  seq 30 policy and route revision `1798016380` or later. Every policy from
+  the floor on must match the reviewed shapes; there is no exact exception.
 - [Router integration guide](https://confidential.ai/docs/inference-api/integrating-into-routers).
   The published-chain verifier requires Intel UpToDate and specific-cluster
   evidence. We additionally restrict the exact worker reference document
   (including the launch-file digest), mesh CA, workload and policy history.
-  The compiled floor is C8s sequence 26, hash
-  `a4b0810725c8404ecd256b656996f8e673caa8ef541323ac5bdb4800d9bd781f`.
+  The compiled floor is C8s sequence 30, hash
+  `494c82934e7544ba42202fa1f6380f56c2b08da6ac2ac3aeaf584b434b71debe`.
   The signed policy list includes a genesis seed before this router's
   measured journal. Require the reviewed prefix and a journal matching
   every applied policy, including the allowlist in the fresh mesh stamp.
   After a refresh or refusal, require the last accepted chain head as an
   ancestor and keep the revision floor. A new process starts at the compiled
   floor; this is not a persistent cross-host transparency monitor.
+- Known limit: the policy fixes the mount path of the router's model-routes
+  file, not its contents. At v0.26.5 the router replaces the requested model
+  with the one in that file, and the gateway then writes the requested name
+  into the response. While the policy admits both the 1017 and the 1214 pool,
+  whoever controls that ConfigMap could have one answer as the other, and the
+  strict model check in our stream reader would not see it. Prompts still
+  reach only admitted workloads. A policy that admits only the 1214 pool
+  closes this routing ambiguity. It does not by itself prove the weights:
+  the worker checks a pinned verity root that the signed recipe does not
+  list. Do not describe the dated model as attested.
+- Permission to run is not presence. Stopping the 1017 pods or removing 1017
+  from the live catalog does not affect verification. A new policy that drops
+  the 1017 workloads, or its entries in the gateway or router configuration,
+  is refused until reviewed and pinned.
 - Routine rotation trusts the cluster operator's signed C8s transitions,
   not an unsigned current measurement or an independent reproduction of
   each new image. Check every suffix entry. Only policy and increasing
@@ -77,13 +100,14 @@ Not eligible for the Trusted tier or BYOK.
   or switch in either order. Keep both hosts, root prefix, namespace,
   workload/address pairing, port 9443 and 24-hour TA poll limit fixed.
   No operator, TA, node, model or access changes are auto-approved.
-- To reproduce the shape pins from the reviewed policy entry 24, parse its
-  allowlist with JSON numbers preserved. Remove both gateway workloads
+- To reproduce the shape pins from the reviewed policy entry 30, parse its
+  allowlist with JSON numbers preserved. Remove gateway-a, its only gateway,
   from the workloads map. In the telemetry collector's sole configuration
-  argument, normalize only the single framework release label
-  (`[\"framework_release\"], \"<release>\")`) from `v0.26.4` to `v0.26.5`.
-  In subsequent policies this label must match an admitted slot.
-  The fixed `"candidate"` deployment label and every other byte of the
+  argument, the single framework release label
+  (`[\"framework_release\"], \"<release>\")`) is already `v0.26.5`.
+  In subsequent policies this label must match an admitted slot and is
+  normalized to `v0.26.5` before hashing.
+  The fixed `"production"` deployment label and every other byte of the
   argument, including its filter expressions, are pinned as part of the
   base shape. Hash the remaining policy with Go's compact
   `json.Marshal` (sorted map keys). In the removed gateway-a, omit only
