@@ -82,6 +82,7 @@ func isOpenAICompatibleBYOKProvider(provider string) bool {
 type ouRouting struct {
 	Only           []string `json:"only"`
 	AllowFallbacks bool     `json:"allow_fallbacks"`
+	Compliance     []string `json:"compliance,omitempty"`
 }
 
 type openAICompatibleRequest struct {
@@ -478,8 +479,8 @@ func invokeOpenAICompatibleStreamingWithClientOptions(
 	if req.Model == "deepseek/deepseek-v4.1-flash-1017" || normalizeDirectProvider(provider) == "confidential-ai" {
 		policy = strictChatStream
 	}
-	if ouFunctionEdition(provider, req.Model, upstreamID) && len(req.Tools) != 0 && req.ToolChoice != "none" {
-		policy = ouFunctionStream
+	if len(req.Tools) != 0 && req.ToolChoice != "none" && managedFunctionEdition(provider, req.Model, upstreamID) {
+		policy = managedFunctionStream
 	}
 	return translateChatStreamForModel(resp.Body, out, normalizeDirectProvider(provider), policy, upstreamModel)
 }
@@ -1521,12 +1522,56 @@ func lebrelServingMatch(headers http.Header, native string) bool {
 	return len(values) == 1 && values[0] == host
 }
 
-// Only these two own-host editions have passed both named and automatic
-// function-call checks. A relay offering the same native ID does not qualify.
-func ouFunctionEdition(provider, model, native string) bool {
-	const base = "nemochonk-nano-95b-a7b-uncensored"
-	return provider == "openuncensored" && model == "openuncensored/"+native &&
-		(native == base || native == base+"-thinking")
+// Exact pairs qualified for both named and automatic client functions.
+// A relay or a new edition with a similar name must qualify separately.
+func managedFunctionEdition(provider, model, native string) bool {
+	switch provider {
+	case "openuncensored":
+		switch native {
+		case "deepseek-rsi",
+			"deepseek-rsi-thinking",
+			"deepseek-v4.1-flash-0910-uncensored",
+			"deepseek-v4.1-flash-0910-uncensored-thinking",
+			"deepseek-v4.1-flash-1017-heretic",
+			"deepseek-v4.1-flash-1017-heretic-thinking",
+			"deepseek-v4.1-flash-1017-uncensored",
+			"deepseek-v4.1-flash-1017-uncensored-thinking",
+			"deepseek-v4.1-flash-1214-uncensored",
+			"deepseek-v4.1-flash-1214-uncensored-thinking",
+			"deepseek-v4.1-flash-uncensored",
+			"deepseek-v4.1-flash-uncensored-thinking",
+			"glm-5.3-flash-uncensored",
+			"kimi-k3.1-pro-uncensored",
+			"muse-glimmer-1.5-30b-uncensored",
+			"muse-glimmer-1.5-30b-uncensored-thinking",
+			"nemochonk-nano-95b-a7b-uncensored",
+			"nemochonk-nano-95b-a7b-uncensored-thinking",
+			"qwen3.8-27b-uncensored",
+			"qwen3.8-27b-uncensored-fast",
+			"qwen3.8-27b-uncensored-thinking",
+			"qwen4-35b-a3b-uncensored",
+			"qwen4-35b-a3b-uncensored-thinking":
+			return model == "openuncensored/"+native
+		}
+	case "primalabs":
+		switch native {
+		case "primalabs-ai/DeepSeek-V4.1-Flash-1017":
+			return model == "deepseek/deepseek-v4.1-flash-1017"
+		case "primalabs-ai/Nemotron-3.5-Lightning-NVFP4":
+			return model == "nvidia/nemotron-3.5-lightning"
+		case "primalabs-ai/Nemotron-3.5-Super-VL-NVFP4":
+			return model == "nvidia/nemotron-3.5-super-vl"
+		case "primalabs-ai/Kimi-K3.1-Pro":
+			return model == "moonshotai/kimi-k3.1-pro"
+		case "primalabs-ai/DeepSeek-V4.1-Flash-1214-experimental":
+			return model == "deepseek/deepseek-v4.1-flash-1214-experimental"
+		case "primalabs-ai/Kimi-K3.1-Pro-fast":
+			return model == "moonshotai/kimi-k3.1-pro-fast"
+		case "primalabs-ai/GLM-5.4":
+			return model == "z-ai/glm-5.4"
+		}
+	}
+	return false
 }
 
 // Bare OpenUncensored editions are always own-host. Relay routes have a

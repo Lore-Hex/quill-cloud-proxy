@@ -208,17 +208,53 @@ data: [DONE]
 	}
 }
 
-func TestOUFunctionChat(t *testing.T) {
-	const provider = "openuncensored"
-	if !approvedProviderHost("api.openuncensored.com") {
-		t.Skip("not in this cloud's egress policy")
-	}
-	for _, native := range []string{"nemochonk-nano-95b-a7b-uncensored", "nemochonk-nano-95b-a7b-uncensored-thinking"} {
+func TestManagedFunctionChat(t *testing.T) {
+	for _, route := range []struct{ provider, model, native string }{
+		{"openuncensored", "openuncensored/deepseek-rsi", "deepseek-rsi"},
+		{"openuncensored", "openuncensored/deepseek-rsi-thinking", "deepseek-rsi-thinking"},
+		{"openuncensored", "openuncensored/deepseek-v4.1-flash-0910-uncensored", "deepseek-v4.1-flash-0910-uncensored"},
+		{"openuncensored", "openuncensored/deepseek-v4.1-flash-0910-uncensored-thinking", "deepseek-v4.1-flash-0910-uncensored-thinking"},
+		{"openuncensored", "openuncensored/deepseek-v4.1-flash-1017-heretic", "deepseek-v4.1-flash-1017-heretic"},
+		{"openuncensored", "openuncensored/deepseek-v4.1-flash-1017-heretic-thinking", "deepseek-v4.1-flash-1017-heretic-thinking"},
+		{"openuncensored", "openuncensored/deepseek-v4.1-flash-1017-uncensored", "deepseek-v4.1-flash-1017-uncensored"},
+		{"openuncensored", "openuncensored/deepseek-v4.1-flash-1017-uncensored-thinking", "deepseek-v4.1-flash-1017-uncensored-thinking"},
+		{"openuncensored", "openuncensored/deepseek-v4.1-flash-1214-uncensored", "deepseek-v4.1-flash-1214-uncensored"},
+		{"openuncensored", "openuncensored/deepseek-v4.1-flash-1214-uncensored-thinking", "deepseek-v4.1-flash-1214-uncensored-thinking"},
+		{"openuncensored", "openuncensored/deepseek-v4.1-flash-uncensored", "deepseek-v4.1-flash-uncensored"},
+		{"openuncensored", "openuncensored/deepseek-v4.1-flash-uncensored-thinking", "deepseek-v4.1-flash-uncensored-thinking"},
+		{"openuncensored", "openuncensored/glm-5.3-flash-uncensored", "glm-5.3-flash-uncensored"},
+		{"openuncensored", "openuncensored/kimi-k3.1-pro-uncensored", "kimi-k3.1-pro-uncensored"},
+		{"openuncensored", "openuncensored/muse-glimmer-1.5-30b-uncensored", "muse-glimmer-1.5-30b-uncensored"},
+		{"openuncensored", "openuncensored/muse-glimmer-1.5-30b-uncensored-thinking", "muse-glimmer-1.5-30b-uncensored-thinking"},
+		{"openuncensored", "openuncensored/nemochonk-nano-95b-a7b-uncensored", "nemochonk-nano-95b-a7b-uncensored"},
+		{"openuncensored", "openuncensored/nemochonk-nano-95b-a7b-uncensored-thinking", "nemochonk-nano-95b-a7b-uncensored-thinking"},
+		{"openuncensored", "openuncensored/qwen3.8-27b-uncensored", "qwen3.8-27b-uncensored"},
+		{"openuncensored", "openuncensored/qwen3.8-27b-uncensored-fast", "qwen3.8-27b-uncensored-fast"},
+		{"openuncensored", "openuncensored/qwen3.8-27b-uncensored-thinking", "qwen3.8-27b-uncensored-thinking"},
+		{"openuncensored", "openuncensored/qwen4-35b-a3b-uncensored", "qwen4-35b-a3b-uncensored"},
+		{"openuncensored", "openuncensored/qwen4-35b-a3b-uncensored-thinking", "qwen4-35b-a3b-uncensored-thinking"},
+		{"primalabs", "deepseek/deepseek-v4.1-flash-1017", "primalabs-ai/DeepSeek-V4.1-Flash-1017"},
+		{"primalabs", "nvidia/nemotron-3.5-lightning", "primalabs-ai/Nemotron-3.5-Lightning-NVFP4"},
+		{"primalabs", "nvidia/nemotron-3.5-super-vl", "primalabs-ai/Nemotron-3.5-Super-VL-NVFP4"},
+		{"primalabs", "moonshotai/kimi-k3.1-pro", "primalabs-ai/Kimi-K3.1-Pro"},
+		{"primalabs", "deepseek/deepseek-v4.1-flash-1214-experimental", "primalabs-ai/DeepSeek-V4.1-Flash-1214-experimental"},
+		{"primalabs", "moonshotai/kimi-k3.1-pro-fast", "primalabs-ai/Kimi-K3.1-Pro-fast"},
+		{"primalabs", "z-ai/glm-5.4", "primalabs-ai/GLM-5.4"},
+	} {
+		provider, model, native := route.provider, route.model, route.native
 		t.Run(native, func(t *testing.T) {
-			model := provider + "/" + native
+			host := map[string]string{"openuncensored": "api.openuncensored.com", "primalabs": "api.primalabs.ai"}[provider]
+			if !approvedProviderHost(host) {
+				t.Skip("not in this cloud's egress policy")
+			}
+			if managedFunctionEdition(provider, model+"-other", native) ||
+				managedFunctionEdition(provider, model, native+"-other") ||
+				managedFunctionEdition("heabsy", model, native) {
+				t.Fatal("accepted a different function route")
+			}
 			clients := newBootstrapDirectClients(map[string]string{provider: "fixture"})
 			m := &multiClient{direct: clients}
-			opt := InvokeOptions{Provider: provider, UsageType: "Credits", Model: model, EndpointID: model + "@openuncensored/prepaid", UpstreamModel: native}
+			opt := InvokeOptions{Provider: provider, UsageType: "Credits", Model: model, EndpointID: model + "@" + provider + "/prepaid", UpstreamModel: native}
 			body := &qtypes.AnthropicMessagesRequest{MaxTokens: 128, Messages: []qtypes.AnthropicMessage{{Role: "user", Content: "lookup"}}}
 			fn := map[string]any{"type": "function", "function": map[string]any{"name": "lookup"}}
 			req := &qtypes.OpenAIChatRequest{Model: model, Tools: []any{fn}}
@@ -236,10 +272,19 @@ data: [DONE]
 			clients[provider].httpc = &http.Client{Transport: byokRoundTripFunc(func(r *http.Request) (*http.Response, error) {
 				calls++
 				var wire openAICompatibleRequest
-				if json.NewDecoder(r.Body).Decode(&wire) != nil || wire.Model != native || wire.Routing == nil ||
-					wire.Routing.AllowFallbacks || len(wire.Routing.Only) != 1 || wire.Routing.Only[0] != provider ||
+				if json.NewDecoder(r.Body).Decode(&wire) != nil || wire.Model != native ||
 					len(wire.Tools) != len(req.Tools) || !wire.Stream || wire.StreamOptions == nil || !wire.StreamOptions.IncludeUsage {
 					t.Fatal("lost tools, routing pin, or usage")
+				}
+				if provider == "openuncensored" {
+					if wire.Routing == nil || wire.Routing.AllowFallbacks || len(wire.Routing.Only) != 1 || wire.Routing.Only[0] != provider {
+						t.Fatal("lost own-host pin")
+					}
+					if (strings.Join(wire.Routing.Compliance, ",") == "zdr") != (native == "glm-5.3-flash-uncensored" && len(req.Tools) != 0) {
+						t.Fatal("unexpected GLM compliance filter")
+					}
+				} else if wire.Routing != nil {
+					t.Fatal("unexpected provider routing")
 				}
 				got, _ := json.Marshal(wire.ToolChoice)
 				want, _ := json.Marshal(req.ToolChoice)
@@ -247,9 +292,11 @@ data: [DONE]
 					t.Fatal("lost tool choice")
 				}
 				h := http.Header{"Content-Type": {"text/event-stream"}}
-				h.Set("X-OU-Model", native)
-				h.Set("X-OU-Provider", provider)
-				h.Set("X-OU-Attempts", "1")
+				if provider == "openuncensored" {
+					h.Set("X-OU-Model", native)
+					h.Set("X-OU-Provider", provider)
+					h.Set("X-OU-Attempts", "1")
+				}
 				return &http.Response{StatusCode: 200, Header: h, Body: io.NopCloser(strings.NewReader(reply))}, nil
 			})}
 			for _, tc := range []struct {
@@ -281,6 +328,10 @@ data: [DONE]
 				}
 			}
 			reply = valid
+			req.ToolChoice = "none"
+			if m.InvokeStreaming(t.Context(), req, body, io.Discard, opt) == nil {
+				t.Fatal("accepted a forbidden tool")
+			}
 			req.Tools, req.ToolChoice = nil, nil
 			if m.InvokeStreaming(t.Context(), req, body, io.Discard, opt) == nil {
 				t.Fatal("accepted unsolicited tool")
