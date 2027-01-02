@@ -69,9 +69,7 @@ func receiptTimeKeys(ctx context.Context) ([]byte, error) {
 	if err != nil {
 		return nil, errReceiptTime
 	}
-	tr := &http.Transport{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12},
-		DisableKeepAlives: true, DisableCompression: true, MaxResponseHeaderBytes: 64 << 10}
-	resp, err := tr.RoundTrip(req)
+	resp, err := receiptTimeTransport().RoundTrip(req)
 	if err != nil {
 		return nil, errReceiptTime
 	}
@@ -82,6 +80,13 @@ func receiptTimeKeys(ctx context.Context) ([]byte, error) {
 		return nil, errReceiptTime
 	}
 	return b, nil
+}
+
+// receiptTimeTransport ends a handshake that goes on after its request. Go has no limit of
+// its own for that, and the clock waits five seconds for a whole reading.
+func receiptTimeTransport() *http.Transport {
+	return &http.Transport{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12}, TLSHandshakeTimeout: 10 * time.Second,
+		DisableKeepAlives: true, DisableCompression: true, MaxResponseHeaderBytes: 64 << 10}
 }
 
 // This token is a time witness only. It cannot authorize a workload, release

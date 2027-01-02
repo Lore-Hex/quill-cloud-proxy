@@ -11,7 +11,12 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"net/http"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -104,4 +109,32 @@ func TestPhalaTimeChallenge(t *testing.T) {
 	if receiptTimeKey([]byte(`{"keys":[`+jwk+","+jwk+`]}`), "test") != nil {
 		t.Fatal("ambiguous key accepted")
 	}
+}
+
+// A server of the keys that accepts a connection and then says nothing does not keep it.
+func TestTheReceiptTimeKeysLeaveASilentServer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		near, far := net.Pipe()
+		defer far.Close()
+		go func() { _, _ = io.Copy(io.Discard, far) }()
+		transport := receiptTimeTransport()
+		transport.DialContext = func(context.Context, string, string) (net.Conn, error) { return near, nil }
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		request, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://a.example/keys", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		response, err := transport.RoundTrip(request)
+		if err == nil {
+			_ = response.Body.Close()
+		}
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("err=%v", err)
+		}
+		time.Sleep(10 * time.Second)
+		if near.SetDeadline(time.Time{}) != io.ErrClosedPipe {
+			t.Error("the connection is still open after its request")
+		}
+	})
 }

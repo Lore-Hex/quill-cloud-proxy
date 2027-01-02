@@ -73,6 +73,8 @@ const fetchesClaudePictures = true
 func safeImageHTTPClient() *http.Client {
 	var base http.RoundTripper = &http.Transport{
 		DialContext: panicguard.Dial(safeImageDialContext),
+		// Go has no limit of its own, and a handshake goes on after its request.
+		TLSHandshakeTimeout: imageFetchTimeout,
 	}
 	if imageFetchTransportForTest != nil {
 		base = imageFetchTransportForTest
