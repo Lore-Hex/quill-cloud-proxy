@@ -21,7 +21,7 @@ func TestManagedTextWire(t *testing.T) {
 		`{"model":"other","messages":[{"content":"OK"}]}`,
 	} {
 		var wire any
-		if json.Unmarshal([]byte(item), &wire) != nil || defaultTextWire(wire, "id") {
+		if json.Unmarshal([]byte(item), &wire) != nil || defaultTextWire(wire, "id", false) {
 			t.Fatal("accepted non-text tariff or mismatched ID")
 		}
 	}
@@ -205,6 +205,115 @@ data: [DONE]
 				}
 			}
 		})
+	}
+}
+
+func TestOUFunctionChat(t *testing.T) {
+	const provider = "openuncensored"
+	if !approvedProviderHost("api.openuncensored.com") {
+		t.Skip("not in this cloud's egress policy")
+	}
+	for _, native := range []string{"nemochonk-nano-95b-a7b-uncensored", "nemochonk-nano-95b-a7b-uncensored-thinking"} {
+		t.Run(native, func(t *testing.T) {
+			model := provider + "/" + native
+			clients := newBootstrapDirectClients(map[string]string{provider: "fixture"})
+			m := &multiClient{direct: clients}
+			opt := InvokeOptions{Provider: provider, UsageType: "Credits", Model: model, EndpointID: model + "@openuncensored/prepaid", UpstreamModel: native}
+			body := &qtypes.AnthropicMessagesRequest{MaxTokens: 128, Messages: []qtypes.AnthropicMessage{{Role: "user", Content: "lookup"}}}
+			fn := map[string]any{"type": "function", "function": map[string]any{"name": "lookup"}}
+			req := &qtypes.OpenAIChatRequest{Model: model, Tools: []any{fn}}
+			const stream = `data: {"model":"MODEL","choices":[{"delta":{"tool_calls":[{"index":0,"type":"function","id":"call1","function":{"name":"lookup","arguments":"{"}}]}}]}
+
+data: {"model":"MODEL","choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"}"}}]},"finish_reason":"FINISH"}]}
+
+data: {"choices":[],"usage":{"prompt_tokens":9,"completion_tokens":6,"total_tokens":15}}
+
+data: [DONE]
+
+`
+			var reply string
+			calls := 0
+			clients[provider].httpc = &http.Client{Transport: byokRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+				calls++
+				var wire openAICompatibleRequest
+				if json.NewDecoder(r.Body).Decode(&wire) != nil || wire.Model != native || wire.Routing == nil ||
+					wire.Routing.AllowFallbacks || len(wire.Routing.Only) != 1 || wire.Routing.Only[0] != provider ||
+					len(wire.Tools) != len(req.Tools) || !wire.Stream || wire.StreamOptions == nil || !wire.StreamOptions.IncludeUsage {
+					t.Fatal("lost tools, routing pin, or usage")
+				}
+				got, _ := json.Marshal(wire.ToolChoice)
+				want, _ := json.Marshal(req.ToolChoice)
+				if !bytes.Equal(got, want) {
+					t.Fatal("lost tool choice")
+				}
+				h := http.Header{"Content-Type": {"text/event-stream"}}
+				h.Set("X-OU-Model", native)
+				h.Set("X-OU-Provider", provider)
+				h.Set("X-OU-Attempts", "1")
+				return &http.Response{StatusCode: 200, Header: h, Body: io.NopCloser(strings.NewReader(reply))}, nil
+			})}
+			for _, tc := range []struct {
+				choice any
+				finish string
+			}{{"auto", "tool_calls"}, {fn, "stop"}} {
+				req.ToolChoice = tc.choice
+				reply = strings.NewReplacer("MODEL", native, "FINISH", tc.finish).Replace(stream)
+				var out bytes.Buffer
+				if err := m.InvokeStreaming(t.Context(), req, body, &out, opt); err != nil {
+					t.Fatal(err)
+				}
+				for _, want := range []string{"call1", "lookup", "input_json_delta", `"stop_reason":"tool_use"`, `"output_tokens":6`, "message_stop"} {
+					if !strings.Contains(out.String(), want) {
+						t.Fatalf("missing %s", want)
+					}
+				}
+			}
+			if calls != 2 {
+				t.Fatal("wrong attempt count")
+			}
+			valid := reply
+			for _, bad := range []string{strings.Replace(valid, `"arguments":"}"`, `"arguments":"x"`, 1),
+				strings.Replace(valid, native, "wrong", 1), strings.Replace(valid, "[DONE]", "", 1),
+				strings.Replace(valid, `"total_tokens":15`, `"total_tokens":1`, 1)} {
+				reply = bad
+				if m.InvokeStreaming(t.Context(), req, body, io.Discard, opt) == nil {
+					t.Fatal("accepted incomplete or unbound stream")
+				}
+			}
+			reply = valid
+			req.Tools, req.ToolChoice = nil, nil
+			if m.InvokeStreaming(t.Context(), req, body, io.Discard, opt) == nil {
+				t.Fatal("accepted unsolicited tool")
+			}
+		})
+	}
+}
+
+func TestOUFunctionWire(t *testing.T) {
+	const native = "nemochonk-nano-95b-a7b-uncensored"
+	const model = "openuncensored/" + native
+	fn := map[string]any{"type": "function", "function": map[string]any{"name": "lookup"}}
+	msgs := []ChatMessage{
+		{Role: "user", Content: "lookup"},
+		{Role: "assistant", ToolCalls: []map[string]any{{"id": "call1", "type": "function", "function": map[string]any{"name": "lookup", "arguments": "{}"}}}},
+		{Role: "tool", ToolCallID: "call1", Content: "ok"},
+	}
+	prepare := func(id, upstream string, tool any) error {
+		req := &qtypes.OpenAIChatRequest{Model: id, Tools: []any{tool}}
+		_, err := PrepareChatRequest("openuncensored", upstream, req, &qtypes.AnthropicMessagesRequest{MaxTokens: 64}, msgs, ChatPreparationOptions{})
+		return err
+	}
+	if err := prepare(model, native, fn); err != nil {
+		t.Fatal(err)
+	}
+	if prepare("openuncensored/lyber--"+native, native, fn) == nil || prepare(model+"-other", native+"-other", fn) == nil ||
+		prepare(model, native, map[string]any{"type": "web_search"}) == nil ||
+		prepare(model, native, map[string]any{"type": "function", "cache_control": map[string]any{}}) == nil {
+		t.Fatal("accepted unqualified host, edition or tool")
+	}
+	msgs[2].Content = []any{map[string]any{"type": "image_url"}}
+	if prepare(model, native, fn) == nil {
+		t.Fatal("accepted media in tool output")
 	}
 }
 

@@ -93,6 +93,7 @@ const (
 	standardChatStream chatStreamPolicy = iota
 	strictChatStream
 	mapleToolStream
+	ouFunctionStream
 )
 
 const relicNative = "relic-y2k-20b-chat"
@@ -377,7 +378,7 @@ func translateChatStreamWithLines(r io.Reader, w io.Writer, provider string, pol
 			continue
 		}
 		choice := chunk.Choices[0]
-		if managedTextProvider(provider) && expectedModel != "" && len(choice.Delta.ToolCalls) != 0 {
+		if managedTextProvider(provider) && expectedModel != "" && policy != ouFunctionStream && len(choice.Delta.ToolCalls) != 0 {
 			return invalid()
 		}
 		content, contentReasoning, err := openAIStreamContent(choice.Delta.Content)
@@ -518,11 +519,11 @@ func translateChatStreamWithLines(r io.Reader, w io.Writer, provider string, pol
 	if (provider == "privatemode" || provider == "maple" || attestedConfAI) && (!sawDone || !sawFinish || usage == nil || usage.PromptTokens <= 0 || usage.CompletionTokens < 0) {
 		return fmt.Errorf("llm/%s: incomplete encrypted stream or missing billable usage", provider)
 	}
-	// A Maple worker can finish a named call with "stop".
+	// Maple and OpenUncensored can finish a named call with "stop".
 	// Only upgrade a validated call after authenticated EOF.
 	// AI Studio finishes every call that way. Nothing else counts there: not a
 	// stream that was cut off, nor a reason that we don't know.
-	if (policy == mapleToolStream || (studio && finishReason == "stop")) && stopReason == "end_turn" && len(toolCalls) > 0 {
+	if (policy == mapleToolStream || policy == ouFunctionStream || (studio && finishReason == "stop")) && stopReason == "end_turn" && len(toolCalls) > 0 {
 		stopReason = "tool_use"
 	}
 	if provider == "tencent" && (!sawDone || !sawFinish || usage == nil || usage.PromptTokens <= 0 || usage.CompletionTokens < 0) {
