@@ -272,10 +272,23 @@ func TestAuctionClosingGrantIsRenewedUntilItsSettlementIsAnswered(t *testing.T) 
 	for _, tc := range []struct {
 		name string
 		// renew, when set, answers the renewal of that number (from 1).
-		renew       func(n int) error
+		renew func(n int) error
+		// settle, when set, is run in place of each settlement that is not answered.
+		settle      func()
 		wantCost    int64
 		wantRefused int
 	}{
+		{
+			name: "both panic",
+			renew: func(n int) error {
+				if n%5 != 0 {
+					panic("a defect")
+				}
+				return nil
+			},
+			settle:   func() { panic("a defect") },
+			wantCost: 4500,
+		},
 		{name: "renewals work", wantCost: 4500},
 		{
 			name: "some renewals fail",
@@ -328,6 +341,9 @@ func TestAuctionClosingGrantIsRenewedUntilItsSettlementIsAnswered(t *testing.T) 
 					return nil, &trustedrouter.ControlPlaneError{StatusCode: http.StatusConflict, Type: "grant_expired"}
 				}
 				if !answered {
+					if tc.settle != nil {
+						tc.settle()
+					}
 					return nil, &trustedrouter.ControlPlaneError{StatusCode: http.StatusServiceUnavailable}
 				}
 				return &trustedrouter.AuctionGrantSettleResult{GrantID: req.GrantID, Status: "settled", ChargedMicrodollars: 4500}, nil

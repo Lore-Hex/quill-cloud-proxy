@@ -128,11 +128,13 @@ func startShared() (*sharedHelper, error) {
 	ended := make(chan struct{})
 	go func() {
 		defer close(ended)
+		defer panicguard.Catch("maple_helper", "", nil)
 		defer stopNetwork()
 		defer stop()
-		defer func() { _ = cmd.Wait() }()
-		defer panicguard.Catch("maple_helper", "", func(error) { stop() })
-		logSessions(stdout)
+		panicguard.Step("maple_reports", "", func() { logSessions(stdout) })
+		// Nobody reads its reports any more, so it ends (stop, below).
+		_ = stdout.Close()
+		_ = cmd.Wait()
 	}()
 	return &sharedHelper{
 		dial: func(ctx context.Context) (net.Conn, error) {

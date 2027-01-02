@@ -7,13 +7,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"go/ast"
-	"go/parser"
-	"go/token"
 	"io"
 	"net"
 	"net/http"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -26,6 +22,7 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/llm"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/receipt"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/testutil/guardcheck"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/websearch"
@@ -584,130 +581,45 @@ var unguardedStarts = map[string]struct {
 	starts int
 	why    string
 }{
-	"cancelOnClientDisconnect":              {1, "waits"},
 	"answerContext":                         {1, "cancels"},
-	"serveWithDrainClock":                   {2, "wait"},
-	"startCadenceLocked":                    {1, "each heartbeat guards itself"},
-	"startProviderInvocation":               {1, "invokeProviderStream guards itself"},
-	"runAuthorizedFusionCallAttempt":        {1, "invokeProviderStream guards itself"},
-	"invokeProviderStream":                  {1, "closes a pipe"},
-	"startDesignWorker":                     {1, "each step is guarded"},
-	"Start":                                 {2, "each step is guarded"},
-	"deferUntilDue":                         {1, "waits"},
-	"startProviderCircuitStats":             {1, "counts"},
-	"execute":                               {1, "writes a request of our own to a pipe"},
-	"main":                                  {1, "starts the process's own loops"},
-	"startHealthListener":                   {1, "net/http recovers in each request"},
-	"maybeStartAttestSidecar":               {1, "waits for a child"},
-	"startGrowthAttempts":                   {1, "sends the attempts"},
+	"batchEnclaveExecutor.execute":          {1, "writes a request of our own to a pipe"},
+	"cancelOnClientDisconnect":              {1, "waits"},
 	"initializeReceiptSignerWithSpendLease": {1, "mints the receipts' attestation"},
 	"initializeSpeculation":                 {1, "has a recover of its own"},
-	"startSealingDrain":                     {1, "asks the control plane whether to drain"},
+	"invokeProviderStream":                  {1, "closes a pipe"},
+	"main":                                  {1, "starts the process's own loops"},
+	"maybeStartAttestSidecar":               {1, "waits for a child"},
+	"newShadowClosing":                      {1, "closes"},
+	"runAuthorizedFusionCallAttempt":        {1, "invokeProviderStream guards itself"},
+	"serveFusionFinalStreamingAttempt":      {1, "invokeProviderStream guards itself"},
+	"serveImages":                           {1, "invokeProviderStream guards itself"},
+	"serveWithDrainClock":                   {2, "wait"},
+	"settlementRetryQueue.Start":            {1, "each step is guarded"},
+	"settlementRetryQueue.deferUntilDue":    {1, "waits"},
+	"stageDController.startCadenceLocked":   {1, "each heartbeat guards itself"},
+	"startDesignWorker":                     {1, "each step is guarded"},
+	"startGrowthAttempts":                   {1, "sends the attempts"},
+	"startHealthListener":                   {1, "net/http recovers in each request"},
+	"startProviderCircuitStats":             {1, "counts"},
+	"startProviderInvocation":               {1, "invokeProviderStream guards itself"},
 	"startSealedCustodyWithMode":            {1, "the custody manager has recovers of its own"},
 	"startSealedShadowReports":              {2, "have recovers of their own"},
-	"newShadowClosing":                      {1, "closes"},
-}
-
-// starting returns what a go statement or a timer runs, or nil.
-func starting(node ast.Node) ast.Expr {
-	switch node := node.(type) {
-	case *ast.GoStmt:
-		return node.Call.Fun
-	case *ast.CallExpr:
-		if function, ok := node.Fun.(*ast.SelectorExpr); ok && function.Sel.Name == "AfterFunc" {
-			return node.Args[len(node.Args)-1]
-		}
-	}
-	return nil
-}
-
-// cannotPanic is whether a statement may come before the guard: a defer, a variable, a
-// name for a function, or the taking of a lock. A panic in anything else goes past it.
-func cannotPanic(statement ast.Stmt) bool {
-	switch statement := statement.(type) {
-	case *ast.DeferStmt, *ast.DeclStmt:
-		return true
-	case *ast.AssignStmt:
-		for _, value := range statement.Rhs {
-			if _, ok := value.(*ast.FuncLit); !ok {
-				return false
-			}
-		}
-		return true
-	case *ast.ExprStmt:
-		call, ok := statement.X.(*ast.CallExpr)
-		if !ok {
-			return false
-		}
-		function, ok := call.Fun.(*ast.SelectorExpr)
-		return ok && function.Sel.Name == "Lock" && len(call.Args) == 0
-	}
-	return false
+	"startSealingDrain":                     {1, "asks the control plane whether to drain"},
+	"videoService.Start":                    {1, "each step is guarded"},
 }
 
 func TestWhateverARequestStartsCatchesItsPanics(t *testing.T) {
-	files, err := filepath.Glob("*.go")
+	starts, err := guardcheck.Unguarded(".")
 	if err != nil {
 		t.Fatal(err)
 	}
-	starts := map[string]int{}
-	places := map[string][]string{}
-	for _, name := range files {
-		if strings.HasSuffix(name, "_test.go") {
-			continue
-		}
-		set := token.NewFileSet()
-		file, err := parser.ParseFile(set, name, nil, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		called := func(call *ast.CallExpr) string {
-			switch function := call.Fun.(type) {
-			case *ast.Ident:
-				return function.Name
-			case *ast.SelectorExpr:
-				if from, ok := function.X.(*ast.Ident); ok {
-					return from.Name + "." + function.Sel.Name
-				}
-			}
-			return ""
-		}
-		for _, declaration := range file.Decls {
-			function, ok := declaration.(*ast.FuncDecl)
-			if !ok {
-				continue
-			}
-			ast.Inspect(function, func(node ast.Node) bool {
-				work := starting(node)
-				if work == nil {
-					return true
-				}
-				if named, ok := work.(*ast.Ident); ok && named.Name == "invokeProviderStream" {
-					return true // it defers its own
-				}
-				if literal, ok := work.(*ast.FuncLit); ok {
-					for _, statement := range literal.Body.List {
-						if !cannotPanic(statement) {
-							break
-						}
-						if deferred, ok := statement.(*ast.DeferStmt); ok && called(deferred.Call) == "panicguard.Catch" {
-							return true
-						}
-					}
-				}
-				starts[function.Name.Name]++
-				places[function.Name.Name] = append(places[function.Name.Name], set.Position(node.Pos()).String())
-				return true
-			})
-		}
-	}
-	for name, n := range starts {
-		if known := unguardedStarts[name]; known.starts != n {
-			t.Errorf("%s starts %d goroutines or timers without panicguard.Catch (%s), want %d: one panic there stops the gateway", name, n, strings.Join(places[name], ", "), known.starts)
+	for name, places := range starts {
+		if known := unguardedStarts[name]; known.starts != len(places) {
+			t.Errorf("%s starts %d goroutines or timers without panicguard.Catch (%s), want %d: one panic there stops the gateway", name, len(places), strings.Join(places, ", "), known.starts)
 		}
 	}
 	for name := range unguardedStarts {
-		if starts[name] == 0 {
+		if starts[name] == nil {
 			t.Errorf("%s starts nothing unguarded: take it off the list", name)
 		}
 	}

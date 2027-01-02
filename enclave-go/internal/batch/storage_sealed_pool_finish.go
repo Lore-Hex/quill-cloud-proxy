@@ -238,13 +238,18 @@ func (p *sealedPoolPass) storeErrorAnswers(ctx context.Context, pending []int, s
 // storeSealedPoolAnswerAgain is storeSealedPoolAnswer, made again when the
 // store did not answer, as an ordinary Pool job's result is.
 func (s *Service) storeSealedPoolAnswerAgain(ctx context.Context, op *storageOperation, index int, run string, result Result, grantID string, capped auctionCappedTokens) (auctionItemState, error) {
-	state, err := s.storeSealedPoolAnswer(ctx, op, index, run, result, grantID, capped)
+	store := func(ctx context.Context) (state auctionItemState, err error) {
+		err = panicguard.Try("sealed_pool_answer", "", func() (err error) {
+			state, err = s.storeSealedPoolAnswer(ctx, op, index, run, result, grantID, capped)
+			return err
+		})
+		return state, err
+	}
+	state, err := store(ctx)
 	if err == nil || op.stoppedError() != nil || ctx.Err() != nil {
 		return state, err
 	}
-	return repeatUnanswered(ctx, s, func(ctx context.Context) (auctionItemState, error) {
-		return s.storeSealedPoolAnswer(ctx, op, index, run, result, grantID, capped)
-	})
+	return repeatUnanswered(ctx, s, store)
 }
 
 // sealedPoolErrorMessage is the text beside the code of an item that has no

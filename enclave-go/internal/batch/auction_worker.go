@@ -431,6 +431,8 @@ func (l *auctionJobLease) stillOwned(ctx context.Context, cancel context.CancelF
 // of the job. Storage takes about one write of an object a second; the
 // results that get ready meanwhile share the next one.
 func (l *auctionJobLease) pace(ctx context.Context) {
+	// The results are written without the pause rather than not at all.
+	defer panicguard.Catch("auction_pace", "", nil)
 	l.mu.Lock()
 	wroteAt := l.wroteAt
 	l.mu.Unlock()
@@ -519,9 +521,12 @@ func (l *auctionJobLease) putEncoded(ctx context.Context, next auctionJob, encod
 	}
 	name := auctionActiveJobName(next.ID)
 	cond := PutCondition{Generation: l.generation}
-	updated, err := l.service.putObject(ctx, name, encoded, cond)
+	try := func(ctx context.Context) (StoredObject, error) {
+		return l.service.tryPutObject(ctx, name, encoded, cond)
+	}
+	updated, err := try(ctx)
 	if err != nil && !errors.Is(err, ErrPrecondition) {
-		updated, err = l.service.repeatAuctionWrite(ctx, name, encoded, cond)
+		updated, err = repeatUnanswered(ctx, l.service, try)
 		if errors.Is(err, ErrPrecondition) {
 			readCtx, cancel := context.WithTimeout(ctx, auctionWriteRepeatLimit)
 			stored, getErr := l.service.store.Get(readCtx, name)
@@ -1169,12 +1174,7 @@ func (s *Service) resumeAuctionGrants(
 			return true, err
 		}
 		renewSentAt := s.now()
-		_, err = s.auction.Grants.AuctionGrantRenew(leaseCtx, trustedrouter.AuctionGrantRenewRequest{
-			GrantID:      entry.ID,
-			GatewayID:    auctionGatewayID(aj.ID),
-			LeaseSeconds: s.auction.GrantLeaseSeconds,
-		})
-		if err == nil {
+		if err = s.renewAuctionGrant(leaseCtx, aj.ID, entry.ID); err == nil {
 			renewer := s.startAuctionGrantRenewer(leaseCtx, aj.ID, entry.ID, renewSentAt)
 			open = append(open, activeAuctionGrant{grant: grant, renewer: renewer})
 			continue
@@ -1529,19 +1529,22 @@ func (s *Service) runAuctionGrant(
 					return
 				}
 				if outcome.overload {
-					if _, overloadErr := s.auction.Grants.AuctionGrantOverload(leaseCtx, trustedrouter.AuctionGrantOverloadRequest{
-						GrantID:    seamGrant.GrantID,
-						GatewayID:  auctionGatewayID(aj.ID),
-						StatusCode: outcome.overloadCode,
-						Detail:     outcome.overloadDetail,
-					}); overloadErr != nil && leaseCtx.Err() == nil && !trustedrouter.AuctionUnavailable(overloadErr) {
-						s.logf(
-							"batch.auction_overload_report_failed level=warn id=%q grant_id=%q status=%d",
-							aj.ID,
-							seamGrant.GrantID,
-							outcome.overloadCode,
-						)
-					}
+					// The grant is closed without this report, too.
+					panicguard.Step("auction_overload", "", func() {
+						if _, overloadErr := s.auction.Grants.AuctionGrantOverload(leaseCtx, trustedrouter.AuctionGrantOverloadRequest{
+							GrantID:    seamGrant.GrantID,
+							GatewayID:  auctionGatewayID(aj.ID),
+							StatusCode: outcome.overloadCode,
+							Detail:     outcome.overloadDetail,
+						}); overloadErr != nil && leaseCtx.Err() == nil && !trustedrouter.AuctionUnavailable(overloadErr) {
+							s.logf(
+								"batch.auction_overload_report_failed level=warn id=%q grant_id=%q status=%d",
+								aj.ID,
+								seamGrant.GrantID,
+								outcome.overloadCode,
+							)
+						}
+					})
 					continue
 				}
 				if !outcome.checkpoint {
@@ -1847,14 +1850,7 @@ func (s *Service) startGrantRenewer(
 			}
 			// The call itself may not outlast the moment the grant is given up.
 			callCtx, cancelCall := context.WithTimeout(waitCtx, giveUpAt.Sub(renewSentAt))
-			err := panicguard.Try("auction_renewal", "", func() error {
-				_, err := s.auction.Grants.AuctionGrantRenew(callCtx, trustedrouter.AuctionGrantRenewRequest{
-					GrantID:      grantID,
-					GatewayID:    auctionGatewayID(batchID),
-					LeaseSeconds: s.auction.GrantLeaseSeconds,
-				})
-				return err
-			})
+			err := s.renewAuctionGrant(callCtx, batchID, grantID)
 			cancelCall()
 			if err == nil {
 				base = renewSentAt
@@ -2388,6 +2384,20 @@ func (s *Service) closeAndSettleAuctionGrant(
 	return s.settleListedAuctionGrant(ctx, cancelLease, lease, aj, entry)
 }
 
+// renewAuctionGrant asks the book once for more time for a grant. Like a settlement, a
+// renewal that panics is one without an answer: what follows such a one keeps the grant,
+// and with it the payment for what was delivered under it.
+func (s *Service) renewAuctionGrant(ctx context.Context, batchID, grantID string) error {
+	return panicguard.Try("auction_renewal", "", func() error {
+		_, err := s.auction.Grants.AuctionGrantRenew(ctx, trustedrouter.AuctionGrantRenewRequest{
+			GrantID:      grantID,
+			GatewayID:    auctionGatewayID(batchID),
+			LeaseSeconds: s.auction.GrantLeaseSeconds,
+		})
+		return err
+	})
+}
+
 // settleListedAuctionGrant settles a grant that the job lists as closing. It
 // reports whether the job is to be tried again later when it returns an error.
 func (s *Service) settleListedAuctionGrant(
@@ -2405,11 +2415,7 @@ func (s *Service) settleListedAuctionGrant(
 	// is refused may be about a grant that this settlement, its answer lost,
 	// has settled, and the next attempt's answer says so.
 	if undecided && ctx.Err() == nil {
-		_, renewErr := s.auction.Grants.AuctionGrantRenew(ctx, trustedrouter.AuctionGrantRenewRequest{
-			GrantID:      entry.ID,
-			GatewayID:    auctionGatewayID(aj.ID),
-			LeaseSeconds: s.auction.GrantLeaseSeconds,
-		})
+		renewErr := s.renewAuctionGrant(ctx, aj.ID, entry.ID)
 		s.logf("batch.auction_settle_waiting level=warn id=%q order_id=%q grant_id=%q delivered=%d renewed=%t",
 			aj.ID, aj.OrderID, entry.ID, entry.Settle.DeliveredQuantity, renewErr == nil)
 	}
@@ -2431,13 +2437,17 @@ func (s *Service) trySettleAuctionGrant(
 	entry auctionJobGrant,
 ) (bool, error) {
 	numbers := *entry.Settle
-	res, err := s.auction.Grants.AuctionGrantSettle(ctx, trustedrouter.AuctionGrantSettleRequest{
-		GrantID:           entry.ID,
-		GatewayID:         auctionGatewayID(aj.ID),
-		DeliveredQuantity: numbers.DeliveredQuantity,
-		InputTokens:       numbers.InputTokens,
-		OutputTokens:      numbers.OutputTokens,
-		CachedTokens:      numbers.CachedTokens,
+	var res *trustedrouter.AuctionGrantSettleResult
+	err := panicguard.Try("auction_settlement", "", func() (err error) {
+		res, err = s.auction.Grants.AuctionGrantSettle(ctx, trustedrouter.AuctionGrantSettleRequest{
+			GrantID:           entry.ID,
+			GatewayID:         auctionGatewayID(aj.ID),
+			DeliveredQuantity: numbers.DeliveredQuantity,
+			InputTokens:       numbers.InputTokens,
+			OutputTokens:      numbers.OutputTokens,
+			CachedTokens:      numbers.CachedTokens,
+		})
+		return err
 	})
 	refusal, definite := isAuctionControlPlaneDefiniteRefusal(err)
 	if err != nil && !definite {
@@ -2595,11 +2605,14 @@ func (s *Service) storeAuctionItemCheckpoint(
 		return auctionItemState{}, err
 	}
 	name := auctionItemResultName(batchID, index, run)
-	_, err = s.putObject(ctx, name, sealed, PutCondition{Generation: 0})
+	put := func(ctx context.Context) (StoredObject, error) {
+		return s.tryPutObject(ctx, name, sealed, PutCondition{Generation: 0})
+	}
+	_, err = put(ctx)
 	if err != nil && !errors.Is(err, ErrPrecondition) {
 		// The write was not answered: repeat it so a transient transport
 		// failure does not discard a delivered result.
-		_, err = s.repeatAuctionWrite(ctx, name, sealed, PutCondition{Generation: 0})
+		_, err = repeatUnanswered(ctx, s, put)
 	}
 	if errors.Is(err, ErrPrecondition) {
 		// No other run uses this name, so a refused create-only write means

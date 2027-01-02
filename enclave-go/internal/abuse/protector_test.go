@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/authcache"
@@ -152,4 +153,27 @@ func TestTrustedRouterNegativeCacheHitRejectsWithoutSecondControlPlaneCall(t *te
 	if calls != 1 {
 		t.Fatalf("control-plane calls = %d, want 1", calls)
 	}
+}
+
+type brokenOnce struct{ writes int }
+
+func (w *brokenOnce) Write(line []byte) (int, error) {
+	if w.writes++; w.writes == 1 {
+		panic("a defect")
+	}
+	return len(line), nil
+}
+
+func TestStatsAreWrittenAfterALineThatPanics(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, stop := context.WithCancel(t.Context())
+		out := &brokenOnce{}
+		NewProtector(nil, nil).StartStats(ctx, out, time.Minute)
+		time.Sleep(2*time.Minute + time.Second)
+		synctest.Wait()
+		stop()
+		if out.writes != 2 {
+			t.Errorf("%d lines, want 2", out.writes)
+		}
+	})
 }

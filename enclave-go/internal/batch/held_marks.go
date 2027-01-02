@@ -270,7 +270,9 @@ func (m *heldMarks) look(ctx context.Context, held []HeldEpoch, storeNow time.Ti
 // names, in at most two minutes and within the time its caller gives it. It
 // reports false when the listing fails or does not end within that; a page
 // that arrives after the time is over is a listing that did not end.
-func (m *heldMarks) listMarks(ctx context.Context, prefix string) ([]TimedObject, bool) {
+func (m *heldMarks) listMarks(ctx context.Context, prefix string) (marks []TimedObject, whole bool) {
+	// The epochs behind this one are looked at all the same.
+	defer panicguard.Catch("held_marks", "", func(error) { marks, whole = nil, false })
 	ctx, cancel := context.WithTimeout(ctx, heldMarkListLimit)
 	defer cancel()
 	var all []TimedObject

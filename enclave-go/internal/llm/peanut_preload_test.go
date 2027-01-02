@@ -80,7 +80,11 @@ func TestAPeanutSlotOutlivesAPanic(t *testing.T) {
 			}
 			defer job.cancel()
 			if mode == "spare" {
-				<-spares
+				select {
+				case <-spares:
+				case <-job.ctx.Done():
+					t.Fatal("no spare was started while the worker ran")
+				}
 			}
 			if _, err := io.ReadAll(job.stdout); err != nil {
 				t.Fatal(err)

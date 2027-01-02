@@ -2011,6 +2011,7 @@ func TestAuctionWorkerC6OverloadReport(t *testing.T) {
 	cases := []struct {
 		name        string
 		overloadErr error
+		panics      bool
 		wantWarnLog bool
 	}{
 		{
@@ -2044,6 +2045,11 @@ func TestAuctionWorkerC6OverloadReport(t *testing.T) {
 				Type:       "pool_unavailable",
 				Message:    "pool is turned off",
 			},
+			wantWarnLog: false,
+		},
+		{
+			name:        "panic_writes_no_warning_of_its_own",
+			panics:      true,
 			wantWarnLog: false,
 		},
 		{
@@ -2081,6 +2087,9 @@ func TestAuctionWorkerC6OverloadReport(t *testing.T) {
 				}, nil
 			}
 			h.grants.overloadFn = func(context.Context, trustedrouter.AuctionGrantOverloadRequest) (*trustedrouter.AuctionGrantOverloadResult, error) {
+				if tc.panics {
+					panic("a defect")
+				}
 				if tc.overloadErr != nil {
 					return nil, tc.overloadErr
 				}

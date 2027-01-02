@@ -1467,3 +1467,41 @@ func TestAnEntryThatAlwaysPanicsHoldsUpNoOther(t *testing.T) {
 		t.Errorf("the entry is kept=%t, and %d were replayed, want true and 2", kept, replay.count())
 	}
 }
+
+func TestAnOrphanThatAlwaysPanicsHoldsUpNoOther(t *testing.T) {
+	store := newSweepStore()
+	clock := &fakeClock{now: time.Unix(1_700_000_200, 0)}
+	data, _ := json.Marshal(lease{Owner: "sweeper_dead", Until: clock.Now().Add(-time.Second).UnixMilli(), Attempts: 1})
+	for _, rest := range []string{"settle/auth_a/aa.json", "settle/auth_b/bb.json"} {
+		if _, err := store.Put(t.Context(), leasePrefix+rest, data, batch.PutCondition{Generation: 0}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store.beforeGet = func(name string) {
+		if name == leasePrefix+"settle/auth_a/aa.json" {
+			panic("a defect")
+		}
+	}
+	report, err := newTestSweeper(store, &recordingReplayer{}, clock, nil, "sweeper_a").Sweep(t.Context())
+	if left := store.names(leasePrefix); err != nil || report.OrphanLeases != 1 || len(left) != 1 || left[0] != leasePrefix+"settle/auth_a/aa.json" {
+		t.Errorf("report = %+v, left %v: %v", report, left, err)
+	}
+}
+
+// The router refused this gateway, which stops the page, also when the lease of the entry
+// cannot be given back.
+func TestARefusedSenderStopsThePageWhateverBecomesOfTheLease(t *testing.T) {
+	store := newSweepStore()
+	clock := &fakeClock{now: time.Unix(1_700_000_200, 0)}
+	for i := range 2 {
+		park(t, store, settleTerminal(bodyFor(fmt.Sprint("auth_sender_", i))), testSigner(t))
+	}
+	replay := &recordingReplayer{answer: func(trustedrouter.FrozenTerminal) (*trustedrouter.SettleResult, error) {
+		store.beforePut = func(string) { panic("a defect") }
+		return nil, internalTokenInvalid()
+	}}
+	report, err := newTestSweeper(store, replay, clock, nil, "sweeper_a").Sweep(t.Context())
+	if !errors.Is(err, ErrSenderRefused) || !report.SenderRefused || replay.count() != 1 {
+		t.Errorf("report = %+v after %d replays: %v", report, replay.count(), err)
+	}
+}

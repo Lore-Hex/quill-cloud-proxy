@@ -155,7 +155,7 @@ func (l *auctionJobLease) putHeld(ctx context.Context, op *storageOperation, nex
 		if err := storageCheck(ctx); err != nil {
 			return StoredObject{}, err
 		}
-		return s.putObject(ctx, name, encoded, condition)
+		return s.tryPutObject(ctx, name, encoded, condition)
 	}
 	updated, err := try(noticeRefusal(ctx, l.held.publishLoss))
 	if err != nil && !errors.Is(err, ErrPrecondition) && op.stoppedError() == nil && (allowed == nil || allowed() == nil) {

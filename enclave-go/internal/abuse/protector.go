@@ -254,14 +254,16 @@ func (p *Protector) StartStats(ctx context.Context, w io.Writer, interval time.D
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				stats := p.Stats()
-				fmt.Fprintf(w,
-					"enclave.abuse_stats negative_cache_hits=%d rate_limited_rejects=%d bucket_occupancy=%d cache_occupancy=%d\n",
-					stats.NegativeCacheHits,
-					stats.RateLimitedRejects,
-					stats.BucketOccupancy,
-					stats.CacheOccupancy,
-				)
+				panicguard.Step("abuse_stats", "", func() {
+					stats := p.Stats()
+					fmt.Fprintf(w,
+						"enclave.abuse_stats negative_cache_hits=%d rate_limited_rejects=%d bucket_occupancy=%d cache_occupancy=%d\n",
+						stats.NegativeCacheHits,
+						stats.RateLimitedRejects,
+						stats.BucketOccupancy,
+						stats.CacheOccupancy,
+					)
+				})
 			}
 		}
 	}()

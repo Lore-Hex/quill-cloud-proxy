@@ -1058,12 +1058,7 @@ func (s *Service) finishNativeResults(
 			}
 		}()
 	}
-	// However this ends, the workers have ended before the caller clears the input.
-	defer func() {
-		cancel()
-		workers.Wait()
-	}()
-	readErr := provider.Results(workCtx, state.Submission, func(providerResult NativeProviderResult) error {
+	take := func(providerResult NativeProviderResult) error {
 		index := providerResult.Index
 		if index < 0 || index >= job.RequestCounts.Total {
 			return fmt.Errorf(
@@ -1105,6 +1100,11 @@ func (s *Service) finishNativeResults(
 			byteBudget.release(queued.budgetUnits)
 			return workCtx.Err()
 		}
+	}
+	// However the reading ends, what was taken until then is finished, before the caller
+	// clears the input.
+	readErr := panicguard.Try("batch_results", "", func() error {
+		return provider.Results(workCtx, state.Submission, take)
 	})
 	close(results)
 	workers.Wait()

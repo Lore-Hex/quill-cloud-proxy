@@ -203,8 +203,8 @@ func startProcessOnPortWith(ctx context.Context, expectedManifest []byte, port i
 			if resp.StatusCode != http.StatusNoContent {
 				continue
 			}
-			ready, cleanup = true, false
 			fmt.Fprintf(os.Stderr, "privatemode.proxy_listening version=v1.64.0 port=%d manifest=%x\n", port, sha256.Sum256(expectedManifest))
+			ready, cleanup = true, false
 			return client, exited, done, cancelChild, nil
 		}
 	}

@@ -1451,6 +1451,37 @@ func TestReleasePollerOutlivesAPanic(t *testing.T) {
 	}
 }
 
+// brokenBody is an answer that can be read, and that panics when it is closed.
+type brokenBody struct{ io.Reader }
+
+func (brokenBody) Close() error { panic("a defect") }
+
+// A release is announced once. What fails after it was accepted may not keep it back.
+func TestAnAcceptedReleaseIsAnnouncedWhateverBecomesOfItsAnswer(t *testing.T) {
+	limits, err := compileEmbeddedLimits()
+	if err != nil {
+		t.Fatal(err)
+	}
+	answer := encodeSidecarReleaseWithCheck(t, editManifest(t, manifest, func(map[string]any) {}), "", "v1.70.0", "2026-12-20T12:01:00Z", "ok", "2026-12-20T12:01:05Z")
+	poller := newReleasePoller(&http.Client{Transport: stubRoundTripFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: brokenBody{bytes.NewReader(answer)}}, nil
+	})}, limits)
+	poller.logOut = io.Discard
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	poller.after = func(time.Duration) <-chan time.Time { stop(); return nil }
+	updates := make(chan acceptedRelease, 1)
+	poller.run(ctx, updates, nil)
+	select {
+	case release := <-updates:
+		if release.tag != "v1.70.0" {
+			t.Errorf("the release %q was announced", release.tag)
+		}
+	default:
+		t.Error("the release was accepted and not announced")
+	}
+}
+
 func TestReleaseSupervisorCrashRestartsWithNewestAcceptedManifest(t *testing.T) {
 	h := newSwitchTestHarness(t)
 	r1 := makeTestAcceptedRelease("v1.69.0", "m1")

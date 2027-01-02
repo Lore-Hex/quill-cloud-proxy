@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"net/http"
@@ -11,10 +12,12 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch/format3"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch/sealedfmt"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
@@ -26,16 +29,19 @@ import (
 // recovers ends the test program, as it ends a gateway.
 
 // oneCallPanics counts the calls that pass it, each kind for itself, and panics in the
-// nth of one kind.
+// nth of one kind. With fails, that call returns an error instead, if it can.
 type oneCallPanics struct {
-	kind string
-	nth  int
+	kind  string
+	nth   int
+	fails bool
 
 	mu    sync.Mutex
 	armed bool
 	calls map[string]int
-	// ran is how often each item was run, by its key.
+	// ran is how often each item was run, by its key without the batch, and paid how often
+	// what ran was settled.
 	ran     map[string]int
+	paid    int
 	planted bool
 	// cleared: a request was cleared while it was still being run.
 	cleared bool
@@ -43,26 +49,43 @@ type oneCallPanics struct {
 
 var eachBatch = regexp.MustCompile(`[0-9a-f]{32}`)
 
-func (p *oneCallPanics) pass(what string) {
+func (p *oneCallPanics) pass(what string) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if !p.armed {
-		return
+		return nil
 	}
 	kind := eachBatch.ReplaceAllString(what, "id")
 	p.calls[kind]++
 	if kind == p.kind && p.calls[kind] == p.nth {
 		p.planted = true
+		if p.fails {
+			return errors.New("no answer to " + what)
+		}
 		panic("a defect at " + what)
 	}
+	return nil
 }
 
-// runs is the call that runs the item with this key.
-func (p *oneCallPanics) runs(what, key string) {
+// run is the call that runs the item with this key.
+func (p *oneCallPanics) run(what, key string) error {
 	p.mu.Lock()
-	p.ran[key]++
+	p.ran[eachBatch.ReplaceAllString(key, "id")]++
 	p.mu.Unlock()
-	p.pass(what)
+	return p.pass(what)
+}
+
+func (p *oneCallPanics) runs() (all int) {
+	for _, times := range p.ran {
+		all += times
+	}
+	return all
+}
+
+func (p *oneCallPanics) pays() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.paid++
 }
 
 func (p *oneCallPanics) arm(armed bool) {
@@ -79,29 +102,38 @@ type panickingStore struct {
 // theTestReads is the context of the test's own reads, which do not count.
 type theTestReads struct{}
 
-func (s panickingStore) pass(ctx context.Context, what string) {
-	if ctx.Value(theTestReads{}) == nil {
-		s.panics.pass(what)
+func (s panickingStore) pass(ctx context.Context, what string) error {
+	if ctx.Value(theTestReads{}) != nil {
+		return nil
 	}
+	return errors.Join(s.panics.pass(what), ctx.Err())
 }
 
 func (s panickingStore) Get(ctx context.Context, name string) (StoredObject, error) {
-	s.pass(ctx, "get "+name)
+	if err := s.pass(ctx, "get "+name); err != nil {
+		return StoredObject{}, err
+	}
 	return s.ObjectStore.Get(ctx, name)
 }
 
 func (s panickingStore) Put(ctx context.Context, name string, data []byte, condition PutCondition) (StoredObject, error) {
-	s.pass(ctx, "put "+name)
+	if err := s.pass(ctx, "put "+name); err != nil {
+		return StoredObject{}, err
+	}
 	return s.ObjectStore.Put(ctx, name, data, condition)
 }
 
 func (s panickingStore) Delete(ctx context.Context, name string, generation int64) error {
-	s.pass(ctx, "delete "+name)
+	if err := s.pass(ctx, "delete "+name); err != nil {
+		return err
+	}
 	return s.ObjectStore.Delete(ctx, name, generation)
 }
 
 func (s panickingStore) List(ctx context.Context, prefix string, limit int, pageToken string) ([]ObjectMeta, string, error) {
-	s.pass(ctx, "list "+prefix)
+	if err := s.pass(ctx, "list "+prefix); err != nil {
+		return nil, "", err
+	}
 	return s.ObjectStore.List(ctx, prefix, limit, pageToken)
 }
 
@@ -123,12 +155,14 @@ func (p *oneCallPanics) takes(key string, body []byte, d time.Duration) {
 }
 
 // logf is the log of a service: its lines come from everywhere in the worker's own code.
-func (p *oneCallPanics) logf(format string, _ ...any) { p.pass("log " + format) }
+func (p *oneCallPanics) logf(format string, _ ...any) { _ = p.pass("log " + format) }
 
 // wait is a wait of the worker's own code. The short ones are between two writes of a job.
 func (p *oneCallPanics) wait(ctx context.Context, d time.Duration) error {
 	if d > 0 && d <= time.Second {
-		p.pass("wait")
+		if err := p.pass("wait"); err != nil {
+			return err
+		}
 	}
 	return auctionSleepDefault(ctx, d)
 }
@@ -139,52 +173,55 @@ type panickingExecutor struct {
 }
 
 func (e panickingExecutor) Execute(_ context.Context, _, _ string, body []byte, key string) (int, string, []byte, error) {
-	e.panics.runs("execute", key)
+	if err := e.panics.run("execute", key); err != nil {
+		return 0, "", nil, err
+	}
 	e.panics.takes(key, body, e.takes)
 	return http.StatusOK, "request", []byte(`{"id":"chatcmpl","choices":[],"usage":{"prompt_tokens":1,"completion_tokens":1,"cost_microdollars":1}}`), nil
 }
 
 // wherever runs the job that scenario makes again and again, with a panic at another call
 // each time: the first three of every kind. scenario returns once the job is over, and
-// fails the test when it does not end as it should.
-func wherever(t *testing.T, scenario func(*testing.T, *oneCallPanics)) {
+// fails the test when it does not end as it should. Each time it also runs the job with an
+// ordinary error at that call, where ordinary is set: that the panic may not make worse.
+func wherever(t *testing.T, ordinary bool, scenario func(*testing.T, *oneCallPanics)) {
 	t.Helper()
-	run := func(t *testing.T, kind string, nth int) *oneCallPanics {
-		panics := &oneCallPanics{kind: kind, nth: nth, calls: map[string]int{}, ran: map[string]int{}}
+	run := func(t *testing.T, kind string, nth int, fails bool) *oneCallPanics {
+		panics := &oneCallPanics{kind: kind, nth: nth, fails: fails, calls: map[string]int{}, ran: map[string]int{}}
 		synctest.Test(t, func(t *testing.T) { scenario(t, panics) })
-		for key, times := range panics.ran {
-			// An item that failed while it ran can have been charged for, and is not run
-			// again. For any other it is as when the gateway stops there: what has no
-			// stored end is run once more.
-			if times > 2 || times > 1 && kind == "execute" {
-				t.Errorf("%s ran %d times", key, times)
-			}
-		}
 		if panics.cleared {
 			t.Error("a request was cleared while it was being run")
 		}
 		return panics
 	}
-	calls := run(t, "", 0).calls
+	calls := run(t, "", 0, false).calls
 	if len(calls) < 8 {
 		t.Fatalf("only these calls were counted: %v", calls)
 	}
-	tried, planted := 0, 0
 	for kind, times := range calls {
 		for nth := 1; nth <= min(times, 3); nth++ {
 			t.Run(fmt.Sprintf("%s_%d", kind, nth), func(t *testing.T) {
-				tried++
-				if run(t, kind, nth).planted {
-					planted++
+				got := run(t, kind, nth, false)
+				// The order in which workers get on can take a later call away.
+				if !got.planted && nth == 1 {
+					t.Error("nothing failed")
+				}
+				if !ordinary || !got.planted {
+					return
+				}
+				want := run(t, kind, nth, true)
+				// Which item it meets is not the same each time. Where a grant is not
+				// recorded, its items run at the spot price instead.
+				if got.runs() > want.runs() {
+					t.Errorf("%v ran with a panic, and %v with an error", got.ran, want.ran)
+				}
+				if got.paid > want.paid {
+					t.Errorf("settled %d times with a panic, and %d times with an error", got.paid, want.paid)
 				}
 			})
 		}
 	}
-	t.Logf("%d panics at %v", planted, slices.Sorted(maps.Keys(calls)))
-	// The order in which workers get on can take a call away here and there.
-	if planted*10 < tried*9 {
-		t.Errorf("only %d of %d panics happened", planted, tried)
-	}
+	t.Logf("calls: %v", slices.Sorted(maps.Keys(calls)))
 }
 
 // startUntil runs the service's own loops until every batch is over, for six hours at
@@ -236,7 +273,11 @@ func everyItemEnded(t *testing.T, service *Service, panics *oneCallPanics, ids [
 				continue
 			}
 			failed++
-			if said, _ := json.Marshal(item.Error); string(said) != `{"code":"batch_request_failed","message":"internal error","type":"server_error"}` {
+			message := "internal error"
+			if panics.fails {
+				message = "no answer to execute"
+			}
+			if said, _ := json.Marshal(item.Error); string(said) != `{"code":"batch_request_failed","message":"`+message+`","type":"server_error"}` {
 				t.Errorf("error=%s", said)
 			}
 		}
@@ -247,7 +288,7 @@ func everyItemEnded(t *testing.T, service *Service, panics *oneCallPanics, ids [
 }
 
 func TestABatchOutlivesAPanicAnywhere(t *testing.T) {
-	wherever(t, func(t *testing.T, panics *oneCallPanics) {
+	wherever(t, true, func(t *testing.T, panics *oneCallPanics) {
 		service, err := New(Options{
 			Store: panickingStore{newMemoryObjectStore(), panics}, Protector: copyProtector{}, Keys: allowKeys{"sk-tr-owner": true},
 			Executor: panickingExecutor{panics, 80 * time.Second}, WorkerID: "worker", Concurrency: 2, PollInterval: 5 * time.Second, LeaseDuration: time.Minute, Logf: panics.logf,
@@ -286,14 +327,18 @@ func (a panickingAuthorizer) Authorize(ctx context.Context, owner, endpoint stri
 	a.mu.Lock()
 	a.keys[key] = true
 	a.mu.Unlock()
-	a.panics.pass("authorize")
+	if err := a.panics.pass("authorize"); err != nil {
+		return NativeAuthorization{}, err
+	}
 	authorization, err := a.fakeNativeAuthorizer.Authorize(ctx, owner, endpoint, body, key)
-	a.panics.pass("authorized")
-	return authorization, err
+	return authorization, errors.Join(err, a.panics.pass("authorized"))
 }
 
 func (a panickingAuthorizer) Settle(ctx context.Context, authorization NativeAuthorization, usage NativeUsage) (Usage, error) {
-	a.panics.pass("settle")
+	if err := a.panics.pass("settle"); err != nil {
+		return Usage{}, err
+	}
+	a.panics.pays()
 	return a.fakeNativeAuthorizer.Settle(ctx, authorization, usage)
 }
 
@@ -303,21 +348,25 @@ type panickingProvider struct {
 }
 
 func (p panickingProvider) Submit(ctx context.Context, a, b, c string, requests []NativeProviderRequest, d bool) (NativeProviderJob, error) {
-	p.panics.pass("submit")
+	if err := p.panics.pass("submit"); err != nil {
+		return NativeProviderJob{}, err
+	}
 	return p.fakeNativeProvider.Submit(ctx, a, b, c, requests, d)
 }
 
 func (p panickingProvider) Poll(ctx context.Context, job NativeProviderJob) (NativeProviderPoll, error) {
-	p.panics.pass("poll")
+	if err := p.panics.pass("poll"); err != nil {
+		return NativeProviderPoll{}, err
+	}
 	return p.fakeNativeProvider.Poll(ctx, job)
 }
 
 func (p panickingProvider) Results(ctx context.Context, job NativeProviderJob, take func(NativeProviderResult) error) error {
-	p.panics.pass("results")
-	return p.fakeNativeProvider.Results(ctx, job, func(result NativeProviderResult) error {
-		err := take(result)
-		p.panics.pass("result taken")
+	if err := p.panics.pass("results"); err != nil {
 		return err
+	}
+	return p.fakeNativeProvider.Results(ctx, job, func(result NativeProviderResult) error {
+		return errors.Join(take(result), p.panics.pass("result taken"))
 	})
 }
 
@@ -326,7 +375,7 @@ func TestAProvidersBatchOutlivesAPanicAnywhere(t *testing.T) {
 		return NativeProviderResult{Index: index, StatusCode: 200, RequestID: fmt.Sprint("native-", index), Body: json.RawMessage(
 			`{"id":"result","model":"upstream/model","choices":[{"message":{"content":"one"},"finish_reason":"stop"}],"usage":{"prompt_tokens":4,"completion_tokens":2}}`)}
 	}
-	wherever(t, func(t *testing.T, panics *oneCallPanics) {
+	wherever(t, false, func(t *testing.T, panics *oneCallPanics) {
 		authorizer, keys := &fakeNativeAuthorizer{provider: "parasail"}, map[string]bool{}
 		provider := &fakeNativeProvider{name: "parasail", results: []NativeProviderResult{answer(1), answer(0)}}
 		// Longer than the heartbeat waits.
@@ -376,7 +425,9 @@ type poolBook struct {
 func newPoolBook(panics *oneCallPanics, order func() (orderID, batchID string), grants bool) *poolBook {
 	b := &poolBook{fakeAuctionGrants: &fakeAuctionGrants{}, panics: panics}
 	b.readyFn = func(context.Context, trustedrouter.AuctionOrdersReadyRequest) (*trustedrouter.AuctionOrdersReadyResult, error) {
-		panics.pass("ready")
+		if err := panics.pass("ready"); err != nil {
+			return nil, err
+		}
 		b.mu.Lock()
 		defer b.mu.Unlock()
 		orderID, batchID := order()
@@ -388,7 +439,9 @@ func newPoolBook(panics *oneCallPanics, order func() (orderID, batchID string), 
 		}}, nil
 	}
 	b.claimFn = func(_ context.Context, request trustedrouter.AuctionGrantsClaimRequest) (*trustedrouter.AuctionGrantsClaimResult, error) {
-		panics.pass("claim")
+		if err := panics.pass("claim"); err != nil {
+			return nil, err
+		}
 		b.mu.Lock()
 		defer b.mu.Unlock()
 		if !grants || b.claimed {
@@ -401,11 +454,16 @@ func newPoolBook(panics *oneCallPanics, order func() (orderID, batchID string), 
 		}}}, nil
 	}
 	b.renewFn = func(context.Context, trustedrouter.AuctionGrantRenewRequest) (*trustedrouter.AuctionGrantRenewResult, error) {
-		panics.pass("renew")
+		if err := panics.pass("renew"); err != nil {
+			return nil, err
+		}
 		return &trustedrouter.AuctionGrantRenewResult{LeaseExpiresAt: "2026-08-04T15:00:00Z"}, nil
 	}
 	b.settleFn = func(_ context.Context, request trustedrouter.AuctionGrantSettleRequest) (*trustedrouter.AuctionGrantSettleResult, error) {
-		panics.pass("settle")
+		if err := panics.pass("settle"); err != nil {
+			return nil, err
+		}
+		panics.pays()
 		b.mu.Lock()
 		defer b.mu.Unlock()
 		b.settled = append(b.settled, request)
@@ -417,7 +475,7 @@ func newPoolBook(panics *oneCallPanics, order func() (orderID, batchID string), 
 func TestAPoolJobOutlivesAPanicAnywhere(t *testing.T) {
 	for name, grants := range map[string]bool{"under_a_grant": true, "at_spot": false} {
 		t.Run(name, func(t *testing.T) {
-			wherever(t, func(t *testing.T, panics *oneCallPanics) {
+			wherever(t, true, func(t *testing.T, panics *oneCallPanics) {
 				offset := time.Date(2026, 8, 4, 12, 0, 0, 0, time.UTC).Sub(time.Now())
 				var created *Batch
 				book := newPoolBook(panics, func() (string, string) {
@@ -426,16 +484,13 @@ func TestAPoolJobOutlivesAPanicAnywhere(t *testing.T) {
 					}
 					return created.Pool.OrderID, created.ID
 				}, grants)
-				var grantMu sync.Mutex
-				granted := map[string]int{}
 				executor := &fakeAuctionGrantExecutor{}
 				executor.fn = func(ctx context.Context, owner, endpoint string, body []byte, key string, grant trustedrouter.AuctionGrant) (int, string, []byte, trustedrouter.AuctionGrantOutcome, error) {
-					grantMu.Lock()
-					granted[key]++
-					grantMu.Unlock()
 					// Both requests are on their way by then.
 					time.Sleep(time.Second)
-					panics.pass("execute granted")
+					if err := panics.run("execute granted", "granted "+key); err != nil {
+						return 0, "", nil, trustedrouter.AuctionGrantOutcome{}, err
+					}
 					panics.takes(key, body, 6*time.Minute-time.Second)
 					plain := &fakeAuctionGrantExecutor{}
 					return plain.ExecuteGranted(ctx, owner, endpoint, body, key, grant)
@@ -449,7 +504,9 @@ func TestAPoolJobOutlivesAPanicAnywhere(t *testing.T) {
 				})
 				h.service.auctionSleep, h.service.auctionLeaseWait, h.service.auctionRenewWait = panics.wait, auctionSleepDefault, auctionSleepDefault
 				h.orders.statusFn = func(_ context.Context, request trustedrouter.AuctionOrderStatusRequest) (*trustedrouter.AuctionOrderStatusResult, error) {
-					panics.pass("status")
+					if err := panics.pass("status"); err != nil {
+						return nil, err
+					}
 					status := "new"
 					if h.service.now().After(time.Date(2026, 8, 4, 16, 0, 0, 0, time.UTC)) {
 						status = "expired"
@@ -464,8 +521,16 @@ func TestAPoolJobOutlivesAPanicAnywhere(t *testing.T) {
 					said, _ := json.Marshal(settle)
 					delivered[string(said)], quantity = true, settle.DeliveredQuantity
 				}
+				granted, atSpot := 0, 0
+				for key := range panics.ran {
+					if strings.HasPrefix(key, "granted ") {
+						granted++
+					} else {
+						atSpot++
+					}
+				}
 				// A grant whose claim was not recorded lapses at the book: nothing ran under it.
-				if want := min(len(granted), 1); len(delivered) != want {
+				if want := min(granted, 1); len(delivered) != want {
 					t.Errorf("the grant was settled as %d different things, want %d: %v", len(delivered), want, delivered)
 				}
 				// A renewal that fails is made again, long before the grant ends.
@@ -473,14 +538,8 @@ func TestAPoolJobOutlivesAPanicAnywhere(t *testing.T) {
 					t.Errorf("one failed renewal ended the grant at %d items", quantity)
 				}
 				// What the grant did not deliver ran at the spot price, and nothing else did.
-				if quantity+len(panics.ran) != 2 {
-					t.Errorf("the grant was settled for %d items, and %v ran at the spot price", quantity, panics.ran)
-				}
-				// A request that failed under the grant is not sent to its provider again.
-				for key, times := range granted {
-					if times > 2 || times > 1 && panics.kind == "execute granted" {
-						t.Errorf("%s was sent under the grant %d times", key, times)
-					}
+				if quantity+atSpot != 2 {
+					t.Errorf("the grant was settled for %d items, and %v ran", quantity, panics.ran)
 				}
 			})
 		})
@@ -488,30 +547,34 @@ func TestAPoolJobOutlivesAPanicAnywhere(t *testing.T) {
 }
 
 func TestASealedJobOutlivesAPanicAnywhere(t *testing.T) {
-	wherever(t, func(t *testing.T, panics *oneCallPanics) {
+	wherever(t, true, func(t *testing.T, panics *oneCallPanics) {
 		f := newSealedFinishFixture(t, 3)
 		// The fixture has a clock of its own, which its wait moves.
 		wait, logf := f.service.managedWait, f.service.logf
 		f.service.managedWait = func(ctx context.Context, d time.Duration) error {
-			panics.pass("wait")
+			if err := panics.pass("wait"); err != nil {
+				return err
+			}
 			return wait(ctx, d)
 		}
 		f.service.logf = func(format string, args ...any) {
-			panics.pass("log " + format)
+			_ = panics.pass("log " + format)
 			logf(format, args...)
 		}
 		at := func(what, name string) error {
-			if !strings.HasPrefix(name, holdersPrefix) {
-				panics.pass(what + " " + name)
+			if strings.HasPrefix(name, holdersPrefix) {
+				return nil
 			}
-			return nil
+			return panics.pass(what + " " + name)
 		}
 		f.hooks.setBeforeGet(func(_ context.Context, name string) error { return at("get", name) })
 		f.hooks.setBeforePut(func(name string) error { return at("put", name) })
 		f.hooks.setBeforeDelete(func(name string) error { return at("delete", name) })
 		answers := executorFailing()
 		f.executor.fn = func(ctx context.Context, owner, endpoint string, body []byte, key string) (int, string, []byte, error) {
-			panics.runs("execute", key)
+			if err := panics.run("execute", key); err != nil {
+				return 0, "", nil, err
+			}
 			panics.takes(key, body, 80*time.Second)
 			return answers(ctx, owner, endpoint, body, key)
 		}
@@ -603,9 +666,16 @@ func TestAPanicWhileResultsWaitLeavesNoWorkerBehind(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		offset := time.Date(2026, 8, 4, 12, 0, 0, 0, time.UTC).Sub(time.Now())
 		quiet := &oneCallPanics{calls: map[string]int{}, ran: map[string]int{}}
+		// The clock fails once, at the write that keeps the first result.
+		var fails atomic.Bool
 		h := newWorkerHarness(t, func(options *Options, _ *AuctionOptions) {
 			options.Concurrency, options.PollInterval = 1, 5*time.Second
-			options.Now = func() time.Time { return time.Now().Add(offset) }
+			options.Now = func() time.Time {
+				if fails.CompareAndSwap(true, false) {
+					panic("a defect")
+				}
+				return time.Now().Add(offset)
+			}
 		})
 		h.orders.statusFn = func(_ context.Context, request trustedrouter.AuctionOrderStatusRequest) (*trustedrouter.AuctionOrderStatusResult, error) {
 			return &trustedrouter.AuctionOrderStatusResult{OrderID: request.OrderID, Status: "expired", OnDeadline: "spot", WorkspaceID: "ws_buyer_1", ExpiresAt: "2026-08-04T12:00:01Z"}, nil
@@ -614,9 +684,11 @@ func TestAPanicWhileResultsWaitLeavesNoWorkerBehind(t *testing.T) {
 		h.service.auctionLeaseWait, h.service.auctionRenewWait = auctionSleepDefault, auctionSleepDefault
 		h.service.auctionSleep = func(ctx context.Context, d time.Duration) error {
 			if d > 0 && d <= auctionJobWriteGap && !failed {
-				failed = true
+				// Until then the worker has one result waiting and holds the next.
 				time.Sleep(time.Millisecond)
-				panic("a defect")
+				failed = true
+				fails.Store(true)
+				return nil
 			}
 			return auctionSleepDefault(ctx, d)
 		}
@@ -637,8 +709,38 @@ func TestAPanicWhileResultsWaitLeavesNoWorkerBehind(t *testing.T) {
 		}
 		created := h.createPoolBatch(t, encoded)
 		startUntil(t, h.service, quiet, allOver(h.service, created.ID))
-		if !failed {
+		if !failed || fails.Load() {
 			t.Error("nothing failed")
+		}
+	})
+}
+
+// A provider's results end with a panic while an item that it failed runs in the ordinary
+// way. That item is finished and kept: it is not run, and charged for, again.
+func TestAPanicAmongAProvidersResultsKeepsWhatIsUnderWay(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		panics := &oneCallPanics{kind: "result taken", nth: 1, calls: map[string]int{}, ran: map[string]int{}}
+		authorizer := &fakeNativeAuthorizer{provider: "parasail"}
+		provider := &fakeNativeProvider{name: "parasail", results: []NativeProviderResult{
+			{Index: 0, StatusCode: http.StatusTooManyRequests, Error: json.RawMessage(`{"message":"busy"}`)},
+			{Index: 1, StatusCode: http.StatusOK, Body: json.RawMessage(`{"id":"one","usage":{"prompt_tokens":1,"completion_tokens":1}}`)},
+		}}
+		service, err := New(Options{
+			Store: panickingStore{newMemoryObjectStore(), panics}, Protector: copyProtector{}, Keys: allowKeys{"sk-tr-owner": true},
+			Executor: panickingExecutor{panics, 10 * time.Second}, WorkerID: "worker", Concurrency: 2, PollInterval: 5 * time.Second, LeaseDuration: time.Minute,
+			NativeAuthorizer: authorizer, NativeProviders: []NativeProvider{panickingProvider{provider, panics}}, NativeSubmitProviders: []string{"parasail"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		created, apiErr := service.Create(t.Context(), "sk-tr-owner", twoRequestBatch())
+		if apiErr != nil {
+			t.Fatal(apiErr)
+		}
+		startUntil(t, service, panics, allOver(service, created.ID))
+		everyItemEnded(t, service, panics, []string{created.ID}, 2)
+		if !panics.planted || panics.runs() != 1 {
+			t.Errorf("failed: %t, and %v ran, want the item that the provider failed once", panics.planted, panics.ran)
 		}
 	})
 }
@@ -675,6 +777,27 @@ func TestTheCustodyTasksOutliveAPanic(t *testing.T) {
 					t.Errorf("%s was written %d times, permission %t", broken, writes, f.permissions.has(heldTestEpoch))
 				}
 			})
+		}
+	})
+	t.Run("one epoch's marks", func(t *testing.T) {
+		epochs := []format3.EpochID{heldTestEpoch, heldOtherEpoch}
+		for _, broken := range epochs {
+			f := newMarksFixture(epochs...)
+			f.store.beforeList = func(_ context.Context, prefix string) error {
+				if prefix == epochMarksPrefix(broken) {
+					panic("a defect")
+				}
+				return nil
+			}
+			for _, epoch := range epochs {
+				f.store.plant(holderMarkName(epoch, judgeOtherWorker), time.Minute)
+			}
+			f.marks.pass(t.Context(), time.Now().Add(time.Minute))
+			for _, epoch := range epochs {
+				if seen := f.marks.otherHolderSeen(epoch); seen != (epoch != broken) {
+					t.Errorf("another holder of %v is seen: %t", epoch, seen)
+				}
+			}
 		}
 	})
 	t.Run("judgement", func(t *testing.T) {

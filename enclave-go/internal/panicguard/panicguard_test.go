@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"go/ast"
 	"go/parser"
 	"go/token"
 	"io/fs"
@@ -14,6 +13,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/testutil/guardcheck"
 )
 
 const private = "private-content of the request"
@@ -137,6 +138,9 @@ func TestThePanicGuardIsOfTheStandardLibrary(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, name := range files {
+		if strings.HasSuffix(name, "_test.go") {
+			continue
+		}
 		file, err := parser.ParseFile(token.NewFileSet(), name, nil, parser.ImportsOnly)
 		if err != nil {
 			t.Fatal(err)
@@ -198,32 +202,18 @@ var unguardedStarts = map[string]struct {
 // runs too. cmd/enclave has the same test for itself.
 func TestWhateverStartsInAPackageCatchesItsPanics(t *testing.T) {
 	starts := map[string][]string{}
-	err := filepath.WalkDir("..", func(name string, entry fs.DirEntry, err error) error {
-		if err == nil && entry.IsDir() && (entry.Name() == "testdata" || entry.Name() == "testutil") {
+	err := filepath.WalkDir("..", func(folder string, entry fs.DirEntry, err error) error {
+		if err != nil || !entry.IsDir() {
+			return err
+		}
+		if entry.Name() == "testdata" || entry.Name() == "testutil" {
 			return filepath.SkipDir
 		}
-		if err != nil || entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
-			return err
+		found, err := guardcheck.Unguarded(folder)
+		for function, places := range found {
+			starts[strings.TrimPrefix(filepath.ToSlash(folder), "../")+"."+function] = places
 		}
-		set := token.NewFileSet()
-		file, err := parser.ParseFile(set, name, nil, 0)
-		if err != nil {
-			return err
-		}
-		for _, declaration := range file.Decls {
-			function, ok := declaration.(*ast.FuncDecl)
-			if !ok {
-				continue
-			}
-			ast.Inspect(function, func(node ast.Node) bool {
-				if work := started(node); work != nil && !catches(work) {
-					where := strings.TrimPrefix(filepath.ToSlash(filepath.Dir(name)), "../") + "." + named(function)
-					starts[where] = append(starts[where], set.Position(node.Pos()).String())
-				}
-				return true
-			})
-		}
-		return nil
+		return err
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -238,83 +228,6 @@ func TestWhateverStartsInAPackageCatchesItsPanics(t *testing.T) {
 			t.Errorf("%s starts nothing unguarded: take it off the list", where)
 		}
 	}
-}
-
-// named is the name of a function, with the type that it belongs to.
-func named(function *ast.FuncDecl) string {
-	if function.Recv == nil {
-		return function.Name.Name
-	}
-	of := function.Recv.List[0].Type
-	if pointer, ok := of.(*ast.StarExpr); ok {
-		of = pointer.X
-	}
-	if generic, ok := of.(*ast.IndexExpr); ok {
-		of = generic.X
-	}
-	if name, ok := of.(*ast.Ident); ok {
-		return name.Name + "." + function.Name.Name
-	}
-	return function.Name.Name
-}
-
-// started is what a go statement or a timer of node runs, and nil for another node.
-func started(node ast.Node) ast.Expr {
-	switch node := node.(type) {
-	case *ast.GoStmt:
-		return node.Call.Fun
-	case *ast.CallExpr:
-		if function, ok := node.Fun.(*ast.SelectorExpr); ok && function.Sel.Name == "AfterFunc" {
-			return node.Args[len(node.Args)-1]
-		}
-	}
-	return nil
-}
-
-// cannotPanic is whether a statement may come before the guard: a defer, a variable, a
-// name for a function, or the taking of a lock. A panic in anything else goes past it.
-func cannotPanic(statement ast.Stmt) bool {
-	switch statement := statement.(type) {
-	case *ast.DeferStmt, *ast.DeclStmt:
-		return true
-	case *ast.AssignStmt:
-		for _, value := range statement.Rhs {
-			if _, ok := value.(*ast.FuncLit); !ok {
-				return false
-			}
-		}
-		return true
-	case *ast.ExprStmt:
-		call, ok := statement.X.(*ast.CallExpr)
-		if !ok {
-			return false
-		}
-		function, ok := call.Fun.(*ast.SelectorExpr)
-		return ok && function.Sel.Name == "Lock" && len(call.Args) == 0
-	}
-	return false
-}
-
-func catches(work ast.Expr) bool {
-	literal, ok := work.(*ast.FuncLit)
-	if !ok {
-		return false
-	}
-	for _, statement := range literal.Body.List {
-		if !cannotPanic(statement) {
-			return false
-		}
-		deferred, ok := statement.(*ast.DeferStmt)
-		if !ok {
-			continue
-		}
-		if function, ok := deferred.Call.Fun.(*ast.SelectorExpr); ok && function.Sel.Name == "Catch" {
-			if from, ok := function.X.(*ast.Ident); ok && from.Name == "panicguard" {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 func TestAnAttemptThatPanicsIsAnError(t *testing.T) {

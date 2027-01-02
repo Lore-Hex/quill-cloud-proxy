@@ -15,7 +15,6 @@ import (
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch/format3"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/batch/sealedfmt"
-	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 )
@@ -1227,9 +1226,7 @@ func (s *Service) sealArtifact(ctx context.Context, id, kind, name string, data 
 	}
 	return s.protector.Seal(ctx, id, kind, data)
 }
-func (s *Service) putObject(ctx context.Context, name string, data []byte, condition PutCondition) (stored StoredObject, err error) {
-	// To the caller this is a write that the store did not answer.
-	defer panicguard.Catch("batch_write", "", func(failure error) { stored, err = StoredObject{}, failure })
+func (s *Service) putObject(ctx context.Context, name string, data []byte, condition PutCondition) (StoredObject, error) {
 	op := storageFrom(ctx)
 	if op != nil {
 		if id, record := recordBatchID(name); record {

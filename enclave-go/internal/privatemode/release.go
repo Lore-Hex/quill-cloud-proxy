@@ -1395,7 +1395,8 @@ func (p *releasePoller) pollOnceWithStatus(ctx context.Context) (*acceptedReleas
 	if err != nil {
 		return nil, nil, err
 	}
-	defer resp.Body.Close()
+	// Not in the way of a release that was accepted: it is announced once.
+	defer panicguard.Step("privatemode_release", "", func() { _ = resp.Body.Close() })
 	if resp.StatusCode == http.StatusServiceUnavailable {
 		// Sidecar has not verified a release yet; keep current manifest while
 		// still forwarding safe fixed-vocabulary check visibility if present.
