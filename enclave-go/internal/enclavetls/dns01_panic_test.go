@@ -50,3 +50,19 @@ func TestTheRenewerOutlivesAPanic(t *testing.T) {
 		}
 	})
 }
+
+// The next authority is asked when the first one's order fails, in whatever way.
+func TestAPanicInOneOrderLeavesTheNextAuthority(t *testing.T) {
+	var asked []string
+	withStubOrder(t, func(_ context.Context, _ DNS01Config, ca DNS01CA) error {
+		asked = append(asked, ca.DirectoryURL)
+		if len(asked) == 1 {
+			panic("a defect")
+		}
+		return nil
+	})
+	err := runDNS01Orders(t.Context(), DNS01Config{DNSName: "api.trustedrouter.com", FallbackCAs: []DNS01CA{{DirectoryURL: unroutableACME}}})
+	if err != nil || len(asked) != 2 || asked[1] != unroutableACME {
+		t.Errorf("asked %q: %v", asked, err)
+	}
+}

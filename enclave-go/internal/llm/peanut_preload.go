@@ -61,7 +61,10 @@ func (s *peanutScheduler) preload(spawn func() *unusedPeanut) {
 		spare := make(chan *unusedPeanut, 1)
 		var refill *time.Timer
 		go func() {
-			defer panicguard.Catch("peanut_input", "", func(err error) { sent <- err })
+			defer panicguard.Catch("peanut_input", "", func(err error) {
+				_ = child.in.Close()
+				sent <- err
+			})
 			n, err := child.in.Write(input)
 			if n != len(input) && err == nil {
 				err = io.ErrShortWrite

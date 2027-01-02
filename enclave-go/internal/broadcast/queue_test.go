@@ -134,3 +134,20 @@ func TestContentQueueOutlivesAPanic(t *testing.T) {
 		}
 	})
 }
+
+func TestOneDestinationsPanicLeavesTheNextOne(t *testing.T) {
+	sent := 0
+	client := &http.Client{Transport: roundTrips(func(*http.Request) (*http.Response, error) {
+		if sent++; sent == 1 {
+			panic("a defect")
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+	})}
+	job := contentJob("first", "answer")
+	job.Destinations[0].Type, job.Destinations[0].Endpoint = "webhook", "https://destination.example/hook"
+	job.Destinations = append(job.Destinations, job.Destinations[0])
+	DeliverContent(t.Context(), client, job.Cache, job.Destinations, job.Generation, job.Input, job.Output)
+	if sent != 2 {
+		t.Errorf("%d destinations were sent the answer, want 2", sent)
+	}
+}

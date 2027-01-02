@@ -155,44 +155,43 @@ var unguardedStarts = map[string]struct {
 	starts int
 	why    string
 }{
-	"batch.admitUntilStop":                  {1, "cancels or closes, and no more"},
-	"batch.loadKeptAuctionItemStates":       {2, "hands on numbers and waits for the workers"},
-	"batch.loadPresentItemStates":           {2, "hands on numbers and waits for the workers"},
-	"batch.passSealedPoolJob":               {1, "cancels or closes, and no more"},
-	"batch.process":                         {2, "hands on numbers and waits for the workers"},
-	"batch.runAuctionGrant":                 {2, "hands on numbers and waits for the workers"},
-	"batch.runAuctionSpotFallback":          {2, "hands on numbers and waits for the workers"},
-	"batch.runSealed":                       {2, "hands on numbers and waits for the workers"},
-	"batch.startLocked":                     {1, "what it runs defers its own"},
-	"batch.writeTogether":                   {1, "what it runs recovers by itself"},
-	"bootstrap.fetchAWSLegacy":              {1, "cancels or closes, and no more"},
-	"bootstrap/awssealed.recipientExchange": {1, "cancels or closes, and no more"},
-	"broadcast.Start":                       {1, "what it runs defers its own"},
-	"custody/cstoken.Key":                   {1, "what it runs recovers by itself"},
-	"custody/manager.Close":                 {1, "what it runs recovers by itself"},
-	"custody/manager.Run":                   {1, "what it runs recovers by itself"},
-	"custody/manager.tokensLoop":            {1, "what it runs recovers by itself"},
-	"custody/manager.wakeProofVerification": {1, "what it runs recovers by itself"},
-	"enclavetls.StartDNS01Renewer":          {1, "what it runs defers its own"},
-	"llm.RoundTrip":                         {1, "cancels or closes, and no more"},
-	"llm.invokePeanut":                      {1, "cancels or closes, and no more"},
-	"llm.prepare":                           {1, "what it runs defers its own"},
-	"llm.preload":                           {3, "writes to a helper, kills it or starts the next"},
-	"maple.startIn":                         {1, "cancels or closes, and no more"},
-	"maple.startShared":                     {1, "waits for a helper's end"},
-	"maple.startTunnel":                     {1, "serves HTTP, and each handler defers its own"},
-	"maple.takeOrStart":                     {1, "what it runs defers its own"},
-	"privatemode.SuperviseWithReleases":     {1, "what it runs defers its own"},
-	"privatemode.derivePollerContext":       {1, "cancels or closes, and no more"},
-	"privatemode.platformEnvironment":       {1, "serves HTTP, and each handler defers its own"},
-	"privatemode.roundTripTracked":          {1, "cancels or closes, and no more"},
-	"privatemode.startProcessOnPortWith":    {1, "waits for a helper's end"},
-	"settleoutbox.Copy":                     {1, "what it runs defers its own"},
-	"settleoutbox.Drop":                     {1, "what it runs defers its own"},
-	"settleoutbox.Flush":                    {1, "waits for the writer"},
-	"settleoutbox.Start":                    {2, "what it runs defers its own"},
-	"streamhttp.Do":                         {1, "cancels or closes, and no more"},
-	"trustedrouter.ConfigureSpeculation":    {1, "what it runs recovers by itself"},
+	"batch.Service.loadKeptAuctionItemStates":       {2, "hands on numbers and waits for the workers"},
+	"batch.Service.loadPresentItemStates":           {2, "hands on numbers and waits for the workers"},
+	"batch.Service.passSealedPoolJob":               {1, "cancels or closes, and no more"},
+	"batch.Service.process":                         {2, "hands on numbers and waits for the workers"},
+	"batch.Service.runAuctionGrant":                 {2, "hands on numbers and waits for the workers"},
+	"batch.Service.runAuctionSpotFallback":          {2, "hands on numbers and waits for the workers"},
+	"batch.Service.runSealed":                       {2, "hands on numbers and waits for the workers"},
+	"batch.StoreAcceptance.writeTogether":           {1, "what it runs recovers by itself"},
+	"batch.heldJudge.startLocked":                   {1, "what it runs defers its own"},
+	"batch.serviceWork.admitUntilStop":              {1, "cancels or closes, and no more"},
+	"bootstrap.fetchAWSLegacy":                      {1, "cancels or closes, and no more"},
+	"bootstrap/awssealed.recipientExchange":         {1, "cancels or closes, and no more"},
+	"broadcast.Queue.Start":                         {1, "what it runs guards each step of its loop"},
+	"custody/cstoken.GoogleKeys.Key":                {1, "what it runs recovers by itself"},
+	"custody/manager.Manager.Run":                   {1, "what it runs recovers by itself"},
+	"custody/manager.Manager.tokensLoop":            {1, "what it runs recovers by itself"},
+	"custody/manager.Manager.wakeProofVerification": {1, "what it runs recovers by itself"},
+	"custody/manager.ShadowReports.Close":           {1, "what it runs recovers by itself"},
+	"enclavetls.StartDNS01Renewer":                  {1, "what it runs guards each step of its loop"},
+	"llm.invokePeanut":                              {1, "cancels or closes, and no more"},
+	"llm.peanutScheduler.preload":                   {2, "kills a helper, or starts the next in a Step"},
+	"llm.peanutScheduler.prepare":                   {1, "what it runs defers its own"},
+	"llm.progressDeadlineTransport.RoundTrip":       {1, "cancels or closes, and no more"},
+	"maple.sharedAdapter.takeOrStart":               {1, "what it runs defers its own"},
+	"maple.startIn":                                 {1, "cancels or closes, and no more"},
+	"maple.startTunnel":                             {1, "serves HTTP, and each handler defers its own"},
+	"privatemode.SuperviseWithReleases":             {1, "what it runs defers its own"},
+	"privatemode.derivePollerContext":               {1, "cancels or closes, and no more"},
+	"privatemode.platformEnvironment":               {1, "serves HTTP, and each handler defers its own"},
+	"privatemode.roundTripTracked":                  {1, "cancels or closes, and no more"},
+	"settleoutbox.Copy.Drop":                        {1, "what it runs defers its own"},
+	"settleoutbox.Sweeper.Start":                    {1, "what it runs guards each step of its loop"},
+	"settleoutbox.Writer.Copy":                      {1, "what it runs defers its own"},
+	"settleoutbox.Writer.Flush":                     {1, "waits for the writer"},
+	"settleoutbox.Writer.Start":                     {1, "what it runs defers its own"},
+	"streamhttp.Do":                                 {1, "cancels or closes, and no more"},
+	"trustedrouter.Client.ConfigureSpeculation":     {1, "what it runs recovers by itself"},
 }
 
 // A panic that no one recovers ends the process, in which every other request and job
@@ -200,7 +199,7 @@ var unguardedStarts = map[string]struct {
 func TestWhateverStartsInAPackageCatchesItsPanics(t *testing.T) {
 	starts := map[string][]string{}
 	err := filepath.WalkDir("..", func(name string, entry fs.DirEntry, err error) error {
-		if err == nil && entry.IsDir() && entry.Name() == "testdata" {
+		if err == nil && entry.IsDir() && (entry.Name() == "testdata" || entry.Name() == "testutil") {
 			return filepath.SkipDir
 		}
 		if err != nil || entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
@@ -218,7 +217,7 @@ func TestWhateverStartsInAPackageCatchesItsPanics(t *testing.T) {
 			}
 			ast.Inspect(function, func(node ast.Node) bool {
 				if work := started(node); work != nil && !catches(work) {
-					where := strings.TrimPrefix(filepath.ToSlash(filepath.Dir(name)), "../") + "." + function.Name.Name
+					where := strings.TrimPrefix(filepath.ToSlash(filepath.Dir(name)), "../") + "." + named(function)
 					starts[where] = append(starts[where], set.Position(node.Pos()).String())
 				}
 				return true
@@ -241,6 +240,24 @@ func TestWhateverStartsInAPackageCatchesItsPanics(t *testing.T) {
 	}
 }
 
+// named is the name of a function, with the type that it belongs to.
+func named(function *ast.FuncDecl) string {
+	if function.Recv == nil {
+		return function.Name.Name
+	}
+	of := function.Recv.List[0].Type
+	if pointer, ok := of.(*ast.StarExpr); ok {
+		of = pointer.X
+	}
+	if generic, ok := of.(*ast.IndexExpr); ok {
+		of = generic.X
+	}
+	if name, ok := of.(*ast.Ident); ok {
+		return name.Name + "." + function.Name.Name
+	}
+	return function.Name.Name
+}
+
 // started is what a go statement or a timer of node runs, and nil for another node.
 func started(node ast.Node) ast.Expr {
 	switch node := node.(type) {
@@ -254,12 +271,39 @@ func started(node ast.Node) ast.Expr {
 	return nil
 }
 
+// cannotPanic is whether a statement may come before the guard: a defer, a variable, a
+// name for a function, or the taking of a lock. A panic in anything else goes past it.
+func cannotPanic(statement ast.Stmt) bool {
+	switch statement := statement.(type) {
+	case *ast.DeferStmt, *ast.DeclStmt:
+		return true
+	case *ast.AssignStmt:
+		for _, value := range statement.Rhs {
+			if _, ok := value.(*ast.FuncLit); !ok {
+				return false
+			}
+		}
+		return true
+	case *ast.ExprStmt:
+		call, ok := statement.X.(*ast.CallExpr)
+		if !ok {
+			return false
+		}
+		function, ok := call.Fun.(*ast.SelectorExpr)
+		return ok && function.Sel.Name == "Lock" && len(call.Args) == 0
+	}
+	return false
+}
+
 func catches(work ast.Expr) bool {
 	literal, ok := work.(*ast.FuncLit)
 	if !ok {
 		return false
 	}
 	for _, statement := range literal.Body.List {
+		if !cannotPanic(statement) {
+			return false
+		}
 		deferred, ok := statement.(*ast.DeferStmt)
 		if !ok {
 			continue
@@ -271,4 +315,17 @@ func catches(work ast.Expr) bool {
 		}
 	}
 	return false
+}
+
+func TestAnAttemptThatPanicsIsAnError(t *testing.T) {
+	if err := Try("test", "", func() error { panic("a defect") }); !Is(err) || err.Error() != "internal error" {
+		t.Errorf("a panic became %v", err)
+	}
+	want := errors.New("no answer")
+	if err := Try("test", "", func() error { return want }); err != want {
+		t.Errorf("an error became %v", err)
+	}
+	if err := Try("test", "", func() error { return nil }); err != nil {
+		t.Errorf("a success became %v", err)
+	}
 }

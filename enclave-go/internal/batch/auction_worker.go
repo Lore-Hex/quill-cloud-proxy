@@ -3683,11 +3683,7 @@ func (s *Service) executeAuctionSpotItem(
 	idempotencyKey := fmt.Sprintf("tr-batch:%s:%d", aj.ID, index)
 	status, requestID, respBody, err := s.executor.Execute(ctx, apiKeyLookupHash, aj.Endpoint, body, idempotencyKey)
 	if err != nil {
-		result.Error = map[string]any{
-			"message": err.Error(),
-			"type":    "server_error",
-			"code":    "batch_request_failed",
-		}
+		result = itemThatFailed(result, err)
 		s.logItemEnd(aj.ID, index, 0, 1, "transport_error", s.now().Sub(started), Usage{})
 		return result
 	}

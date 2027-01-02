@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -36,8 +38,9 @@ type sweepStore struct {
 	// interleave a sibling's claim into the window between a Get and a Put.
 	beforePut func(name string)
 	failPut   map[string]error
-	// beforeList runs before a List, outside the lock.
+	// beforeList runs before a List, and beforeGet before a Get, outside the lock.
 	beforeList func()
+	beforeGet  func(name string)
 }
 
 func newSweepStore() *sweepStore {
@@ -75,6 +78,9 @@ func TestRefusedSenderMarkerIsBoundedAndContainsNoTerminal(t *testing.T) {
 }
 
 func (s *sweepStore) Get(_ context.Context, name string) (batch.StoredObject, error) {
+	if s.beforeGet != nil {
+		s.beforeGet(name)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.gets[name]++
@@ -1431,4 +1437,33 @@ func TestTheSweeperOutlivesAPanic(t *testing.T) {
 			t.Errorf("after %d sweeps: filed=%t replays=%d, want true and 1", sweeps, filed, replay.count())
 		}
 	})
+}
+
+// An entry that this code always fails on is met again on each sweep. The ones listed
+// behind it are charges too, and get their turn.
+func TestAnEntryThatAlwaysPanicsHoldsUpNoOther(t *testing.T) {
+	store := newSweepStore()
+	rests := map[string]string{}
+	for _, id := range []string{"auth_one", "auth_two", "auth_three"} {
+		name, rest := park(t, store, settleTerminal(bodyFor(id)), testSigner(t))
+		rests[name] = rest
+	}
+	first := slices.Min(slices.Collect(maps.Keys(rests)))
+	store.beforeGet = func(name string) {
+		if name == first {
+			panic("a defect")
+		}
+	}
+	replay := &recordingReplayer{}
+	if _, err := NewSweeper(store, replay, (&logBuffer{}).logf).Sweep(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	for name, rest := range rests {
+		if _, filed := store.data(DonePrefix + rest); filed != (name != first) {
+			t.Errorf("%s: filed=%t", name, filed)
+		}
+	}
+	if _, kept := store.data(first); !kept || replay.count() != 2 {
+		t.Errorf("the entry is kept=%t, and %d were replayed, want true and 2", kept, replay.count())
+	}
 }

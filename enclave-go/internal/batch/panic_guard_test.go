@@ -468,6 +468,10 @@ func TestAPoolJobOutlivesAPanicAnywhere(t *testing.T) {
 				if want := min(len(granted), 1); len(delivered) != want {
 					t.Errorf("the grant was settled as %d different things, want %d: %v", len(delivered), want, delivered)
 				}
+				// A renewal that fails is made again, long before the grant ends.
+				if panics.kind == "renew" && quantity != 2 {
+					t.Errorf("one failed renewal ended the grant at %d items", quantity)
+				}
 				// What the grant did not deliver ran at the spot price, and nothing else did.
 				if quantity+len(panics.ran) != 2 {
 					t.Errorf("the grant was settled for %d items, and %v ran at the spot price", quantity, panics.ran)

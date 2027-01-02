@@ -1578,11 +1578,7 @@ func (s *Service) executeItemWithError(ctx context.Context, job job, apiKeyLooku
 		return result, err
 	}
 	if err != nil {
-		result.Error = map[string]any{
-			"message": err.Error(),
-			"type":    "server_error",
-			"code":    "batch_request_failed",
-		}
+		result = itemThatFailed(result, err)
 		s.logItemEnd(job.ID, index, 0, attempts, "transport_error", time.Since(started), Usage{})
 		return result, err
 	}

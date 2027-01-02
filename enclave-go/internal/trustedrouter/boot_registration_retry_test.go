@@ -174,3 +174,30 @@ func testStageDBootRegistrationRecoversAfterInitialMintFailure(t *testing.T) {
 		t.Fatalf("the registration came after %s and %d mints, want the second within %s", waited, loads.Load(), most)
 	}
 }
+
+// Without its registration a gateway stays closed to what needs one until it restarts.
+func TestBootRegistrationOutlivesAPanic(t *testing.T) {
+	signer, err := receipt.NewSigner()
+	if err != nil {
+		t.Fatal(err)
+	}
+	posts, loads := 0, 0
+	client := New("http://127.0.0.1:18080", "internal", &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		if posts++; posts == 1 {
+			panic("a defect")
+		}
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Request: request, Body: io.NopCloser(strings.NewReader(`{"data":{"verified":true}}`))}, nil
+	})})
+	client.authorizeRetry = retryPolicy{attempts: 1}
+	policy := bootRegistrationRetryPolicy()
+	policy.sleep = func(context.Context, time.Duration) error { return nil }
+	registered := client.registerAttestedBoot(t.Context(), signer, func() BootRegistrationEvidence {
+		if loads++; loads == 1 {
+			panic("a defect")
+		}
+		return BootRegistrationEvidence{Attestation: "valid", AttestationKind: "gcp-cs-jwt"}
+	}, "test", policy)
+	if !registered || loads != 3 || posts != 2 {
+		t.Errorf("registered=%t after %d loads and %d posts, want true, 3 and 2", registered, loads, posts)
+	}
+}

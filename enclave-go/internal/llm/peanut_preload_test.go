@@ -41,6 +41,60 @@ func TestPeanutPipeChild(t *testing.T) {
 	}
 }
 
+// brokenInput is the input of a worker to which nothing can be written.
+type brokenInput struct{ io.WriteCloser }
+
+func (brokenInput) Write([]byte) (int, error) { panic("a defect") }
+
+// The slot has one request at a time: a wait that does not end keeps out every later one.
+func TestAPeanutSlotOutlivesAPanic(t *testing.T) {
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{"input", "spare"} {
+		t.Run(mode, func(t *testing.T) {
+			var scheduler peanutScheduler
+			spares := make(chan struct{}, 2)
+			worker := func() *unusedPeanut {
+				cmd := exec.CommandContext(t.Context(), executable, "-test.run=^TestPeanutPipeChild$")
+				cmd.Env = []string{"PEANUT_TEST_CHILD=echo"}
+				return launchPeanut(cmd)
+			}
+			first := true
+			scheduler.preload(func() *unusedPeanut {
+				if !first {
+					spares <- struct{}{}
+					panic("a defect")
+				}
+				first = false
+				started := worker()
+				if mode == "input" && started != nil {
+					started.in = brokenInput{started.in}
+				}
+				return started
+			})
+			job, err := scheduler.start(t.Context(), []byte("first"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer job.cancel()
+			if mode == "spare" {
+				<-spares
+			}
+			if _, err := io.ReadAll(job.stdout); err != nil {
+				t.Fatal(err)
+			}
+			if err := job.wait(); (err != nil) != (mode == "input") {
+				t.Errorf("the wait ended with %v", err)
+			}
+			if scheduler.idle() {
+				t.Error("a spare is offered, and none was started")
+			}
+		})
+	}
+}
+
 func TestPeanutPreloadHandoff(t *testing.T) {
 	executable, err := os.Executable()
 	if err != nil {

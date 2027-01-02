@@ -621,6 +621,30 @@ func starting(node ast.Node) ast.Expr {
 	return nil
 }
 
+// cannotPanic is whether a statement may come before the guard: a defer, a variable, a
+// name for a function, or the taking of a lock. A panic in anything else goes past it.
+func cannotPanic(statement ast.Stmt) bool {
+	switch statement := statement.(type) {
+	case *ast.DeferStmt, *ast.DeclStmt:
+		return true
+	case *ast.AssignStmt:
+		for _, value := range statement.Rhs {
+			if _, ok := value.(*ast.FuncLit); !ok {
+				return false
+			}
+		}
+		return true
+	case *ast.ExprStmt:
+		call, ok := statement.X.(*ast.CallExpr)
+		if !ok {
+			return false
+		}
+		function, ok := call.Fun.(*ast.SelectorExpr)
+		return ok && function.Sel.Name == "Lock" && len(call.Args) == 0
+	}
+	return false
+}
+
 func TestWhateverARequestStartsCatchesItsPanics(t *testing.T) {
 	files, err := filepath.Glob("*.go")
 	if err != nil {
@@ -663,6 +687,9 @@ func TestWhateverARequestStartsCatchesItsPanics(t *testing.T) {
 				}
 				if literal, ok := work.(*ast.FuncLit); ok {
 					for _, statement := range literal.Body.List {
+						if !cannotPanic(statement) {
+							break
+						}
 						if deferred, ok := statement.(*ast.DeferStmt); ok && called(deferred.Call) == "panicguard.Catch" {
 							return true
 						}

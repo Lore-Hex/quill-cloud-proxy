@@ -599,6 +599,17 @@ func atEveryStep(t *testing.T, hows []string, looks int, build func(t *testing.T
 				if how == isCutOff {
 					first.lease = time.Hour
 				}
+				if how == panicsAt {
+					// To the renewer that is a renewal without an answer, which it
+					// makes again after this delay. The fixture's wait has no end.
+					wait := first.auctionRenewWait
+					first.auctionRenewWait = func(ctx context.Context, d time.Duration) error {
+						if d <= first.auction.RetryDelay {
+							return ctx.Err()
+						}
+						return wait(ctx, d)
+					}
+				}
 				var after []string
 				for range looks {
 					there := true
