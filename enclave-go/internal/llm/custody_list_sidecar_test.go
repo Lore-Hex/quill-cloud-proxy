@@ -17,6 +17,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 )
 
 const (
@@ -187,6 +189,21 @@ func TestVerifyCustodyListWithSidecarAcceptsOnlyTheRecordedProcess(t *testing.T)
 		requireNoCustodyListTime(t, integrated)
 		if fake.requests.Load() != 0 {
 			t.Fatalf("%d requests were sent to a process that could not be named", fake.requests.Load())
+		}
+	})
+	t.Run("the look at the answering process panics", func(t *testing.T) {
+		fake := startFakeCustodySidecar(t, answerWith(http.StatusOK, custodyListTestAnswer))
+		previous := custodyListPeerPID
+		var opened net.Conn
+		custodyListPeerPID = func(conn net.Conn) (int, error) { opened = conn; panic("a defect") }
+		t.Cleanup(func() { custodyListPeerPID = previous })
+		integrated, err := VerifyCustodyListWithSidecar(context.Background(), []byte("a"), []byte("b"))
+		if !errors.Is(err, panicguard.ErrInternal) {
+			t.Fatalf("err = %v, want that of the panic", err)
+		}
+		requireNoCustodyListTime(t, integrated)
+		if _, err := opened.Write([]byte("a")); !errors.Is(err, net.ErrClosed) || fake.requests.Load() != 0 {
+			t.Fatalf("the connection is still open (%v), with %d requests", err, fake.requests.Load())
 		}
 	})
 	if runtime.GOOS != "linux" {

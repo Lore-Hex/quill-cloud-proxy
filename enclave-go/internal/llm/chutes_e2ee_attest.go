@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -41,29 +40,10 @@ type chutesVerificationResult struct {
 }
 
 func chutesSidecarHTTPClient() *http.Client {
-	dialer := func(_ context.Context, _, _ string) (net.Conn, error) {
-		c, err := net.DialTimeout("unix", tinfoilSidecarSocket, 2*time.Second)
-		if err != nil {
-			return nil, err
-		}
-		if expected := int(expectedSidecarPID.Load()); expected != 0 {
-			pid, perr := peerPID(c)
-			if perr != nil {
-				if !strings.Contains(perr.Error(), "only supported on Linux") {
-					_ = c.Close()
-					return nil, fmt.Errorf("peercred lookup failed: %w", perr)
-				}
-			} else if pid != expected {
-				_ = c.Close()
-				return nil, fmt.Errorf("%w: got pid=%d expected=%d", errSidecarPIDMismatch, pid, expected)
-			}
-		}
-		return c, nil
-	}
 	return &http.Client{
 		Timeout: 3 * time.Minute,
 		Transport: &http.Transport{
-			DialContext:           panicguard.Dial(dialer),
+			DialContext:           panicguard.Dial(sidecarDial(tinfoilSidecarSocket)),
 			DisableKeepAlives:     true,
 			ResponseHeaderTimeout: 150 * time.Second,
 		},

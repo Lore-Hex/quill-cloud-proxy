@@ -49,7 +49,7 @@ import (
 // before any request byte was written.
 type dialFailure struct{ err error }
 
-func (e *dialFailure) Error() string { return "dial: " + e.err.Error() }
+func (e *dialFailure) Error() string { return e.err.Error() }
 func (e *dialFailure) Unwrap() error { return e.err }
 
 // markDialFailures wraps a transport's dialers so failures they produce are

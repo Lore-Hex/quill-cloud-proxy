@@ -7,24 +7,25 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/printer"
+	"go/token"
 	"io"
 	"net"
 	"net/http"
 	"slices"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
-	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/adapter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/auth"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/byokcache"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/llm"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/panicguard"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/receipt"
-	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/shadowobserve"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/testutil/guardcheck"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/trustedrouter"
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/types"
@@ -576,24 +577,74 @@ func TestASearchThatPanicsIsASearchThatFailed(t *testing.T) {
 	}
 }
 
-// A panic leaves no lock behind: neither one that every request takes, nor one that the
-// end of its own request waits for.
-func TestAPanicLeavesNoLock(t *testing.T) {
-	conn := &responseStatsConn{Conn: newScriptedConn("", nil), shadow: &shadowobserve.Execution{}} // but no shadowContent
-	stage := &stageDController{}
-	circuits := &providerCircuitRegistry{enabled: true, now: func() time.Time { panic(panicText) }}
-	for name, tc := range map[string]struct {
-		work func()
-		lock *sync.Mutex
-	}{
-		"writer":   {func() { _, _ = conn.Write([]byte("HTTP/1.1 200 OK\r\n\r\n")) }, &conn.mu},
-		"usage":    {func() { stage.terminalUsage(adapter.StreamTerminal{}, "", "", "", nil, 0) }, &stage.mu}, // without a request
-		"circuits": {func() { circuits.FastFail("key", 0) }, &circuits.mu},
-	} {
-		if !recoverPanic(tc.work) || !tc.lock.TryLock() {
-			t.Errorf("%s: no panic, or its lock is kept", name)
+// Every request takes the lock of the circuits. A panic under it gives it back.
+func TestAPanicGivesTheLockOfTheCircuitsBack(t *testing.T) {
+	circuits := &providerCircuitRegistry{enabled: true}
+	held := false
+	circuits.now = func() time.Time {
+		if held = !circuits.mu.TryLock(); !held {
+			circuits.mu.Unlock()
+		}
+		panic(panicText)
+	}
+	if !recoverPanic(func() { circuits.FastFail("key", 0) }) || !held {
+		t.Fatalf("no panic under the lock: held=%t", held)
+	}
+	if !circuits.mu.TryLock() {
+		t.Error("the lock is kept")
+	}
+}
+
+// The end of a request waits for these locks, and nothing that a test can hand in panics
+// under them. So a defer that gives the lock back has to follow each of them directly.
+func TestTheLocksOfARequestAreGivenBackByDefer(t *testing.T) {
+	for name, function := range map[string]string{"http_io.go": "wrote", "stage_d.go": "metered", "provider_circuit.go": "rememberedWait"} {
+		file, err := parser.ParseFile(token.NewFileSet(), name, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		locks := 0
+		for _, declaration := range file.Decls {
+			declared, ok := declaration.(*ast.FuncDecl)
+			if !ok || declared.Name.Name != function {
+				continue
+			}
+			ast.Inspect(declared, func(node ast.Node) bool {
+				var block []ast.Stmt
+				switch node := node.(type) {
+				case *ast.BlockStmt:
+					block = node.List
+				case *ast.CaseClause:
+					block = node.Body
+				case *ast.CommClause:
+					block = node.Body
+				}
+				for i, statement := range block {
+					of, takes := strings.CutSuffix(source(t, statement), ".Lock()")
+					if !takes {
+						continue
+					}
+					locks++
+					if i+1 == len(block) || source(t, block[i+1]) != "defer "+of+".Unlock()" {
+						t.Errorf("%s does not give %s back by a defer", function, of)
+					}
+				}
+				return true
+			})
+		}
+		if locks == 0 {
+			t.Errorf("%s of %s takes no lock", function, name)
 		}
 	}
+}
+
+func source(t *testing.T, node ast.Node) string {
+	t.Helper()
+	var text strings.Builder
+	if err := printer.Fprint(&text, token.NewFileSet(), node); err != nil {
+		t.Fatal(err)
+	}
+	return text.String()
 }
 
 // unguardedStarts are the goroutines and timers of this package that do no work for a

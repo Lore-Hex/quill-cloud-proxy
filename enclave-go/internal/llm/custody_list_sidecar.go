@@ -155,16 +155,16 @@ func custodyListSidecarClient(sidecarPID int) (*http.Client, error) {
 		if err != nil {
 			return nil, err
 		}
-		pid, err := custodyListPeerPID(conn)
-		if err != nil {
-			_ = conn.Close()
-			return nil, fmt.Errorf("custody list: cannot tell which process answers on the sidecar socket: %w", err)
-		}
-		if pid != sidecarPID {
-			_ = conn.Close()
-			return nil, fmt.Errorf("%w: got pid=%d expected=%d", errSidecarPIDMismatch, pid, sidecarPID)
-		}
-		return conn, nil
+		return panicguard.Checked(conn, func() error {
+			pid, err := custodyListPeerPID(conn)
+			if err != nil {
+				return fmt.Errorf("custody list: cannot tell which process answers on the sidecar socket: %w", err)
+			}
+			if pid != sidecarPID {
+				return fmt.Errorf("%w: got pid=%d expected=%d", errSidecarPIDMismatch, pid, sidecarPID)
+			}
+			return nil
+		})
 	})
 	client.CheckRedirect = func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse

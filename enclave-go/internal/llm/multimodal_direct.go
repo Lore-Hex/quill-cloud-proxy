@@ -30,6 +30,7 @@ import (
 
 func fetchHTTPImage(ctx context.Context, rawURL string) (string, []byte, error) {
 	httpc := safeImageHTTPClient()
+	defer httpc.CloseIdleConnections() // the client is for this picture only
 	req, err := newImageFetchRequest(ctx, rawURL)
 	if err != nil {
 		return "", nil, fmt.Errorf("llm/image: build image request: %w", err)
@@ -73,6 +74,8 @@ const fetchesClaudePictures = true
 func safeImageHTTPClient() *http.Client {
 	var base http.RoundTripper = &http.Transport{
 		DialContext: panicguard.Dial(safeImageDialContext),
+		// Go has no limit of its own, and a handshake goes on after its request.
+		TLSHandshakeTimeout: imageFetchTimeout,
 	}
 	if imageFetchTransportForTest != nil {
 		base = imageFetchTransportForTest

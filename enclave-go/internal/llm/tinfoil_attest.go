@@ -205,6 +205,7 @@ import (
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/pqtransport"
 
 	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/sendcheck"
+	"github.com/Lore-Hex/quill-cloud-proxy/enclave-go/internal/upstreamcert"
 )
 
 const (
@@ -1510,37 +1511,46 @@ type sidecarPayload struct {
 // infrequent (cached for ~30s behind the first-use lazy load on
 // tinfoilCachedClient).
 func unixSocketHTTPClient(socket string) *http.Client {
-	dialer := func(_ context.Context, _, _ string) (net.Conn, error) {
+	return &http.Client{
+		Timeout: 5 * time.Second,
+		Transport: &http.Transport{
+			DialContext:           panicguard.Dial(sidecarDial(socket)),
+			DisableKeepAlives:     true,
+			ResponseHeaderTimeout: 3 * time.Second,
+		},
+	}
+}
+
+// sidecarDial opens the sidecar's socket, and keeps the connection when its peer is the
+// process that the gateway has started.
+func sidecarDial(socket string) func(context.Context, string, string) (net.Conn, error) {
+	return func(context.Context, string, string) (net.Conn, error) {
 		c, err := net.DialTimeout("unix", socket, 2*time.Second)
 		if err != nil {
 			return nil, err
 		}
-		if expected := int(expectedSidecarPID.Load()); expected != 0 {
-			pid, perr := peerPID(c)
-			if perr != nil {
+		return panicguard.Checked(c, func() error {
+			expected := int(expectedSidecarPID.Load())
+			if expected == 0 {
+				return nil
+			}
+			pid, err := peerPID(c)
+			if err != nil {
 				// On non-Linux dev hosts peerPID returns "not
 				// supported"; we accept the connection rather than
 				// hard-fail, since the Linux-specific check is the
 				// production-only hardening. On Linux a real failure
 				// is exotic enough that closing the conn is safer.
-				if !strings.Contains(perr.Error(), "only supported on Linux") {
-					_ = c.Close()
-					return nil, fmt.Errorf("peercred lookup failed: %w", perr)
+				if strings.Contains(err.Error(), "only supported on Linux") {
+					return nil
 				}
-			} else if pid != expected {
-				_ = c.Close()
-				return nil, fmt.Errorf("%w: got pid=%d expected=%d", errSidecarPIDMismatch, pid, expected)
+				return fmt.Errorf("peercred lookup failed: %w", err)
 			}
-		}
-		return c, nil
-	}
-	return &http.Client{
-		Timeout: 5 * time.Second,
-		Transport: &http.Transport{
-			DialContext:           panicguard.Dial(dialer),
-			DisableKeepAlives:     true,
-			ResponseHeaderTimeout: 3 * time.Second,
-		},
+			if pid != expected {
+				return fmt.Errorf("%w: got pid=%d expected=%d", errSidecarPIDMismatch, pid, expected)
+			}
+			return nil
+		})
 	}
 }
 
@@ -1857,34 +1867,45 @@ func pinnedTLSDialWith(expectedFP string, strict bool, dial func(context.Context
 		if err != nil {
 			return nil, err
 		}
-		tlsConn, ok := conn.(*tls.Conn)
-		if !ok {
-			conn.Close()
-			return nil, errors.New("tinfoil pin: connection is not TLS")
-		}
-		state := tlsConn.ConnectionState()
-		if strict && !pqtransport.Accepted(state) {
-			conn.Close()
-			return nil, errors.New("tinfoil pin: strict TLS not negotiated")
-		}
-		if len(state.PeerCertificates) == 0 {
-			conn.Close()
-			return nil, errors.New("tinfoil pin: no peer certificates")
-		}
-		der, err := x509.MarshalPKIXPublicKey(state.PeerCertificates[0].PublicKey)
-		if err != nil {
-			conn.Close()
-			return nil, fmt.Errorf("tinfoil pin: marshal pubkey: %w", err)
-		}
-		sum := sha256.Sum256(der)
-		got := hex.EncodeToString(sum[:])
-		if got != expectedFP {
-			conn.Close()
-			return nil, fmt.Errorf("%w: got %s want %s",
-				errCertFingerprintMismatch, got, expectedFP)
-		}
-		return conn, nil
+		return panicguard.Checked(conn, func() error {
+			tlsConn, ok := conn.(*tls.Conn)
+			if !ok {
+				return errors.New("tinfoil pin: connection is not TLS")
+			}
+			state := tlsConn.ConnectionState()
+			if strict && !pqtransport.Accepted(state) {
+				return errors.New("tinfoil pin: strict TLS not negotiated")
+			}
+			if len(state.PeerCertificates) == 0 {
+				return errors.New("tinfoil pin: no peer certificates")
+			}
+			der, err := x509.MarshalPKIXPublicKey(state.PeerCertificates[0].PublicKey)
+			if err != nil {
+				return fmt.Errorf("tinfoil pin: marshal pubkey: %w", err)
+			}
+			sum := sha256.Sum256(der)
+			got := hex.EncodeToString(sum[:])
+			if got != expectedFP {
+				return fmt.Errorf("%w: got %s want %s",
+					errCertFingerprintMismatch, got, expectedFP)
+			}
+			return nil
+		})
 	}
+}
+
+// handshakeLimit ends a handshake that its request has left, in the dialers that make it
+// themselves. It is the time of a whole provider call, so the limits of a request that still
+// waits always end first: a slow handshake succeeds as long as somebody waits for it.
+const handshakeLimit = defaultStreamingHTTPTimeout
+
+// tinfoilHandshake is the handshake of a pinned connection, on every platform.
+func tinfoilHandshake(ctx context.Context, opened net.Conn, cfg *tls.Config) (net.Conn, error) {
+	conn, err := upstreamcert.Handshake(ctx, opened, cfg, handshakeLimit)
+	if err != nil {
+		return nil, err
+	}
+	return conn, nil
 }
 
 var errCertFingerprintMismatch = errors.New("tinfoil: cert fingerprint mismatch")

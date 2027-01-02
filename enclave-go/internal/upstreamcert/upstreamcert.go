@@ -175,6 +175,25 @@ func (c *closeObservedConn) Close() error {
 	return c.Conn.Close()
 }
 
+// Handshake makes the handshake of a TLS client on opened. It closes opened when that
+// fails, panics, or takes longer than limit, which 0 leaves out. A dialer that makes its
+// own handshake needs the limit: net/http applies its TLSHandshakeTimeout only to its own,
+// and a dial goes on after the request that asked for it has ended.
+func Handshake(ctx context.Context, opened net.Conn, config *tls.Config, limit time.Duration) (*tls.Conn, error) {
+	defer panicguard.CloseOnPanic(opened)
+	if limit > 0 {
+		limited, cancel := context.WithTimeout(ctx, limit)
+		defer cancel()
+		ctx = limited
+	}
+	conn := tls.Client(opened, config)
+	if err := conn.HandshakeContext(ctx); err != nil {
+		_ = opened.Close()
+		return nil, err
+	}
+	return conn, nil
+}
+
 // DialTLSContext returns a net/http TLS dial callback that performs WebPKI
 // verification and registers the peer leaf against the returned *tls.Conn.
 // A timeout during setup gets one fresh attempt under the original caller
@@ -189,6 +208,7 @@ func (r *Registry) DialTLSContext(
 		if err != nil {
 			return nil, &SetupError{Phase: "dial", Err: err}
 		}
+		defer panicguard.CloseOnPanic(rawConn)
 		host, _, err := net.SplitHostPort(address)
 		if err != nil {
 			_ = rawConn.Close()
@@ -207,16 +227,8 @@ func (r *Registry) DialTLSContext(
 		var tlsConn *tls.Conn
 		observed := &closeObservedConn{Conn: rawConn}
 		observed.onClose = func() { r.Delete(tlsConn) }
-		tlsConn = tls.Client(observed, cfg)
-		handshakeCtx := ctx
-		cancel := func() {}
-		if handshakeTimeout > 0 {
-			handshakeCtx, cancel = context.WithTimeout(ctx, handshakeTimeout)
-		}
-		err = tlsConn.HandshakeContext(handshakeCtx)
-		cancel()
+		tlsConn, err = Handshake(ctx, observed, cfg, handshakeTimeout)
 		if err != nil {
-			_ = tlsConn.Close()
 			return nil, &SetupError{Phase: "tls", Err: err}
 		}
 		state := tlsConn.ConnectionState()

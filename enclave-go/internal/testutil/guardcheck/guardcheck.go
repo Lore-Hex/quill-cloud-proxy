@@ -13,8 +13,11 @@ import (
 // Unguarded returns the places in the Go files of a folder, its tests aside, where a
 // function starts a goroutine, a timer or a shared call that does not defer
 // panicguard.Catch before anything that can panic, and where it gives a transport or a
-// resolver a dialer without panicguard.Dial, or a check of a handshake. They come by the
-// name of the function with its type, or of the variable.
+// resolver a dialer without panicguard.Dial. A check of a handshake needs a configuration
+// that only connections of an upstreamcert.Registry use, in the same function. And a TLS
+// connection that a function makes itself leaves the one below it open after a panic, and
+// has no time limit: upstreamcert.Handshake has both. They come by the name of the function
+// with its type, or of the variable.
 func Unguarded(folder string) (map[string][]string, error) {
 	names, err := filepath.Glob(filepath.Join(folder, "*.go"))
 	if err != nil {
@@ -23,17 +26,30 @@ func Unguarded(folder string) (map[string][]string, error) {
 	starts := map[string][]string{}
 	set := token.NewFileSet()
 	look := func(name string, part ast.Node) {
+		report := func(at ast.Node) { starts[name] = append(starts[name], set.Position(at.Pos()).String()) }
+		tls := configurations{registries: registries(part), of: map[*ast.CompositeLit]string{}, guarded: map[string]bool{}, loose: map[string]bool{}}
 		ast.Inspect(part, func(node ast.Node) bool {
 			if work := started(node); work != nil && !catches(work) {
-				starts[name] = append(starts[name], set.Position(node.Pos()).String())
+				report(node)
 			}
-			for _, dialer := range dialers(node) {
-				if !isGuarded(dialer) {
-					starts[name] = append(starts[name], set.Position(dialer.Pos()).String())
+			for _, name := range []string{"Client", "Dial", "DialWithDialer", "Dialer"} {
+				if isNamed(node, "tls", name) {
+					report(node)
 				}
 			}
+			for _, set := range settings(node) {
+				if opensConnections[set.field] && !isNamedCall(set.value, "panicguard", "Dial") && !tls.fromRegistry(set.value) {
+					report(set.value)
+				}
+			}
+			tls.see(node)
 			return true
 		})
+		for _, check := range tls.checks {
+			if check.of == "" || !tls.guarded[check.of] || tls.loose[check.of] {
+				report(check.value)
+			}
+		}
 	}
 	for _, name := range names {
 		if strings.HasSuffix(name, "_test.go") {
@@ -91,46 +107,162 @@ func started(node ast.Node) ast.Expr {
 	return nil
 }
 
-// dialers are what node sets to open connections with, or to check their handshakes.
-// net/http and net call it on goroutines of their own.
-func dialers(node ast.Node) (values []ast.Expr) {
+var (
+	opensConnections = map[string]bool{"Dial": true, "DialContext": true, "DialTLS": true, "DialTLSContext": true}
+	checksHandshakes = map[string]bool{"VerifyConnection": true, "VerifyPeerCertificate": true}
+)
+
+// setting is what a field is set to, in a literal or later. net/http and net call dialers,
+// and the checks of a handshake, on goroutines of their own.
+type setting struct {
+	field string
+	value ast.Expr
+	of    string // the name whose field it is, when it is set later
+}
+
+func settings(node ast.Node) (found []setting) {
 	switch node := node.(type) {
-	case *ast.KeyValueExpr:
-		if key, ok := node.Key.(*ast.Ident); ok && opensConnections[key.Name] {
-			values = append(values, node.Value)
+	case *ast.CompositeLit:
+		for _, element := range node.Elts {
+			if pair, ok := element.(*ast.KeyValueExpr); ok {
+				if key, ok := pair.Key.(*ast.Ident); ok {
+					found = append(found, setting{key.Name, pair.Value, ""})
+				}
+			}
 		}
 	case *ast.AssignStmt:
 		for i, left := range node.Lhs {
-			if field, ok := left.(*ast.SelectorExpr); ok && opensConnections[field.Sel.Name] {
+			if field, ok := left.(*ast.SelectorExpr); ok {
 				value := left // one of several results of a call, which are not looked at
 				if len(node.Lhs) == len(node.Rhs) {
 					value = node.Rhs[i]
 				}
-				values = append(values, value)
+				found = append(found, setting{field.Sel.Name, value, nameOf(field.X)})
 			}
 		}
 	}
-	return values
+	return found
 }
 
-var opensConnections = map[string]bool{
-	"Dial": true, "DialContext": true, "DialTLS": true, "DialTLSContext": true,
-	"VerifyConnection": true, "VerifyPeerCertificate": true,
+// configurations are the TLS configurations that a function makes, by their names: the checks
+// in them, and which of them the dialer of a Registry takes, or a transport without such a
+// dialer. A name that means two things in a function counts as both.
+type configurations struct {
+	registries     map[string]bool
+	of             map[*ast.CompositeLit]string
+	checks         []setting
+	guarded, loose map[string]bool
 }
 
-// isGuarded is whether a dialer comes from panicguard.Dial, or from an
-// upstreamcert.Registry, which uses that.
-func isGuarded(dialer ast.Expr) bool {
+func (c *configurations) see(node ast.Node) {
+	switch node := node.(type) {
+	case *ast.AssignStmt:
+		for i, value := range node.Rhs {
+			if literal := literal(value); literal != nil && len(node.Lhs) == len(node.Rhs) {
+				c.of[literal] = nameOf(node.Lhs[i])
+			}
+		}
+	case *ast.CallExpr:
+		if c.fromRegistry(node) && len(node.Args) > 1 {
+			c.guarded[nameOf(node.Args[1])] = true
+		}
+	}
+	var configuration ast.Expr
+	dials := false
+	for _, set := range settings(node) {
+		if of, ok := node.(*ast.CompositeLit); ok {
+			set.of = c.of[of]
+		}
+		switch {
+		case checksHandshakes[set.field]:
+			c.checks = append(c.checks, set)
+		case set.field == "TLSClientConfig":
+			configuration = set.value
+		case set.field == "DialTLSContext":
+			dials = c.fromRegistry(set.value)
+		}
+	}
+	if configuration != nil && !dials {
+		c.loose[nameOf(configuration)] = true
+	}
+}
+
+// fromRegistry is whether dialer is the DialTLSContext of a new upstreamcert.Registry,
+// which guards itself.
+func (c *configurations) fromRegistry(dialer ast.Expr) bool {
 	call, ok := dialer.(*ast.CallExpr)
 	if !ok {
 		return false
 	}
-	function, ok := call.Fun.(*ast.SelectorExpr)
-	if !ok {
+	method, ok := call.Fun.(*ast.SelectorExpr)
+	return ok && method.Sel.Name == "DialTLSContext" && c.registries[nameOf(method.X)]
+}
+
+// registries are the names in a function that only ever stand for a new
+// upstreamcert.Registry.
+func registries(part ast.Node) map[string]bool {
+	found := map[string]bool{}
+	ast.Inspect(part, func(node ast.Node) bool {
+		switch node := node.(type) {
+		case *ast.AssignStmt:
+			for i, left := range node.Lhs {
+				if name := nameOf(left); name != "" {
+					before, known := found[name]
+					found[name] = len(node.Lhs) == len(node.Rhs) && makesRegistry(node.Rhs[i]) && (before || !known)
+				}
+			}
+		case *ast.Field:
+			for _, name := range node.Names {
+				found[name.Name] = false
+			}
+		case *ast.ValueSpec:
+			for _, name := range node.Names {
+				found[name.Name] = false
+			}
+		}
+		return true
+	})
+	return found
+}
+
+func makesRegistry(value ast.Expr) bool {
+	if call, ok := value.(*ast.CallExpr); ok {
+		return nameOf(call.Fun) == "new" && isNamed(call.Args[0], "upstreamcert", "Registry")
+	}
+	made := literal(value)
+	return made != nil && isNamed(made.Type, "upstreamcert", "Registry")
+}
+
+// nameOf is the name that an expression consists of, and "" for anything else.
+func nameOf(expression ast.Expr) string {
+	if name, ok := expression.(*ast.Ident); ok {
+		return name.Name
+	}
+	return ""
+}
+
+// literal is the literal in T{...} and in &T{...}, and nil for anything else.
+func literal(expression ast.Expr) *ast.CompositeLit {
+	if pointer, ok := expression.(*ast.UnaryExpr); ok && pointer.Op == token.AND {
+		expression = pointer.X
+	}
+	literal, _ := expression.(*ast.CompositeLit)
+	return literal
+}
+
+// isNamed is whether node is from.name.
+func isNamed(node ast.Node, from, name string) bool {
+	selector, ok := node.(*ast.SelectorExpr)
+	if !ok || selector.Sel.Name != name {
 		return false
 	}
-	from, ok := function.X.(*ast.Ident)
-	return ok && (from.Name == "panicguard" && function.Sel.Name == "Dial" || function.Sel.Name == "DialTLSContext")
+	of, ok := selector.X.(*ast.Ident)
+	return ok && of.Name == from
+}
+
+func isNamedCall(expression ast.Expr, from, name string) bool {
+	call, ok := expression.(*ast.CallExpr)
+	return ok && isNamed(call.Fun, from, name)
 }
 
 func catches(work ast.Expr) bool {
@@ -139,7 +271,7 @@ func catches(work ast.Expr) bool {
 		return false
 	}
 	for _, statement := range literal.Body.List {
-		if deferred, ok := statement.(*ast.DeferStmt); ok && isCatch(deferred.Call) {
+		if deferred, ok := statement.(*ast.DeferStmt); ok && isNamed(deferred.Call.Fun, "panicguard", "Catch") {
 			return cannotPanic(statement)
 		}
 		if !cannotPanic(statement) {
@@ -147,15 +279,6 @@ func catches(work ast.Expr) bool {
 		}
 	}
 	return false
-}
-
-func isCatch(call *ast.CallExpr) bool {
-	function, ok := call.Fun.(*ast.SelectorExpr)
-	if !ok || function.Sel.Name != "Catch" {
-		return false
-	}
-	from, ok := function.X.(*ast.Ident)
-	return ok && from.Name == "panicguard"
 }
 
 // cannotPanic is whether a statement may come before the guard: a defer, a variable, a

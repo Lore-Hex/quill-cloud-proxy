@@ -22,10 +22,5 @@ func dialTinfoilTLS(ctx context.Context, network, addr string, cfg *tls.Config) 
 	if err != nil {
 		return nil, err
 	}
-	tlsConn := tls.Client(rawConn, cfg)
-	if err := tlsConn.HandshakeContext(ctx); err != nil {
-		_ = rawConn.Close()
-		return nil, err
-	}
-	return tlsConn, nil
+	return tinfoilHandshake(ctx, rawConn, cfg)
 }
